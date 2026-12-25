@@ -95,6 +95,46 @@ test "iroh takes our connection and echoes" {
     }
 }
 
+test "iroh takes our 0-RTT when we come back" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        let child = start(path, ["serve"])?
+        defer child.abort()
+        let seen = std.bytes.Bytes.new()
+        let id: [u8; 32] = [0; 32]
+        let _ = std.enc.hex_decode(said(mut child, mut seen, "id")?, mut id)?
+        let to = std.sys.SocketAddr.parse(said(mut child, mut seen, "addr")?)?
+        let fd = udp()?
+        defer close(move fd)
+        tune(fd)
+        let ctx = ClientTlsCtx.with_raw_key(raw_key(1, "interop/1"), id)?
+        defer ctx.close()
+        let (ticket, b) = (std.bytes.Bytes.new(), Burst.new())
+        for early in [false, true] {
+            let c = Connection.client_with_ticket(ctx, "", TransportConfig {}, place(fd)?, to, std.sys.Clock.now(), ticket.view_of())?
+            defer c.destroy()
+            assert c.can_send_early() == early
+            let (back, ended, until) = (std.bytes.Bytes.new(), false, std.sys.Clock.now() + 5_000_000_000)
+            while !early && !c.is_handshake_completed() && std.sys.Clock.now() < until { pump(mut c, fd, fd, mut b)? }
+            let stream = c.open_bidi_stream()?
+            let _ = c.stream_write(stream, "hello from blood", true)?
+            ticket.clear()
+            while (!ended || ticket.is_empty()) && std.sys.Clock.now() < until {
+                pump(mut c, fd, fd, mut b)?
+                while c.next_event() is .Some(e) { if e is .StreamReadable { .. } { ended = c.stream_read(stream, mut back, 1_000)?.fin } }
+                if c.next_ticket() is .Some(t) { ticket = move t }
+            }
+            assert ended && back.view_of() == b"hello from blood" && !ticket.is_empty()
+            assert c.early_taken() == if early { .Some(true) } else { .None }
+            let bye = std.bytes.Bytes.new()
+            assert c.close(7, "done", mut bye, std.sys.Clock.now())? > 0
+            let _ = std.sys.Net.send_to(fd, to, bye.view_of())?
+        }
+    }
+}
+
 test "iroh connects to us and gets its echo" {
     provide { std.sys.Host, bquic.native.Native } {
         let named = peer_path()

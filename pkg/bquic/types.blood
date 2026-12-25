@@ -66,6 +66,10 @@ pub struct TransportConfig {
     pub send_observed: bool = false,
     /// Wants to know from the peer.
     pub take_observed: bool = false,
+    /// Server: gives tickets, and takes what a client that has one sends before the handshake is complete (0-RTT). Needs one
+    /// `ServerTlsCtx` for all connections. Somebody on the way can send such data a second time to another server with the
+    /// same key: until `is_handshake_completed` do nothing with it that must not happen twice (RFC 9001, section 9.2).
+    pub early_data: bool = false,
     /// With it `Resets` can end this connection at the peer after we have forgotten it. Whoever knows the
     /// key can end it too, so it is a secret, and one that stays the same over restarts. None: no reset is possible.
     pub reset_key: Option<[u8; 32]> = .None,

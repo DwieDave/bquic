@@ -1,0 +1,151 @@
+/// 0-RTT: a client that was here before sends with its first packet.
+namespace bquic
+
+fn early_config() -> TransportConfig { TransportConfig { early_data: true, keep_alive_ms: 1_000, max_paths: 3 } }
+
+/// A pair whose client begins anew, with a ticket of its last connection to the same server.
+fn back_again(config: TransportConfig, line: Line, seed: u64) -> Pair needs { bquic.native.Native } fails { Error } {
+    let p = pair_up(config, line, seed, "echo", "echo")?
+    errdefer p.part()
+    p.shake_hands()?
+    p.run(500)?
+    let ticket = p.ends[0].next_ticket() ?? std.bytes.Bytes.new()
+    let client = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
+    defer client.close()
+    let c = Connection.client_with_ticket(client, "", config, end_at(0), end_at(1), p.now, ticket.view_of())?
+    std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+    p.ends.push_linear(move c)
+    p.ways = [[], []]
+    p
+}
+
+/// Opens a stream with `len` bytes on it and gives how many the server had of it before the handshake was complete, and whether
+/// in the end it had all.
+fn pour_early(mut p: Pair, len: u64) -> (u64, bool) needs { bquic.native.Native } fails { Error } {
+    let (block, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for i in 0..len { block.push_byte((i % 251).to_u8()) }
+    let id = p.ends[0].open_bidi_stream()?
+    let written = p.ends[0].stream_write(id, block.view_of(), true)?
+    let (early, until) = (0u64, p.now + 20_000_000_000)
+    while p.now < until && got.len() < len {
+        let _ = p.step()?
+        if p.ends.len_linear() < 2 || !p.ends[1].streams.by_id.contains(id.raw()) { continue }
+        let _ = p.ends[1].stream_read(id, mut got, 1_000_000)?
+        if !p.ends[1].is_handshake_completed() { early = got.len() }
+    }
+    (early, written == len && got.view_of() == block.view_of())
+}
+
+test "whoever has a ticket sends with the first packet" {
+    provide { bquic.native.Native } {
+        let p = back_again(early_config(), Line {}, 1)?
+        defer p.part()
+        assert p.ends[0].can_send_early() && p.ends[0].early_taken() == .None
+        // More than one packet holds, and less than the server may send for before it knows the client.
+        let (early, all) = pour_early(mut p, 5_000)?
+        assert all && early == 5_000
+        p.run(300)?
+        assert p.ends[0].early_taken() == .Some(true) && !p.ends[0].can_send_early() && p.ends[1].zero.read is .None
+        // What was acknowledged is not sent again.
+        assert p.ends[0].streams.slots[0].out.held() == 0 && p.ends[0].ways[0].net.stats().lost_packets == 0
+        assert p.ends[0].next_ticket() is .Some(_)
+    }
+}
+
+test "what the server does not take early goes again after the handshake" {
+    provide { bquic.native.Native } {
+        let p = back_again(early_config(), Line {}, 1)?
+        defer p.part()
+        assert p.ends[0].can_send_early()
+        // As after a restart: the server knows no ticket, and allows less than before.
+        let fresh = ServerTlsCtx.with_raw_key(raw_key(2, "echo"))?
+        std.mem.replace(mut p.ctx, move fresh).close()
+        p.config.initial_max_streams_bidi = 2
+        p.config.initial_max_stream_data_bidi_remote = 3_000
+        let more = [p.ends[0].open_bidi_stream()?, p.ends[0].open_bidi_stream()?, p.ends[0].open_bidi_stream()?]
+        let long = std.bytes.Bytes.zeroed(9_000)
+        p.ends[0].stream_reset(more[0], 7)?
+        let _ = p.ends[0].stream_write(more[1], long.view_of(), true)?
+        let _ = p.ends[0].stream_write(more[2], b"third", true)?
+        while p.ends.len_linear() < 2 || !p.ends[1].is_handshake_completed() {
+            let _ = p.step()?
+            assert p.ends.len_linear() < 2 || p.ends[1].is_handshake_completed() || p.ends[1].next_event() == .None
+        }
+        p.run(300)?
+        assert p.ends[0].early_taken() == .Some(false) && !p.ends[0].is_closing() && !p.ends[1].is_closing()
+        let events: Vec<Event> = []
+        while p.ends[0].next_event() is .Some(e) { events.push(e) }
+        assert events.contains(.StreamReset { id: more[2], error_code: 0 })
+        let got = std.bytes.Bytes.new()
+        assert p.ends[1].stream_state(more[0])?.peer_reset == .Some(7)
+        // By the new limit of 3,000 at first.
+        for _ in 0..5u64 {
+            let _ = p.ends[1].stream_read(more[1], mut got, 10_000)?
+            p.run(100)?
+        }
+        assert got.view_of() == long.view_of() && !p.ends[1].is_closing()
+    }
+}
+
+test "0-RTT over a line that loses, repeats and mixes up, taken or not" {
+    provide { bquic.native.Native } {
+        for seed in 1..60u64 {
+            let p = back_again(early_config(), Line { loses: 15, doubles: 10, shuffles: 30 }, seed)?
+            defer p.part()
+            if seed % 3 == 0 {
+                let fresh = ServerTlsCtx.with_raw_key(raw_key(2, "echo"))?
+                std.mem.replace(mut p.ctx, move fresh).close()
+            }
+            let (_, all) = pour_early(mut p, 30_000)?
+            assert all
+        }
+    }
+}
+
+test "without a ticket that is good there is nothing early" {
+    provide { bquic.native.Native } {
+        let p = pair_up(early_config(), Line {}, 1, "echo", "echo")?
+        defer p.part()
+        assert !p.ends[0].can_send_early()
+        p.shake_hands()?
+        p.run(300)?
+        assert p.ends[0].early_taken() == .None
+        // A server that does not want it gives none.
+        let q = pair_up(TransportConfig { keep_alive_ms: 1_000 }, Line {}, 1, "echo", "echo")?
+        defer q.part()
+        q.shake_hands()?
+        q.run(300)?
+        assert q.ends[0].next_ticket() is .None
+    }
+}
+
+test "0-RTT goes on after a Retry" {
+    provide { bquic.native.Native } {
+        let p = back_again(early_config(), Line {}, 1)?
+        defer p.part()
+        let (secret, block): ([u8; 32], std.bytes.Bytes) = ([9; 32], std.bytes.Bytes.zeroed(5_000))
+        let id = p.ends[0].open_bidi_stream()?
+        let _ = p.ends[0].stream_write(id, block.view_of(), true)?
+        let (first, more, answer) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        assert p.ends[0].write_packet(mut first, p.now)? > 0
+        // The server keeps none of it.
+        while p.ends[0].write_packet(mut more, p.now)? > 0 {}
+        assert write_retry(secret, first.view_of(), end_at(0), p.now, mut answer)? > 0
+        p.ends[0].read_packet(answer.view_of(), end_at(0), end_at(1), p.now)?
+        first.clear()
+        assert p.ends[0].write_packet(mut first, p.now)? > 0
+        let server = Connection.server_after_retry(secret, p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now)?
+        p.ends.push_linear(move server)
+        p.ends[1].read_packet(first.view_of(), end_at(1), end_at(0), p.now)?
+        let (got, early) = (std.bytes.Bytes.new(), 0u64)
+        for _ in 0..40u64 {
+            if p.ends[1].streams.by_id.contains(id.raw()) { let _ = p.ends[1].stream_read(id, mut got, 10_000)? }
+            if !p.ends[1].is_handshake_completed() { early = got.len() }
+            if got.len() == 5_000 { break }
+            let _ = p.step()?
+        }
+        assert got.len() == 5_000 && early > 0
+        p.run(300)?
+        assert p.ends[0].early_taken() == .Some(true)
+    }
+}

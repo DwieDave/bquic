@@ -242,8 +242,8 @@ fn Connection.way_at(c: Connection, w: u64) -> u64 {
         .Left => std.num.min(c.ways[w].until, if c.main() is .Some(_) { c.ways[w].nums.got.ack_at() } else { NEVER }),
         .Open => {
             let at = std.num.min(std.num.min(c.ways[w].net.timer(), c.ways[w].pace_at), std.num.min(c.way_idle_at(w), c.way_ping_at(w)))
-            // Nothing leaves while the peer first has to make room for it, or has given us no id.
-            if c.ways[w].stuck || c.ways[w].theirs.is_empty() { at } else { std.num.min(at, std.num.min(c.ways[w].nums.got.ack_at(), c.ways[w].ask_at)) }
+            // Nothing leaves while the peer first has to make room for it, or has given us no id, or before the handshake is over.
+            if c.ways[w].stuck || c.ways[w].theirs.is_empty() || !c.can_write(APP) { at } else { std.num.min(at, std.num.min(c.ways[w].nums.got.ack_at(), c.ways[w].ask_at)) }
         },
     }
 }

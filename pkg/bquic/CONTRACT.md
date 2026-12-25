@@ -40,11 +40,7 @@ Types: `TransportConfig`, `RawKeyConfig`, `Error`, `Event`, `CloseInfo`, `ConnSt
 
 `ConnectionId`, `StreamId`, `PacketHeader` and `parse_packet_header` are `bquic.wire`'s, because `wire` cannot depend on `bquic`. A caller names them there.
 
-**Not there yet.** Everything else in this file is in the code.
-
-| What | State |
-|---|---|
-| 0-RTT | planned, not begun |
+**Not there yet:** nothing that this file names.
 
 New, for multipath (`TransportConfig.max_paths` above 1, and the peer wants it too): `Connection.is_multipath`, `.open_path(local, remote, backup, now) -> u32` (client only), `.close_path(id, code, now)`, `.set_path_backup(id, backup)`, `.paths()`, `.addressed()` (from and to of the packet written last), and the events `PathOpened`, `PathClosed`, `PathStatus`. `migrate` stays: with a peer that has multipath it opens a path and moves there, with others it is RFC 9000's migration.
 
@@ -55,6 +51,8 @@ New, for address discovery: `send_observed` and `take_observed`, each on its own
 New, for ECN: `Burst.ecn(i)` gives the mark a packet came with, and `Connection.read_marked(packet, ecn, local, remote, now)` takes it. `write_burst` marks what goes out and `Burst.send` puts it on the wire. `read_packet` is `read_marked` without a mark: then the peer hears of none and stops marking, and nothing else changes.
 
 New, for a server that has lost its connections: with `TransportConfig.reset_key` set, `Resets.new(key, per_second, now)` and `.answer(packet, mut out, now)` answer a packet that belongs to no connection, and the peer ends its side at once. Keep one for each socket: it gives no more than `per_second` answers, whoever asks.
+
+New, for 0-RTT. Client: `Connection.next_ticket()` gives tickets some time after the handshake, each for one later connection by `Connection.client_with_ticket(..., ticket)`. If `.can_send_early()` is true then, streams can be opened and written to at once. `.early_taken()` tells whether the server took it. If not, everything goes again by itself after the handshake; streams beyond the server's new limits get `StreamReset`. A ticket is as secret as a key. Server: `TransportConfig.early_data`, and one `ServerTlsCtx` for all connections. A ticket counts while the server's own transport settings are as they were, and not after a restart. What comes before `is_handshake_completed` may be a copy that somebody sent again, and `peer_raw_key` is not known yet: the application has to wait with whatever must not happen twice.
 
 New, for flow control: `max_connection_window` lets the room for all streams together grow from `initial_max_data`, as `max_stream_window` does for one. Off unless set.
 

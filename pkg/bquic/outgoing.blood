@@ -55,6 +55,7 @@ pub fn Connection.write_burst(mut c: Connection, mut b: Burst, now_ns: u64) -> b
 /// How many bytes a packet at level `l` has around its frames.
 priv fn Connection.around(c: Connection, w: u64, l: u64) -> u64 {
     let dcid = c.ways[w].theirs[0].cid.len()
+    if l == APP && c.can_send_early() { return 1 + 4 + 1 + dcid + 1 + CID_LEN + 2 + bquic.wire.pn_len(c.ways[w].nums.log.next(), c.ways[w].nums.acked) + bquic.wire.TAG_LEN }
     if l == APP { return 1 + dcid + bquic.wire.pn_len(c.ways[w].nums.log.next(), c.ways[w].nums.acked) + bquic.wire.TAG_LEN }
     let token = if l == INITIAL { bquic.wire.varint_len(c.token.len()) + c.token.len() } else { 0 }
     1 + 4 + 1 + dcid + 1 + CID_LEN + token + 2 + bquic.wire.pn_len(c.early[l].log.next(), c.early[l].acked) + bquic.wire.TAG_LEN
@@ -81,7 +82,7 @@ fn Connection.can_write(c: Connection, l: u64) -> bool {
         INITIAL => c.initial.write is .Some(_),
         HANDSHAKE => c.handshake.write is .Some(_),
         // A server could send before the client has proven itself; there is nothing to say that early.
-        _ => c.app.write is .Some(_) && c.tls_done,
+        _ => (c.app.write is .Some(_) && c.tls_done) || c.can_send_early(),
     }
 }
 
@@ -404,22 +405,34 @@ priv fn Connection.seal_early(mut c: Connection, w: u64, l: u64, mut out: std.by
     if eliciting && c.asked_at == NEVER { c.asked_at = now }
 }
 
+priv fn Connection.seal_with(c: Connection, k: bquic.wire.Keys, w: u64, pn: u64, len: u64, start: u64, tail: Option<(u64, Piece)>, mut out: std.bytes.Bytes) needs { bquic.native.Native } {
+    if tail is .Some((i, p)) {
+        k.seal(c.ways[w].id, pn, len, start, c.scraps[APP].view_of(), c.streams.slots[i].out.ring.first(p.at, p.len), c.streams.slots[i].out.ring.rest(p.at, p.len), mut out)
+    } else {
+        k.seal(c.ways[w].id, pn, len, start, c.scraps[APP].view_of(), b"", b"", mut out)
+    }
+}
+
 priv fn Connection.seal_app(mut c: Connection, w: u64, tail: Option<(u64, Piece)>, mut out: std.bytes.Bytes, now: u64) needs { bquic.native.Native } {
     let (pn, start) = (c.ways[w].nums.log.next(), out.len())
     let len = bquic.wire.pn_len(pn, c.ways[w].nums.acked)
-    bquic.wire.put_short_header(mut out, c.ways[w].theirs[0].cid, pn, len, c.phase)
-    if c.app.write is .Some(k) {
-        if tail is .Some((i, p)) {
-            k.seal(c.ways[w].id, pn, len, start, c.scraps[APP].view_of(), c.streams.slots[i].out.ring.first(p.at, p.len), c.streams.slots[i].out.ring.rest(p.at, p.len), mut out)
-        } else {
-            k.seal(c.ways[w].id, pn, len, start, c.scraps[APP].view_of(), b"", b"", mut out)
-        }
+    let early = c.can_send_early()
+    if early {
+        let _ = bquic.wire.put_long_header(mut out, .ZeroRtt, c.ways[w].theirs[0].cid, c.ways[0].mine[0].cid, b"", pn, len)
+    } else {
+        bquic.wire.put_short_header(mut out, c.ways[w].theirs[0].cid, pn, len, c.phase)
+    }
+    if early {
+        if c.zero.write is .Some(k) { c.seal_with(k, w, pn, len, start, tail, mut out) }
+    } else if c.app.write is .Some(k) {
+        c.seal_with(k, w, pn, len, start, tail, mut out)
     }
     let eliciting = wants_answer(c.notes[APP])
     c.ways[w].nums.log.open()
     for item in c.notes[APP] { c.ways[w].nums.log.note(item) }
     c.ways[w].net.on_sent(.App, bquic.recovery.Packet { pn, bytes: out.len() - start, eliciting, in_flight: eliciting }, now)
     if eliciting && c.asked_at == NEVER { c.asked_at = now }
+    if early { return }
     if c.phase_sent == .None { c.phase_sent = .Some((c.ways[w].id, pn)) }
     c.sealed += 1
     // Long before a key has sealed too much (RFC 9001, section 6.6).

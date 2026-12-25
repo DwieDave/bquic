@@ -467,18 +467,22 @@ priv fn Path.next_probe(p: Path) -> Due {
     for s in [Space.Initial, Space.Handshake, Space.App] {
         let i = s.index()
         if p.spaces[i].eliciting_out == 0 { continue }
-        out = true
         let more = if s is .App {
+            // 0-RTT that waits for the handshake is no reason not to push that on.
             if !p.confirmed { continue }
             std.u64.saturating_mul(p.peer_delay, times)
         } else {
             0
         }
+        out = true
         let at = std.u64.saturating_add(p.spaces[i].eliciting_at, std.u64.saturating_add(wait, more))
         if at < due.at { due = Due { at, space: s } }
     }
-    if !out && !p.validated {
-        // The server may be waiting for us to prove our address, and we for its answer.
+    // Nobody acknowledges 0-RTT before the handshake is complete, and it may fill the window, so that the handshake's last
+    // message cannot leave but as a probe.
+    let early = !p.confirmed && p.spaces[2].eliciting_out > 0
+    if !out && (!p.validated || early) {
+        // Or the server may be waiting for us to prove our address, and we for its answer.
         let space: Space = if p.spaces[1].next > 0 { .Handshake } else { .Initial }
         due = Due { at: std.u64.saturating_add(p.waiting_from, wait), space }
     }

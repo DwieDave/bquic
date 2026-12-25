@@ -46,6 +46,19 @@ fn Sending.new(max: u64) -> Sending {
     Sending { ring: Ring.new(), end: 0, next: 0, acked: Spans.new(), lost: Spans.new(), fin: false, fin_sent: false, fin_acked: false, max, reset: .None, stopped: .None }
 }
 
+/// Nothing of it got there, and the peer allows `max`.
+fn Sending.rewind(mut s: Sending, max: u64) {
+    if s.reset is .Some(_) {
+        s.ring = Ring.new()
+        s.end = 0
+    }
+    s.next = s.ring.base
+    s.acked = Spans.new()
+    s.lost = Spans.new()
+    s.fin_sent = false
+    s.max = max
+}
+
 /// Bytes not yet acknowledged.
 fn Sending.held(s: Sending) -> u64 { s.end - s.ring.base }
 

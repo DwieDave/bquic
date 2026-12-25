@@ -39,6 +39,12 @@ struct Limits {
 priv const BIDI: u64 = 0
 priv const UNI: u64 = 1
 
+/// Whether nothing in `l` is less than in `old`.
+fn Limits.covers(l: Limits, old: Limits) -> bool {
+    l.data >= old.data && l.bidi_local >= old.bidi_local && l.bidi_remote >= old.bidi_remote && l.uni >= old.uni
+        && l.streams_bidi >= old.streams_bidi && l.streams_uni >= old.streams_uni
+}
+
 struct Streams {
     /// 0 for the client's streams, 1 for the server's: the lowest bit of the ids that we open.
     own: u64,
@@ -101,12 +107,50 @@ fn Streams.set_peer(mut s: Streams, peer: Limits) {
     s.ours_max = [std.num.max(s.ours_max[BIDI], peer.streams_bidi), std.num.max(s.ours_max[UNI], peer.streams_uni)]
 }
 
+/// How far the peer lets us send on a stream before it says more.
+priv fn Streams.first_max(s: Streams, raw: u64) -> u64 { if raw & 2 != 0 { s.peer.uni } else if raw & 1 == s.own { s.peer.bidi_remote } else { s.peer.bidi_local } }
+
+/// The server took our 0-RTT, and allows `peer`, which is no less than what we went by.
+fn Streams.widen(mut s: Streams, peer: Limits) {
+    s.on_max_data(peer.data)
+    for i in 0..s.slots.len() {
+        if s.slots[i].closed { continue }
+        s.slots[i].out.max = std.num.max(s.slots[i].out.max, s.first_max(s.slots[i].id.raw()))
+        s.slots[i].blocked = false
+        s.wake(i)
+    }
+}
+
+/// The server took nothing of our 0-RTT: all goes again, by the limits that hold now. Streams beyond these are reset.
+fn Streams.rewind(mut s: Streams, peer: Limits) {
+    let most = [peer.streams_bidi, peer.streams_uni]
+    s.peer = peer
+    s.sent = 0
+    s.sent_max = peer.data
+    s.ours_max = most
+    s.ours = [std.num.min(s.ours[BIDI], most[BIDI]), std.num.min(s.ours[UNI], most[UNI])]
+    s.full = [.None, .None]
+    s.dry = []
+    for i in 0..s.slots.len() {
+        if s.slots[i].closed { continue }
+        let id = s.slots[i].id
+        if id.raw() >> 2 >= most[(id.raw() >> 1) & 1] {
+            s.events.push_back(.StreamReset { id, error_code: 0 })
+            s.drop(i)
+            continue
+        }
+        s.slots[i].out.rewind(s.first_max(id.raw()))
+        s.slots[i].blocked = false
+        s.wake(i)
+    }
+}
+
 fn Streams.owe(mut s: Streams, item: Item) { if !s.owed.contains(item) { s.owed.push(item) } }
 
 priv fn Streams.add(mut s: Streams, id: bquic.wire.StreamId, now: u64) -> u64 {
     let raw = id.raw()
     let (is_ours, is_uni) = (raw & 1 == s.own, raw & 2 != 0)
-    let send_max = if is_uni { s.peer.uni } else if is_ours { s.peer.bidi_remote } else { s.peer.bidi_local }
+    let send_max = s.first_max(raw)
     let window = if is_uni { s.mine.uni } else if is_ours { s.mine.bidi_local } else { s.mine.bidi_remote }
     let stream = Stream {
         id, writes: is_ours || !is_uni, reads: !is_ours || !is_uni
