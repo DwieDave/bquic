@@ -1,0 +1,9 @@
+/// QUIC v1 in Blood: the connection, its streams and its paths.
+Package {
+    name: "bquic"
+    version: "0.0.1"
+    deps: [
+        Dep { name: "bquic.wire" }
+        Dep { name: "bquic.recovery" }
+    ]
+}

@@ -1,0 +1,5 @@
+/// QUIC's bytes: frames, packet headers, packet protection.
+Package {
+    name: "bquic.wire"
+    version: "0.0.1"
+}
