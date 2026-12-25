@@ -162,11 +162,11 @@ pub fn put_long_header(mut out: std.bytes.Bytes, kind: PacketKind, dcid: Connect
     len_at
 }
 
-/// Appends the header of a 1-RTT packet.
+/// Appends the header of a 1-RTT packet. The spin bit stays 0 (RFC 9000, section 17.4, lets us).
 @inline
-pub fn put_short_header(mut out: std.bytes.Bytes, dcid: ConnectionId, pn: u64, pn_len: u64, phase: bool, spin: bool)
+pub fn put_short_header(mut out: std.bytes.Bytes, dcid: ConnectionId, pn: u64, pn_len: u64, phase: bool)
     requires pn_len >= 1 && pn_len <= 4 {
-    out.push_byte(0x40 | (if spin { 0x20 } else { 0 }) | (if phase { 0x04 } else { 0 }) | (pn_len - 1).to_u8())
+    out.push_byte(0x40 | (if phase { 0x04 } else { 0 }) | (pn_len - 1).to_u8())
     dcid.write_to(mut out)
     put_pn(mut out, pn, pn_len)
 }

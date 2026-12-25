@@ -108,7 +108,7 @@ test "the ChaCha20 packet of RFC 9001, A.5, to the byte, and its key update" {
         let keys = Keys.from_secret(.ChaCha20, secret.view_of())?
         defer keys.wipe()
         let out = std.bytes.Bytes.new()
-        put_short_header(mut out, ConnectionId.empty(), 654_360_564, 3, false, false)
+        put_short_header(mut out, ConnectionId.empty(), 654_360_564, 3, false)
         keys.seal(0, 654_360_564, 3, 0, b"\x01", "", "", mut out)
         assert out.view_of() == hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb").view_of()
         let (head, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
@@ -160,7 +160,7 @@ test "every suite opens what it sealed, on its path only, and nothing that was t
                 let data = std.bytes.Bytes.new()
                 data.resize(size, 0xa5)
                 out.clear()
-                put_short_header(mut out, cid("8394c8f03e515708"), 77, 1, true, false)
+                put_short_header(mut out, cid("8394c8f03e515708"), 77, 1, true)
                 keys.seal(5, 77, 1, 0, data.view_range(0, size / 3), data.view_range(size / 3, size / 2), data.view_range(size / 2, size), mut out)
                 let bare = keys.unmask(out.view_of(), 9, .Some(76), mut head)?
                 assert bare.pn == 77 && bare.phase() && bare.is_proper()
