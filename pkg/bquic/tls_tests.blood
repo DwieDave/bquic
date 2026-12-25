@@ -6,13 +6,18 @@ struct Side {
     /// By level: Handshake reads, Handshake writes, App reads, App writes.
     secrets: Vec<std.bytes.Bytes>,
     suite: u16,
+    /// The secret of 0-RTT.
+    early: std.bytes.Bytes,
+    remembered: std.bytes.Bytes,
+    tickets: Vec<std.bytes.Bytes>,
+    taken: bool,
     alert: Option<u8>,
     trouble: str,
     state: TlsState,
 }
 
 fn Side.new() -> Side {
-    Side { params: std.bytes.Bytes.new(), secrets: [std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new()], suite: 0, alert: .None, trouble: "", state: .Going }
+    Side { params: std.bytes.Bytes.new(), secrets: [std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new()], suite: 0, early: std.bytes.Bytes.new(), remembered: std.bytes.Bytes.new(), tickets: [], taken: false, alert: .None, trouble: "", state: .Going }
 }
 
 /// Lets `t` take `data` and appends what it answers to `out`, one piece for each level: OpenSSL refuses bytes that
@@ -28,11 +33,21 @@ fn turn(mut t: Tls, mut side: Side, data: [u8], mut out: Vec<(Level, std.bytes.B
                 out[last].1.push_bytes(t.data(at, len))
             },
             .Secret { level, reads, suite, at, len } => {
+                side.suite = suite
+                if level == .Early {
+                    side.early.push_bytes(t.data(at, len))
+                    continue
+                }
                 let i: u64 = (if level == .Handshake { 0 } else { 2 }) + (if reads { 0 } else { 1 })
                 side.secrets[i].push_bytes(t.data(at, len))
-                side.suite = suite
             },
             .Params { at, len } => side.params.push_bytes(t.data(at, len)),
+            .Remembered { at, len } => side.remembered.push_bytes(t.data(at, len)),
+            .Ticket { at, len } => {
+                let ticket = std.bytes.Bytes.new()
+                ticket.push_bytes(t.data(at, len))
+                side.tickets.push(move ticket)
+            },
             .Alert { code } => { side.alert = .Some(code) },
             .Trouble { at, len } => { side.trouble = std.bytes.to_str(t.data(at, len)) ?? "" },
         }
@@ -55,9 +70,13 @@ fn feed(mut t: Tls, mut side: Side, pieces: Vec<(Level, std.bytes.Bytes)>, step:
 
 /// Runs a handshake, at most `step` bytes at a time.
 fn meet(client: ClientTlsCtx, server: ServerTlsCtx, step: u64) -> (Side, Side, Option<[u8; 32]>, Option<[u8; 32]>, Option<str>) needs { bquic.native.Native } fails { Error } {
-    let c = Tls.client(client, "", b"from the client")?
+    meet_again(client, server, step, "", b"", b"")?
+}
+
+fn meet_again(client: ClientTlsCtx, server: ServerTlsCtx, step: u64, name: str, ticket: [u8], limits: [u8]) -> (Side, Side, Option<[u8; 32]>, Option<[u8; 32]>, Option<str>) needs { bquic.native.Native } fails { Error } {
+    let c = Tls.client(client, name, b"from the client", ticket)?
     defer c.close()
-    let s = Tls.server(server, b"from the server")?
+    let s = Tls.server(server, b"from the server", limits)?
     defer s.close()
     let (near, far) = (Side.new(), Side.new())
     let up: Vec<(Level, std.bytes.Bytes)> = []
@@ -67,8 +86,10 @@ fn meet(client: ClientTlsCtx, server: ServerTlsCtx, step: u64) -> (Side, Side, O
         up = feed(mut c, mut near, down, step)
         if up.is_empty() { break }
     }
-    let (a, b, name) = (c.peer_key(), s.peer_key(), s.alpn())
-    (move near, move far, a, b, name)
+    near.taken = c.early_taken()
+    far.taken = s.early_taken()
+    let (a, b, alpn) = (c.peer_key(), s.peer_key(), s.alpn())
+    (move near, move far, a, b, alpn)
 }
 
 test "both sides prove their keys and get the same secrets" {
@@ -130,7 +151,7 @@ test "noise instead of a handshake fails" {
         let server = ServerTlsCtx.with_raw_key(config(0x42, "raw/1", ""))?
         defer server.close()
         for seed in 1..200 {
-            let s = Tls.server(server, b"")?
+            let s = Tls.server(server, b"", b"")?
             defer s.close()
             let side = Side.new()
             let noise: [u8; 64] = [seed.to_u8(); 64]
@@ -138,5 +159,111 @@ test "noise instead of a handshake fails" {
             turn(mut s, mut side, noise, mut out)
             assert side.state != .Done && out.is_empty()
         }
+    }
+}
+
+/// The peer's key as `meet` gives it.
+fn key_of(seed: u8) -> Option<[u8; 32]> { .Some(std.crypto.ed25519_public([seed; 32])) }
+
+test "a ticket brings 0-RTT, once" {
+    provide { bquic.native.Native } {
+        // With P-256 the server asks for a second ClientHello.
+        for groups in ["", "X25519:P-256"] {
+            let server = ServerTlsCtx.with_raw_key(config(0x42, "raw/1", if groups == "" { "" } else { "P-256" }))?
+            defer server.close()
+            let client = ClientTlsCtx.with_raw_key(config(0x19, "raw/1", groups), std.crypto.ed25519_public([0x42; 32]))?
+            defer client.close()
+            let (first, _, _, _, _) = meet_again(client, server, 100_000, "", b"", b"limits")?
+            assert first.state == .Done && first.tickets.len() == 2 && !first.taken && first.early.is_empty() && first.remembered.is_empty()
+            let ticket = first.tickets[0].clone()
+
+            let (near, far, server_key, client_key, alpn) = meet_again(client, server, 1, "", ticket.view_of(), b"limits")?
+            assert near.state == .Done && far.state == .Done
+            assert near.remembered.view_of() == b"from the server" && far.remembered.is_empty()
+            assert near.early.len() == 32
+            // After a second ClientHello there is no 0-RTT (RFC 8446, section 4.2.10), but the handshake goes on.
+            assert near.taken == (groups == "") && far.taken == near.taken
+            assert if near.taken { far.early.view_of() == near.early.view_of() } else { far.early.is_empty() }
+            // Nobody proves a key again, and yet both know whose it is.
+            assert server_key == key_of(0x42) && client_key == key_of(0x19) && alpn == .Some("raw/1")
+            for i in 0..4 {
+                let j = if i % 2 == 0 { i + 1 } else { i - 1 }
+                assert near.secrets[i].len() == 32 && near.secrets[i].view_of() == far.secrets[j].view_of()
+            }
+            // One was used, and at least one comes back, as good as the first.
+            assert !near.tickets.is_empty() && near.tickets[0].view_of() != ticket.view_of()
+            let (third, _, _, _, _) = meet_again(client, server, 100_000, "", near.tickets[0].view_of(), b"limits")?
+            assert third.state == .Done && third.taken == near.taken
+            // Both of the first connection's count, too.
+            let (fourth, _, _, _, _) = meet_again(client, server, 100_000, "", first.tickets[1].view_of(), b"limits")?
+            assert fourth.taken == near.taken
+
+            // Somebody who recorded the first packets sends them again.
+            let (again, other, _, _, _) = meet_again(client, server, 100_000, "", ticket.view_of(), b"limits")?
+            assert again.state == .Done && other.state == .Done && !again.taken && !other.taken && other.early.is_empty()
+        }
+    }
+}
+
+test "a ticket counts only for the same limits, server, client and protocols" {
+    provide { bquic.native.Native } {
+        let server = ServerTlsCtx.with_raw_key(config(0x42, "raw/1", ""))?
+        defer server.close()
+        let client = ClientTlsCtx.with_raw_key(config(0x19, "raw/1", ""), std.crypto.ed25519_public([0x42; 32]))?
+        defer client.close()
+        let (first, _, _, _, _) = meet_again(client, server, 100_000, "", b"", b"limits")?
+        let ticket = first.tickets[0].clone()
+
+        // The same limits and no 0-RTT any more.
+        for limits in ["other limits", ""] {
+            let (near, far, _, _, _) = meet_again(client, server, 100_000, "", ticket.view_of(), std.bytes.of_str(limits))?
+            assert near.state == .Done && far.state == .Done && !near.taken && far.early.is_empty()
+        }
+        // A server with the same key that did not give it, such as after a new start.
+        let fresh = ServerTlsCtx.with_raw_key(config(0x42, "raw/1", ""))?
+        defer fresh.close()
+        let (near, far, _, _, _) = meet_again(client, fresh, 100_000, "", ticket.view_of(), b"limits")?
+        assert near.state == .Done && far.state == .Done && !near.taken && far.early.is_empty()
+
+        // Another client, other protocols, another name: the client does not even try.
+        for (seed, alpn, name) in [(0x20u8, "raw/1", ""), (0x19, "raw/2", ""), (0x19, "raw/1", "example.org")] {
+            let host = ServerTlsCtx.with_raw_key(config(0x42, alpn, ""))?
+            defer host.close()
+            let other = ClientTlsCtx.with_raw_key(config(seed, alpn, ""), std.crypto.ed25519_public([0x42; 32]))?
+            defer other.close()
+            let (a, _, _, client_key, _) = meet_again(other, host, 100_000, name, ticket.view_of(), b"limits")?
+            assert a.state == .Done && a.early.is_empty() && a.remembered.is_empty() && client_key == key_of(seed)
+        }
+        // Another server's key.
+        let stranger = ServerTlsCtx.with_raw_key(config(0x43, "raw/1", ""))?
+        defer stranger.close()
+        let visitor = ClientTlsCtx.with_raw_key(config(0x19, "raw/1", ""), std.crypto.ed25519_public([0x43; 32]))?
+        defer visitor.close()
+        let (b, _, server_key, _, _) = meet_again(visitor, stranger, 100_000, "", ticket.view_of(), b"limits")?
+        assert b.state == .Done && b.early.is_empty() && server_key == key_of(0x43)
+    }
+}
+
+test "damaged tickets are as none" {
+    provide { bquic.native.Native } {
+        let server = ServerTlsCtx.with_raw_key(config(0x42, "raw/1", ""))?
+        defer server.close()
+        let client = ClientTlsCtx.with_raw_key(config(0x19, "raw/1", ""), std.crypto.ed25519_public([0x42; 32]))?
+        defer client.close()
+        let (first, _, _, _, _) = meet_again(client, server, 100_000, "", b"", b"limits")?
+        let ticket = first.tickets[0].clone()
+        let i: u64 = 0
+        while i < ticket.len() {
+            for cut in [true, false] {
+                let bad = ticket.clone()
+                if cut { bad.truncate(i) } else { bad.set(i, bad.byte(i) ^ 0x10) }
+                let (near, _, _, _, _) = meet_again(client, server, 100_000, "", bad.view_of(), b"limits")?
+                assert near.state == .Done && near.early.is_empty() && near.remembered.is_empty()
+            }
+            i += 7
+        }
+        // Not one of those has used it up.
+        let (near, _, _, _, _) = meet_again(client, server, 100_000, "", ticket.view_of(), b"limits")?
+        assert near.taken
     }
 }

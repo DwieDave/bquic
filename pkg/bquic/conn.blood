@@ -334,7 +334,7 @@ pub fn Connection.client_with_tls(
     let (me, dcid) = (new_mine(transport.reset_key, 0), random_cid())
     let params = std.bytes.Bytes.new()
     params_of(transport, me.cid).encode(mut params)
-    let session = Tls.client(tls, server_name, params.view_of())?
+    let session = Tls.client(tls, server_name, params.view_of(), b"")?
     let c = begin(.Client, move session, tls.alpn.clone(), transport, me, dcid, dcid, local_addr, remote_addr, now_ns)
     let state = c.tls.step(b"")
     c.hear(state, now_ns) catch { v => c.fault(v, 0, now_ns) }
@@ -358,7 +358,7 @@ priv fn serve(
     bquic.wire.Params {
         original_dcid: .Some(original ?? h.dcid), retry_scid: if original is .Some(_) { .Some(h.dcid) } else { .None }, reset_token: .Some(me.token), ..params_of(transport, me.cid)
     }.encode(mut params)
-    let session = Tls.server(tls, params.view_of())?
+    let session = Tls.server(tls, params.view_of(), b"")?
     let c = begin(.Server, move session, [], transport, me, h.scid, h.dcid, local, remote, now)
     if original is .Some(_) {
         c.ways[0].proven = true
@@ -413,13 +413,13 @@ fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic.n
     while c.tls.next() is .Some(news) {
         match news {
             .Message { level, at, len } => {
-                let l: u64 = match level { .Initial => INITIAL, .Handshake => HANDSHAKE, .App => APP }
+                let l: u64 = match level { .Initial => INITIAL, .Handshake => HANDSHAKE, .App | .Early => APP }
                 let _ = c.crypto[l].out.write(c.tls.data(at, len), NEVER)
             },
             .Secret { level, reads, suite, at, len } => {
                 let made = bquic.wire.Keys.from_secret(suite_of(suite)?, c.tls.data(at, len)) catch { _ => fail Violation { code: 0x01, why: "a secret of the wrong length" } }
                 match level {
-                    .Initial => made.wipe(),
+                    .Initial | .Early => made.wipe(),
                     .Handshake => if reads { set_key(mut c.handshake.read, .Some(move made)) } else { set_key(mut c.handshake.write, .Some(move made)) },
                     .App => {
                         if reads {
@@ -435,6 +435,7 @@ fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic.n
                 let p = bquic.wire.Params.decode(c.tls.data(at, len), c.role is .Client) catch { _ => fail Violation { code: 0x08, why: "transport parameters that make no sense" } }
                 c.meet(move p, now)?
             },
+            .Remembered { .. } | .Ticket { .. } => {},
             .Alert { code } => alert = .Some(code),
             .Trouble { at, len } => why = std.text.from_utf8_slice(c.tls.data(at, len)) ?? "the TLS handshake failed",
         }

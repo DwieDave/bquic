@@ -210,6 +210,29 @@ test "whoever checks a certificate has to say whose, and in a form that can be r
     }
 }
 
+test "a ticket does not get around the check of a certificate" {
+    provide { bquic.native.Native } {
+        // It counts for the same check and the same name only: nobody shows a certificate again.
+        let checks = [Case { blind: true }, Case { trusts: true }, Case { pin: .Some(root_hash()) }]
+        let server = server_for(Case { sends_root: true })?
+        defer server.close()
+        for i in 0..checks.len() {
+            let giver = client_for(checks[i])?
+            defer giver.close()
+            let (first, _, _, _, _) = meet_again(giver, server, 100_000, "a.bquic.test", b"", b"limits")?
+            assert first.state == .Done && !first.tickets.is_empty()
+            for j in 0..checks.len() {
+                let taker = client_for(checks[j])?
+                defer taker.close()
+                let (same, _, _, _, _) = meet_again(taker, server, 100_000, "a.bquic.test", first.tickets[0].view_of(), b"limits")?
+                assert same.state == .Done && same.taken == (i == j) && same.early.is_empty() == (i != j)
+                let (other, _, _, _, _) = meet_again(taker, server, 100_000, "elsewhere.test", first.tickets[0].view_of(), b"limits")?
+                assert other.early.is_empty() && (other.state == .Done) == checks[j].blind
+            }
+        }
+    }
+}
+
 test "what is no certificate makes no context" {
     provide { bquic.native.Native } {
         let cut = CERT[0..200].clone()
