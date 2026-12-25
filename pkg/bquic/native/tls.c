@@ -409,7 +409,7 @@ static int on_alert(SSL *s, uint8_t code, void *arg) {
 void bquic_tls_free(void *tls) {
     struct tls *t = tls;
     if (!t) return;
-    /* QUIC has no close_notify, and without one OpenSSL forgets the last ticket it gave. */
+    /* QUIC has no close_notify, and without one SSL_free takes the last ticket out of the cache, see its manual page. */
     if (t->ssl) SSL_set_shutdown(t->ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
     SSL_free(t->ssl);
     while (t->first) {
@@ -489,7 +489,7 @@ int32_t bquic_tls_step(void *tls, const uint8_t *data, size_t len) {
     if (!t->done) {
         rc = SSL_do_handshake(t->ssl);
         t->done = rc == 1;
-        /* OpenSSL 3.5.10 would offer 0-RTT in a second ClientHello too, which the server refuses (its issue 34125). It looks
+        /* OpenSSL 3.5.10 would offer 0-RTT in a second ClientHello too, which the server refuses (its issue 33934). It looks
          * here whether to, and the first is out. */
         if (!t->done && !SSL_is_server(t->ssl) && SSL_get0_session(t->ssl)) SSL_SESSION_set_max_early_data(SSL_get0_session(t->ssl), 0);
     }
