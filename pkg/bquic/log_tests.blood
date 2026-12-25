@@ -1,0 +1,26 @@
+namespace bquic
+
+test "a packet's items come back once when it is lost and once when it was only late" {
+    let l = Log.new()
+    let out: Vec<Item> = []
+    for n in 0..5_000u64 {
+        l.open()
+        for k in 0..n % 4 { l.note(.Stream { id: n, at: k, len: 1, fin: false }) }
+        if n < 100 { continue }
+        // Every seventh is lost, and some of those turn up.
+        let pn = n - 100
+        out.clear()
+        assert l.settle(pn, if pn % 7 == 0 { .Lost } else { .Acked }, mut out)
+        assert out.len() == pn % 4
+        for i in 0..out.len() { assert out[i] == .Stream { id: pn, at: i, len: 1, fin: false } }
+        out.clear()
+        assert !l.settle(pn, if pn % 7 == 0 { .Lost } else { .Acked }, mut out) && out.is_empty()
+        if pn % 21 == 0 {
+            assert l.settle(pn, .Acked, mut out) && out.len() == pn % 4
+            assert !l.settle(pn, .Lost, mut out)
+        }
+        assert l.next() == n + 1
+    }
+    assert l.entries.slots.len() <= 2_048
+    assert !l.settle(5_000, .Acked, mut out) && !l.settle(0, .Acked, mut out)
+}
