@@ -1,0 +1,60 @@
+namespace bquic
+
+/// Numbers that look random and are the same in every run.
+struct Dice {
+    state: u64,
+}
+
+@overflow(wrap)
+fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    (d.state >> 33) % n
+}
+
+test "spans are what a plain list of numbers would be" {
+    for seed in 1..40u64 {
+        let dice = Dice { state: seed }
+        let (spans, plain): (Spans, Vec<bool>) = (Spans.new(), [])
+        for _ in 0..64 { plain.push(false) }
+        for _ in 0..60 {
+            let from = dice.below(64)
+            let to = std.num.min(from + dice.below(12), 64)
+            let adds = dice.below(3) > 0
+            if adds { spans.add(from, to) } else { spans.remove(from, to) }
+            for i in from..to { plain[i] = adds }
+            let seen: Vec<bool> = []
+            for _ in 0..64 { seen.push(false) }
+            let last: Option<u64> = .None
+            for s in spans.all {
+                assert s.from < s.to
+                // Not even touching: else they were one.
+                if last is .Some(end) { assert s.from > end }
+                last = .Some(s.to)
+                for i in s.from..s.to { seen[i] = true }
+            }
+            assert seen == plain
+        }
+    }
+}
+
+test "a ring gives back what was put in, over its end and when it grows" {
+    let dice = Dice { state: 7 }
+    let ring = Ring.new()
+    let all: Vec<u8> = []
+    for i in 0..200_000u64 { all.push((i * 31 % 251).to_u8()) }
+    let end: u64 = 0
+    while end < all.len() {
+        let n = std.num.min(dice.below(5_000), all.len() - end)
+        ring.hold(end + n)
+        ring.put(end, all.view_of()[end..end + n])
+        end += n
+        let at = ring.base + dice.below(end - ring.base + 1)
+        let len = dice.below(end - at + 1)
+        let (first, rest) = (ring.first(at, len).len, ring.rest(at, len).len)
+        assert first + rest == len
+        assert ring.first(at, len) == all.view_of()[at..at + first]
+        assert ring.rest(at, len) == all.view_of()[at + first..at + len]
+        ring.base += dice.below(end - ring.base + 1)
+    }
+    assert ring.bytes.len() <= 65_536
+}
