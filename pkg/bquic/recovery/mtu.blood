@@ -2,7 +2,7 @@ namespace bquic.recovery
 
 /// Every path has to carry this much (RFC 9000, section 14).
 pub const LEAST_PACKET: u64 = 1_200
-/// What Ethernet carries, less IP and UDP headers: a good second guess where more did not fit.
+/// What Ethernet carries, less IP and UDP headers. Tried first, since most paths carry it and few carry more.
 const ETHERNET: u64 = 1_452
 const MTU_TRIES: u64 = 3
 const MTU_CLOSE_ENOUGH: u64 = 20
@@ -29,9 +29,10 @@ fn Mtu.new(size: u64, most: u64) -> Mtu { Mtu { size, high: std.num.max(size, mo
 fn Mtu.next(m: Mtu, now: u64) -> Option<u64> {
     if m.trying > 0 { return .None }
     let high = if now >= m.again_at { m.most } else { m.high }
-    if high <= m.size || (high - m.size < MTU_CLOSE_ENOUGH && high != m.most) { return .None }
-    if high == m.most { return .Some(high) }
+    if high <= m.size { return .None }
     if m.size < ETHERNET && ETHERNET < high { return .Some(ETHERNET) }
+    if high == m.most { return .Some(high) }
+    if high - m.size < MTU_CLOSE_ENOUGH { return .None }
     .Some(m.size + (high - m.size) / 2)
 }
 
@@ -54,7 +55,8 @@ fn Mtu.on_probe_lost(mut m: Mtu, bytes: u64, now: u64) {
     m.tries += 1
     if m.tries < MTU_TRIES { return }
     m.tries = 0
-    m.high = std.num.max(m.size, bytes - 1)
+    // Between Ethernet and the most there is hardly a path, so that is not searched.
+    m.high = std.num.max(m.size, std.num.min(bytes - 1, ETHERNET))
     m.again_at = now + MTU_AGAIN
 }
 
