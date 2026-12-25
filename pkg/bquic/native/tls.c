@@ -488,7 +488,8 @@ int32_t bquic_tls_step(void *tls, const uint8_t *data, size_t len) {
     int rc = 1;
     if (!t->done) {
         rc = SSL_do_handshake(t->ssl);
-        t->done = rc == 1;
+        /* With 0-RTT a server's call also returns 1 when its own Finished or a HelloRetryRequest is out: nothing is proven yet. */
+        t->done = rc == 1 && SSL_is_init_finished(t->ssl);
         /* OpenSSL 3.5.10 would offer 0-RTT in a second ClientHello too, which the server refuses (its issue 33934). It looks
          * here whether to, and the first is out. */
         if (!t->done && !SSL_is_server(t->ssl) && SSL_get0_session(t->ssl)) SSL_SESSION_set_max_early_data(SSL_get0_session(t->ssl), 0);
@@ -503,7 +504,7 @@ int32_t bquic_tls_step(void *tls, const uint8_t *data, size_t len) {
         rc = 1;
         if (t->first == p && p->at == at) break;
     }
-    if (rc == 1) return 1;
+    if (rc == 1) return t->done;
     if (SSL_get_error(t->ssl, rc) == SSL_ERROR_WANT_READ) return t->done;
     char why[256] = "TLS failed";
     say_why(t->ssl, (uint8_t *)why, sizeof why);

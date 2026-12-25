@@ -82,7 +82,17 @@ fn meet_again(client: ClientTlsCtx, server: ServerTlsCtx, step: u64, name: str, 
     let up: Vec<(Level, std.bytes.Bytes)> = []
     turn(mut c, mut near, b"", mut up)
     for _ in 0..4 {
+        // The client is proven with the last byte of its Finished and not before.
+        let end = std.bytes.Bytes.new()
+        let proves = !up.is_empty() && up[up.len() - 1].0 == .Handshake
+        if proves {
+            let (i, n) = (up.len() - 1, up[up.len() - 1].1.len() - 1)
+            end.push_byte(up[i].1.byte(n))
+            up[i].1.truncate(n)
+        }
         let down = feed(mut s, mut far, up, step)
+        assert far.state != .Done && s.peer_key() == .None
+        if proves { turn(mut s, mut far, end.view_of(), mut down) }
         up = feed(mut c, mut near, down, step)
         if up.is_empty() { break }
     }
