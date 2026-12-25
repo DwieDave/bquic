@@ -491,6 +491,27 @@ test "the shortest reset is understood" {
     }
 }
 
+test "with a key every id of ours has a token that can be made again" {
+    let key: [u8; 32] = [5; 32]
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { reset_key: .Some(key), max_paths: 3 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        let _ = p.wait(50)
+        for w in p.ends[0].ways {
+            assert !w.theirs.is_empty()
+            for t in w.theirs { assert t.token == .Some(reset_token(key, t.cid)) }
+        }
+        // The server knows nothing any more but its key.
+        let (packet, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, "is anybody there? is anybody there?", false)?
+        assert p.ends[0].write_packet(mut packet, p.now)? > 21 && write_stateless_reset(key, packet.view_of(), mut out) > 0
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        assert p.ends[0].is_draining()
+    }
+}
+
 test "anybody can seal an Initial, and none of them does harm" {
     let dice = std.rand.seeded(11)
     provide { bquic.native.Native } {

@@ -245,6 +245,12 @@ fn random16() -> [u8; 16] needs { bquic.native.Native } {
     b
 }
 
+/// Another id of ours. With `key` its token can be made again when the connection is forgotten.
+fn new_mine(key: Option<[u8; 32]>, seq: u64) -> Mine needs { bquic.native.Native } {
+    let cid = random_cid()
+    Mine { seq, cid, token: if key is .Some(k) { reset_token(k, cid) } else { random16() } }
+}
+
 fn random_cid() -> bquic.wire.ConnectionId needs { bquic.native.Native } { bquic.wire.ConnectionId.from_bytes(random16()) ?? bquic.wire.ConnectionId.empty() }
 
 priv fn check_config(c: TransportConfig) fails { Error } {
@@ -325,7 +331,7 @@ pub fn Connection.client_with_tls(
     tls: ClientTlsCtx, server_name: str, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
     check_config(transport)?
-    let (me, dcid) = (Mine { seq: 0, cid: random_cid(), token: random16() }, random_cid())
+    let (me, dcid) = (new_mine(transport.reset_key, 0), random_cid())
     let params = std.bytes.Bytes.new()
     params_of(transport, me.cid).encode(mut params)
     let session = Tls.client(tls, server_name, params.view_of())?
@@ -347,7 +353,7 @@ priv fn serve(
     tls: ServerTlsCtx, h: bquic.wire.PacketHeader, original: Option<bquic.wire.ConnectionId>, transport: TransportConfig, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
     check_config(transport)?
-    let me = Mine { seq: 0, cid: random_cid(), token: random16() }
+    let me = new_mine(transport.reset_key, 0)
     let params = std.bytes.Bytes.new()
     bquic.wire.Params {
         original_dcid: .Some(original ?? h.dcid), retry_scid: if original is .Some(_) { .Some(h.dcid) } else { .None }, reset_token: .Some(me.token), ..params_of(transport, me.cid)
