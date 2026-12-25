@@ -33,6 +33,7 @@ struct Limits {
     uni: u64 = 0,
     streams_bidi: u64 = 0,
     streams_uni: u64 = 0,
+    datagram: u64 = 0,
 }
 
 /// Which streams have one direction only; an index into the pairs below.
@@ -43,6 +44,7 @@ priv const UNI: u64 = 1
 fn Limits.covers(l: Limits, old: Limits) -> bool {
     l.data >= old.data && l.bidi_local >= old.bidi_local && l.bidi_remote >= old.bidi_remote && l.uni >= old.uni
         && l.streams_bidi >= old.streams_bidi && l.streams_uni >= old.streams_uni
+        && l.datagram >= old.datagram
 }
 
 struct Streams {
@@ -445,6 +447,15 @@ priv fn Streams.wake(mut s: Streams, i: u64) {
     if s.slots[i].queued || s.slots[i].closed { return }
     s.slots[i].queued = true
     if s.slots[i].out.waiting() <= SMALL { s.small.push_back(i) } else { s.bulk.push_back(i) }
+}
+
+/// Whether a stream has more to send and only the peer's limit holds it, with bytes under way: then the line may well be full.
+/// Of one that nobody reads all has arrived, and it says nothing about the line.
+fn Streams.held(s: Streams) -> bool {
+    for i in 0..s.slots.len() {
+        if !s.slots[i].closed && (s.slots[i].blocked || s.dry.contains(i)) && s.slots[i].out.next > s.slots[i].out.ring.base { return true }
+    }
+    false
 }
 
 /// Whether there is a stream with little to send while another has much, so that a packet may go as `Urgent`.

@@ -41,15 +41,19 @@ fn take_from(mut c: Connection, fd: std.os.Fd, mut b: Burst) -> bool needs { bqu
     b.len() > 0
 }
 
-/// Sends what there is and takes what comes, for at most 5 ms. The connection has two addresses with a socket each, or the
-/// same one twice.
-fn pump(mut c: Connection, fd: std.os.Fd, other: std.os.Fd, mut b: Burst) needs { bquic.native.Native, std.sys.Clock, std.sys.Net } fails { Error, std.sys.IoError } {
+fn send_from(mut c: Connection, fd: std.os.Fd, other: std.os.Fd) needs { bquic.native.Native, std.sys.Clock, std.sys.Net } fails { Error, std.sys.IoError } {
     let out = std.bytes.Bytes.new()
     while c.write_packet(mut out, std.sys.Clock.now())? > 0 {
         let (from, to) = c.addressed()
         let _ = if from == place(fd)? { std.sys.Net.send_to(fd, to, out.view_of())? } else { std.sys.Net.send_to(other, to, out.view_of())? }
         out.clear()
     }
+}
+
+/// Sends what there is and takes what comes, for at most 5 ms. The connection has two addresses with a socket each, or the
+/// same one twice.
+fn pump(mut c: Connection, fd: std.os.Fd, other: std.os.Fd, mut b: Burst) needs { bquic.native.Native, std.sys.Clock, std.sys.Net } fails { Error, std.sys.IoError } {
+    send_from(mut c, fd, other)?
     let until = std.sys.Clock.now() + 5_000_000
     while std.sys.Clock.now() < until {
         let some = take_from(mut c, fd, mut b)?
@@ -132,6 +136,99 @@ test "iroh takes our 0-RTT when we come back" {
             assert c.close(7, "done", mut bye, std.sys.Clock.now())? > 0
             let _ = std.sys.Net.send_to(fd, to, bye.view_of())?
         }
+    }
+}
+
+/// The caller's own id, if `packet` is an Initial of version 1. A new one is a new connection, which may well be here before
+/// the last word of the one before.
+fn caller_of(packet: [u8]) -> Option<std.bytes.Bytes> {
+    if packet.len < 1_200 || packet[0] & 0xf0 != 0xc0 { return .None }
+    let at = 6 + packet[5].to_u64()
+    let id = std.bytes.Bytes.new()
+    id.push_bytes(packet[at + 1..at + 1 + packet[at].to_u64()])
+    .Some(id)
+}
+
+test "iroh comes back to us with 0-RTT, taken or not" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        for same in [true, false] {
+            let fd = udp()?
+            defer close(move fd)
+            tune(fd)
+            let here = place(fd)?
+            let ctx = ServerTlsCtx.with_raw_key(raw_key(2, "interop/1"))?
+            defer ctx.close()
+            // One that knows nothing of the first one's tickets.
+            let fresh = ServerTlsCtx.with_raw_key(raw_key(2, "interop/1"))?
+            defer fresh.close()
+            let child = start(path, ["connect", std.enc.hex_str(std.crypto.ed25519_public([2; 32])), "--addr", here.text(), "--early"])?
+            defer child.abort()
+            let (seen, b, until, early) = (std.bytes.Bytes.new(), Burst.new(), std.sys.Clock.now() + 8_000_000_000, false)
+            let lines: Vec<Connection> = Vec.new_linear()
+            defer std.Vec.drain_with(move lines) { move c => c.destroy() }
+            let (config, last_id) = (TransportConfig { early_data: true, max_paths: 8 }, std.bytes.Bytes.new())
+            while std.sys.Clock.now() < until && !(lines.len_linear() == 2 && lines[1].is_draining()) {
+                b.receive(fd)?
+                for i in 0..b.len() {
+                    let .Some(from) = b.addr(i) else { continue }
+                    let n = lines.len_linear()
+                    let who = caller_of(b.packet(i)) ?? last_id.clone()
+                    if n < 2 && who.view_of() != last_id.view_of() {
+                        last_id = move who
+                        let made = if n == 0 || same { Connection.server_with_tls(ctx, b.packet(i), config, here, from, std.sys.Clock.now())? } else { Connection.server_with_tls(fresh, b.packet(i), config, here, from, std.sys.Clock.now())? }
+                        lines.push_linear(move made)
+                    }
+                    if lines.len_linear() > 0 { lines[lines.len_linear() - 1].read_marked(b.packet(i), b.ecn(i), here, from, std.sys.Clock.now())? }
+                }
+                if lines.len_linear() == 0 { continue }
+                let last = lines.len_linear() - 1
+                while lines[last].next_event() is .Some(e) {
+                    let .StreamReadable { id: stream, .. } = e else { continue }
+                    if last == 1 && !lines[1].is_handshake_completed() { early = true }
+                    let got = std.bytes.Bytes.new()
+                    let r = lines[last].stream_read(stream, mut got, 1_000)?
+                    let _ = lines[last].stream_write(stream, got.view_of(), r.fin)?
+                }
+                send_from(mut lines[last], fd, fd)?
+                if lines[last].next_expiry_ns() is .Some(at) && at <= std.sys.Clock.now() { lines[last].handle_expiry(std.sys.Clock.now())? }
+            }
+            assert said(mut child, mut seen, "early")? == if same { "taken" } else { "refused" }
+            for _ in 0..25u64 { if !seen.to_str()?.contains("echo early") { let _ = heard(mut child, mut seen, "echo early", 200_000_000)? } }
+            // How early it is depends on when iroh's app writes.
+            assert (same || !early) && seen.to_str()?.contains("echo hello from rust") && seen.to_str()?.contains("echo early from rust")
+        }
+    }
+}
+
+test "iroh tells us where it sees us" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        let child = start(path, ["serve", "--observe"])?
+        defer child.abort()
+        let seen = std.bytes.Bytes.new()
+        let id: [u8; 32] = [0; 32]
+        let _ = std.enc.hex_decode(said(mut child, mut seen, "id")?, mut id)?
+        let to = std.sys.SocketAddr.parse(said(mut child, mut seen, "addr")?)?
+        let fd = udp()?
+        defer close(move fd)
+        let here = place(fd)?
+        let ctx = ClientTlsCtx.with_raw_key(raw_key(1, "interop/1"), id)?
+        defer ctx.close()
+        let c = Connection.client_with_tls(ctx, "", TransportConfig { take_observed: true }, here, to, std.sys.Clock.now())?
+        defer c.destroy()
+        let (b, told, until): (Burst, Option<std.sys.SocketAddr>, u64) = (Burst.new(), .None, std.sys.Clock.now() + 5_000_000_000)
+        while told is .None && std.sys.Clock.now() < until {
+            pump(mut c, fd, fd, mut b)?
+            while c.next_event() is .Some(e) { if e is .ObservedAddress { path: 0, addr } { told = .Some(addr) } }
+        }
+        // iroh's socket is for IPv6 as well, and to that our address is ::ffff:127.0.0.1.
+        let mapped = std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1])
+        assert told == .Some(here) || told == .Some(std.sys.SocketAddr.v6(mapped, here.port()))
     }
 }
 
@@ -293,12 +390,30 @@ test "from a relay we find the direct path to iroh" {
     }
 }
 
+struct Held { at: u64, to: std.sys.SocketAddr, bytes: std.bytes.Bytes }
+
+/// `pump`, with what goes out of `fd` 20 ms late.
+fn pump_late(mut c: Connection, fd: std.os.Fd, other: std.os.Fd, mut b: Burst, mut held: std.VecDeque<Held>) needs { bquic.native.Native, std.sys.Clock, std.sys.Net } fails { Error, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    while c.write_packet(mut out, std.sys.Clock.now())? > 0 {
+        let (from, to) = c.addressed()
+        if from == place(fd)? { held.push_back(Held { at: std.sys.Clock.now() + 20_000_000, to, bytes: out.clone() }) } else { let _ = std.sys.Net.send_to(other, to, out.view_of())? }
+        out.clear()
+    }
+    loop {
+        let due = if held.front() is .Some(h) { h.at <= std.sys.Clock.now() } else { false }
+        if !due { break }
+        if move held.pop_front() is .Some(h) { let _ = std.sys.Net.send_to(fd, h.to, h.bytes.view_of())? }
+    }
+    pump(mut c, fd, other, mut b)?
+}
+
 test "iroh opens a direct path to us" {
     provide { std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }
-        // iroh is told of the first only.
+        // iroh is told of the first only. It keeps no more than one direct path, the faster one, so the first has to be slow.
         let fd = udp()?
         defer close(move fd)
         let other = udp()?
@@ -325,12 +440,13 @@ test "iroh opens a direct path to us" {
             }
         }
         assert lines.len_linear() == 1
-        while !lines[0].is_handshake_completed() && std.sys.Clock.now() < until { pump(mut lines[0], fd, other, mut b)? }
+        let held: std.VecDeque<Held> = std.VecDeque.new()
+        while !lines[0].is_handshake_completed() && std.sys.Clock.now() < until { pump_late(mut lines[0], fd, other, mut b, mut held)? }
         lines[0].add_address(direct)?
         // It gets its echo, after which it goes, only once the path is there.
         let waiting: Vec<bquic.wire.StreamId> = []
         while !lines[0].is_draining() && std.sys.Clock.now() < until {
-            pump(mut lines[0], fd, other, mut b)?
+            pump_late(mut lines[0], fd, other, mut b, mut held)?
             while lines[0].next_event() is .Some(e) {
                 if e is .StreamReadable { id: stream, .. } { waiting.push(stream) }
                 told.push(e)

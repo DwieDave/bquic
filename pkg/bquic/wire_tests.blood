@@ -2,7 +2,7 @@
 namespace bquic
 
 /// `rate`: bytes in a second. `queue`: how long a packet may wait, in ns; what would wait longer is dropped.
-struct Rated { rate: u64, queue: u64, delay: u64, free_at: [u64; 2], air: [std.VecDeque<Flying>; 2] }
+struct Rated { rate: u64, queue: u64, delay: u64, free_at: [u64; 2], air: [std.VecDeque<Flying>; 2], dropped: u64 }
 
 @derive(Copy, Show)
 struct Counted {
@@ -14,13 +14,18 @@ struct Counted {
     /// Packets that say that the stream is at its limit, and how many limits it was told.
     blocked: u64,
     limits: u64,
+    /// Packets that the queue had no room for in the second half.
+    late: u64,
 }
 
 fn Counted.rate(c: Counted) -> u64 { c.read * 1_000_000_000 / c.span }
 
 fn Rated.put(mut l: Rated, to: u64, bytes: std.bytes.Bytes, now: u64) {
     let from = std.num.max(l.free_at[to], now)
-    if from - now > l.queue { return }
+    if from - now > l.queue {
+        l.dropped += 1
+        return
+    }
     l.free_at[to] = from + bytes.len() * 1_000_000_000 / l.rate
     l.air[to].push_back(Flying { at: l.free_at[to] + l.delay, bytes: bytes.clone(), mark: .NotEct })
 }
@@ -34,8 +39,10 @@ fn pour(config: TransportConfig, move l: Rated, secs: u64) -> Counted needs { bq
     let id = p.ends[0].open_bidi_stream()?
     let (block, got, out) = (std.bytes.Bytes.zeroed(65_536), std.bytes.Bytes.new(), std.bytes.Bytes.new())
     let (start, packets, bytes) = (p.now, p.ends[0].pkt_sent, p.ends[0].bytes_sent)
-    let n = Counted { read: 0, span: (secs - 1) * 1_000_000_000, packets: 0, bytes: 0, blocked: 0, limits: 1 }
+    let n = Counted { read: 0, span: (secs - 1) * 1_000_000_000, packets: 0, bytes: 0, blocked: 0, limits: 1, late: 0 }
+    let half: Option<u64> = .None
     while p.now < start + secs * 1_000_000_000 {
+        if half is .None && p.now >= start + secs * 500_000_000 { half = .Some(l.dropped) }
         while p.ends[0].stream_write(id, block.view_of(), false)? == block.len() {}
         for i in 0..2u64 {
             loop {
@@ -69,12 +76,13 @@ fn pour(config: TransportConfig, move l: Rated, secs: u64) -> Counted needs { bq
             if p.now >= start + 1_000_000_000 { n.read += r.bytes_read }
         }
     }
+    n.late = l.dropped - (half ?? 0)
     n.packets = p.ends[0].pkt_sent - packets
     n.bytes = p.ends[0].bytes_sent - bytes
     n
 }
 
-fn line_of(rate: u64) -> Rated { Rated { rate, queue: 100_000_000, delay: 50_000_000, free_at: [0, 0], air: [std.VecDeque.new(), std.VecDeque.new()] } }
+fn line_of(rate: u64) -> Rated { Rated { rate, queue: 100_000_000, delay: 50_000_000, free_at: [0, 0], air: [std.VecDeque.new(), std.VecDeque.new()], dropped: 0 } }
 
 test "a stream at its limit sends whole packets, and says once for each limit that it waits" {
     provide { bquic.native.Native } {
@@ -87,5 +95,30 @@ test "a stream at its limit sends whole packets, and says once for each limit th
             assert n.bytes / n.packets > 1_400 && n.blocked > 0 && n.blocked <= n.limits + n.limits / 4
             assert n.rate() > least
         }
+    }
+}
+
+test "a stream that only its window holds back does not run into a short queue" {
+    provide { bquic.native.Native } {
+        let t = TransportConfig { keep_alive_ms: 1_000, congestion_control: .Bbr, initial_max_stream_data_bidi_local: 1_250_000, initial_max_stream_data_bidi_remote: 1_250_000, max_stream_window: 0 }
+        let n = pour(t, Rated { queue: 20_000_000, ..line_of(11_000_000) }, 25)?
+        assert n.late == 0 && n.rate() > 10_500_000
+    }
+}
+
+test "a stream that nobody reads is not taken for a full line" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { keep_alive_ms: 1_000, initial_max_stream_data_bidi_remote: 5_000 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        let (id, block, held) = (p.ends[0].open_bidi_stream()?, std.bytes.Bytes.zeroed(50_000), false)
+        let _ = p.ends[0].stream_write(id, block.view_of(), false)?
+        for _ in 0..10u64 {
+            let _ = p.step()?
+            if p.ends[0].streams.held() { held = true }
+        }
+        assert held
+        p.run(500)?
+        assert !p.ends[0].streams.held()
     }
 }

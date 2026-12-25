@@ -221,3 +221,9 @@ test "the room for all streams grows while it holds the peer back, and only then
         assert b.whole.size == grown
     }
 }
+
+test "a server that allows less than its ticket said is found out, in datagrams too" {
+    let old = Limits { data: 10, bidi_local: 10, bidi_remote: 10, uni: 10, streams_bidi: 10, streams_uni: 10, datagram: 10 }
+    assert old.covers(old) && Limits { datagram: 11, ..old }.covers(old)
+    assert !Limits { datagram: 9, ..old }.covers(old) && !Limits { data: 9, ..old }.covers(old) && !Limits { streams_uni: 9, ..old }.covers(old)
+}

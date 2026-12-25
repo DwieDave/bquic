@@ -489,6 +489,8 @@ priv fn limits_in(p: bquic.wire.Params) -> Limits {
     Limits {
         data: p.initial_max_data, bidi_local: p.initial_max_stream_data_bidi_local, bidi_remote: p.initial_max_stream_data_bidi_remote
         uni: p.initial_max_stream_data_uni, streams_bidi: p.initial_max_streams_bidi, streams_uni: p.initial_max_streams_uni
+        // RFC 9221, section 3.
+        datagram: p.max_datagram_frame_size
     }
 }
 
