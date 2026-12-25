@@ -20,6 +20,11 @@ enum Item {
     Abandon { path: u32, code: u64 },
     Status { path: u32 },
     MaxPathId,
+    Address { seq: u64 },
+    NoAddress { seq: u64 },
+    ReachOut { round: u64, seq: u64 },
+    /// Where we see the peer on this path.
+    Observed { path: u32 },
 }
 
 @derive(Copy, Eq)

@@ -51,7 +51,7 @@ fn blank_way(id: u32, stage: Stage, move net: bquic.recovery.Path, local: std.sy
         id, stage, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [], mine_next: 0, theirs: [], retired_to: 0
         proven: false, before: .None, came: 0, went: 0, stuck: false, phase_from: .None, pace_at: NEVER
         answer: .None, asked: [], ask_at: NEVER, asks: 0, asked_wide: false, told: false, ping: false, heard_at: now, kept_at: now
-        backup: false, status_seq: 0, their_backup: false, their_seq: .None, until: NEVER
+        backup: false, status_seq: 0, their_backup: false, their_seq: .None, tell: false, seen_seq: .None, seen_as: .None, until: NEVER
     }
 }
 
@@ -125,6 +125,7 @@ priv fn Connection.ask(mut c: Connection, w: u64, now: u64) {
     c.ways[w].asks = 0
     c.ways[w].asked_wide = false
     c.ways[w].ask_at = now
+    c.ways[w].tell = c.tells()
 }
 
 fn Connection.open_way(mut c: Connection, w: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) needs { bquic.native.Native } {
@@ -167,6 +168,7 @@ fn Connection.lose_all(mut c: Connection, w: u64) {
 
 /// The peer is where we asked.
 fn Connection.on_answer(mut c: Connection, data: u64, now: u64) {
+    if c.nat.on && c.nat.on_answer(data, c.here, c.there, c.role is .Client) { return }
     for w in 0..c.ways.len() {
         if c.ways[w].stage != .Open || !c.ways[w].asked.contains(data) { continue }
         c.ways[w].asked.clear()
@@ -281,6 +283,7 @@ fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic.native.Native
             }
         }
     }
+    if now >= c.nat.at { c.nat.tick(now) }
     let w: u64 = 0
     while w < c.ways.len() {
         if c.ways[w].stage == .Left && now >= c.ways[w].until { c.forget_way(w, now) } else { w += 1 }
@@ -352,9 +355,26 @@ fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64)
         if c.ways[w].stage != .Open || c.ways[w].theirs.is_empty() { continue }
         c.scraps[APP].clear()
         bquic.wire.put_frame(mut c.scraps[APP], .PathResponse { data: s.data })
+        if c.nat.on && c.role is .Client && !c.reaches(s.remote) {
+            // The server's question came through, so ours will.
+            let data = c.nat.ask(s.remote)
+            bquic.wire.put_frame(mut c.scraps[APP], .PathChallenge { data })
+        }
         c.sent_from = s.local
         c.sent_to = s.remote
         return c.seal_aside(w, 0, s.most, mut out, now)
+    }
+    if c.main() is .Some(w) && c.ways[w].proven {
+        while (try c.nat.todo.pop()).ok() is .Some(to) {
+            if c.reaches(to) { continue }
+            let data = c.nat.ask(to)
+            c.scraps[APP].clear()
+            bquic.wire.put_frame(mut c.scraps[APP], .PathChallenge { data })
+            c.sent_from = c.ways[w].local
+            c.sent_to = to
+            // A short one: it may go to somebody who has nothing to do with us.
+            return c.seal_aside(w, 0, 0, mut out, now)
+        }
     }
     for i in 0..c.probes.len() {
         if c.probes[i].at > now || c.probes[i].tries >= TRIES { continue }
@@ -371,6 +391,12 @@ fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64)
         return c.seal_aside(w, 1, bquic.wire.MIN_INITIAL_DATAGRAM, mut out, now)
     }
     0
+}
+
+/// Whether a path to there is open and proven.
+priv fn Connection.reaches(c: Connection, to: std.sys.SocketAddr) -> bool {
+    for w in c.ways { if w.stage == .Open && w.proven && w.remote == to { return true } }
+    false
 }
 
 fn Connection.probe_at(c: Connection) -> u64 {

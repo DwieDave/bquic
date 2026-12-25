@@ -57,6 +57,13 @@ pub struct TransportConfig {
     pub path_idle_ms: u64 = 0,
     /// On a path on which nothing came for so long, we ask. 0: never.
     pub path_keep_alive_ms: u64 = 0,
+    /// How many addresses of the peer we keep to look for a direct path (`Connection.reach_out`), at most 255. 0: we don't.
+    /// Needs `max_paths`.
+    pub max_peer_addresses: u64 = 0,
+    /// Tells the peer at which address we see it, if it wants to know.
+    pub send_observed: bool = false,
+    /// Wants to know from the peer.
+    pub take_observed: bool = false,
 }
 
 /// How a connection ended: by QUIC itself or by the application.
@@ -140,4 +147,9 @@ pub enum Event {
     PathClosed { id: u32, code: u64 },
     /// The peer says whether the path is only for when no other is left.
     PathStatus { id: u32, backup: bool },
+    /// The server may be reached here, or no longer: `Connection.reach_out` tries.
+    AddressAdded { addr: std.sys.SocketAddr },
+    AddressRemoved { addr: std.sys.SocketAddr },
+    /// The peer sees us at this address.
+    ObservedAddress { path: u32, addr: std.sys.SocketAddr },
 }
