@@ -1,0 +1,23 @@
+namespace bquic
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidConfig { detail: str },
+    InvalidArgument { detail: str },
+    TlsError { detail: str },
+    ProtocolError { detail: str },
+    InvalidState { detail: str },
+    StreamNotFound { id: u64 },
+    StreamLimit,
+    StreamState { detail: str },
+    FlowControl,
+    WouldBlock,
+    Closed { is_application: bool, code: u64, reason: str },
+    Draining,
+    Timeout,
+    BufferTooSmall { needed: u64 },
+    VersionNegotiation,
+    IoError { detail: str },
+    OutOfMemory,
+    InternalError { detail: str },
+}

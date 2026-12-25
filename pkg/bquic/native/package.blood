@@ -8,9 +8,18 @@ Package {
             "bquic_mask_new",
             "bquic_mask_free",
             "bquic_mask",
+            "bquic_tls_ctx_raw",
+            "bquic_tls_ctx_free",
+            "bquic_tls_new",
+            "bquic_tls_free",
+            "bquic_tls_step",
+            "bquic_tls_waiting",
+            "bquic_tls_take",
+            "bquic_tls_alpn",
+            "bquic_tls_peer_key",
         ]
         common: Link {
-            c_sources: ["mask.c"]
+            c_sources: ["mask.c", "tls.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
             libs: ["ssl", "crypto"]
         }

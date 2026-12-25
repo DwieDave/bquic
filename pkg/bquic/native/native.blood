@@ -5,4 +5,14 @@ pub shareable extern service Native {
     pub fn mask_new(key: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bquic_mask_new"
     pub fn mask_free(ctx: std.ffi.MutPtr<u8>) = "bquic_mask_free"
     pub fn mask(ctx: std.ffi.MutPtr<u8>, src: [u8], mut out: [u8]) -> i32 = "bquic_mask"
+
+    pub fn tls_ctx_raw(is_server: u32, seed: [u8], peer: [u8], alpn: [u8], groups: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bquic_tls_ctx_raw"
+    pub fn tls_ctx_free(ctx: std.ffi.MutPtr<u8>) = "bquic_tls_ctx_free"
+    pub fn tls_new(ctx: std.ffi.MutPtr<u8>, is_server: u32, params: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bquic_tls_new"
+    pub fn tls_free(tls: std.ffi.MutPtr<u8>) = "bquic_tls_free"
+    pub fn tls_step(tls: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "bquic_tls_step"
+    pub fn tls_waiting(tls: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "bquic_tls_waiting"
+    pub fn tls_take(tls: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "bquic_tls_take"
+    pub fn tls_alpn(tls: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "bquic_tls_alpn"
+    pub fn tls_peer_key(tls: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "bquic_tls_peer_key"
 }
