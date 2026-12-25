@@ -60,9 +60,8 @@ priv const RESET_MOST: u64 = 42
 /// connection nothing else tells the peer. `key` is the `TransportConfig.reset_key` with which the connection was made.
 ///
 /// 0: `packet` gets no answer, because it is too short or belongs to a handshake. The answer is always shorter than what
-/// came, so two ends that both know nothing do not go on answering each other. How many go out in a second is for the caller
-/// to limit.
-pub fn write_stateless_reset(key: [u8; 32], packet: [u8], mut out: std.bytes.Bytes) -> u64 needs { bquic.native.Native } {
+/// came, so two ends that both know nothing do not go on answering each other.
+fn write_stateless_reset(key: [u8; 32], packet: [u8], mut out: std.bytes.Bytes) -> u64 needs { bquic.native.Native } {
     if packet.len() <= RESET_LEAST || packet[0] & 0x80 != 0 { return 0 }
     let .Ok(cid) = try bquic.wire.ConnectionId.from_bytes(packet[1..1 + CID_LEN]) else { return 0 }
     let len = std.num.min(packet.len() - 1, RESET_MOST)
@@ -74,4 +73,29 @@ pub fn write_stateless_reset(key: [u8; 32], packet: [u8], mut out: std.bytes.Byt
     out.set(start, out.byte(start) & 0x3f | 0x40)
     out.push_bytes(reset_token(key, cid))
     len
+}
+
+/// Answers packets that belong to no connection, one for each socket. Anybody can send such packets, with any address as
+/// theirs, so only so many get an answer (RFC 9000, section 21.11).
+pub struct Resets {
+    priv key: [u8; 32],
+    priv per_second: u64,
+    priv left: u64,
+    priv since: u64,
+}
+
+/// `key` is the `TransportConfig.reset_key` with which the connections were made.
+pub fn Resets.new(key: [u8; 32], per_second: u64, now_ns: u64) -> Resets { Resets { key, per_second, left: per_second, since: now_ns } }
+
+/// Appends the stateless reset that answers `packet`, and gives its length. 0: it gets none, because it is none that a
+/// connection of ours could have got, or because this second had its answers.
+pub fn Resets.answer(mut r: Resets, packet: [u8], mut out: std.bytes.Bytes, now_ns: u64) -> u64 needs { bquic.native.Native } {
+    if std.u64.saturating_sub(now_ns, r.since) >= 1_000_000_000 {
+        r.since = now_ns
+        r.left = r.per_second
+    }
+    if r.left == 0 { return 0 }
+    let n = write_stateless_reset(r.key, packet, mut out)
+    if n > 0 { r.left -= 1 }
+    n
 }

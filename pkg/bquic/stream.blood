@@ -140,10 +140,12 @@ struct Window {
 fn Window.new(size: u64, most: u64, now: u64) -> Window { Window { size, most: std.num.max(size, most), since: now, since_at: 0 } }
 
 /// `read`: how much was read in all, `told`: how far the peer may go, as it knows it. Gives how far it may go now, when it is
-/// time to say so: after each sixteenth. With an eighth, as is
-/// usual, a stream that the window holds back gets an eighth less than the window allows.
+/// time to say so: after each sixteenth. With an eighth, as is usual, a stream that the window holds back gets an eighth less
+/// than the window allows.
 fn Window.next(mut w: Window, read: u64, told: u64, now: u64, round_trip: u64) -> Option<u64> {
-    if read + w.size < told + w.size / 16 { return .None }
+    // Small windows keep to the eighth, or a few hundred bytes would be worth a packet.
+    let step = std.num.max(w.size / 16, std.num.min(w.size / 8, 4_096))
+    if read + w.size < told + step { return .None }
     if read >= w.since_at + w.size {
         if now - w.since < 2 * round_trip { w.size = std.num.min(w.size * 2, w.most) }
         w.since = now

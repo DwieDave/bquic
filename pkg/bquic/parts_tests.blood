@@ -639,3 +639,18 @@ test "iroh comes back after our Retry and gets its echo" {
         assert retries > 0 && said(mut child, mut seen, "echo")? == "hello from rust"
     }
 }
+
+test "only so many resets go out in a second" {
+    let (key, packet): ([u8; 32], std.bytes.Bytes) = ([5; 32], std.bytes.Bytes.zeroed(60))
+    packet.set(0, 0x41)
+    provide { bquic.native.Native } {
+        let (r, out) = (Resets.new(key, 3, 0), std.bytes.Bytes.new())
+        for now in [0u64, 999_999_999, 1_000_000_000, 5_000_000_000] {
+            // What gets no answer anyway takes nobody's place.
+            assert r.answer("short", mut out, now) == 0
+            let given: u64 = 0
+            for _ in 0..10u64 { if r.answer(packet.view_of(), mut out, now) > 0 { given += 1 } }
+            assert given == if now == 999_999_999 { 0 } else { 3 }
+        }
+    }
+}

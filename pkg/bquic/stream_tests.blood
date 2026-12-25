@@ -103,3 +103,10 @@ test "an end without bytes goes out, and again when it is lost" {
     s.on_acked(0, 0, true)
     assert s.is_done() && s.piece(0, 0) == .None
 }
+
+test "new room is told after a sixteenth, and in small windows after an eighth" {
+    for (size, step) in [(1_600_000u64, 100_000u64), (40_000, 4_096), (800, 100)] {
+        let w = Window.new(size, 0, 0)
+        assert w.next(step - 1, size, 1, 1) == .None && w.next(step, size, 1, 1) == .Some(size + step)
+    }
+}
