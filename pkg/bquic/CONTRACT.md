@@ -25,23 +25,39 @@ The same names, arguments and meaning as `quic` in blood-iroh 0.1.1, so that `ir
 
 | Group | Functions |
 |---|---|
-| Contexts | `ClientTlsCtx.new`, `.with_raw_key`, `.pin_ca`, `.close`; `ServerTlsCtx.new`, `.with_raw_key`, `.close` |
+| Contexts | `ClientTlsCtx.with_raw_key`, `.close`; `ServerTlsCtx.with_raw_key`, `.close` |
 | Making one | `Connection.client_with_tls`, `.server_with_tls`, `.server_after_retry`, `.destroy`; `write_retry`, `write_version_negotiation` |
-| Packets | `Connection.read_packet`, `.write_packet`, `.write_packets_batch`, `.write_burst` |
+| Packets | `Connection.read_packet`, `.read_marked`, `.write_packet`, `.write_burst` |
 | Time | `Connection.next_expiry_ns`, `.handle_expiry` |
 | State | `Connection.role`, `.is_handshake_completed`, `.is_closing`, `.is_draining`, `.is_closed`, `.close_info`, `.negotiated_alpn`, `.peer_raw_key`, `.remote_params`, `.stats` |
 | Streams | `Connection.open_bidi_stream`, `.open_uni_stream`, `.stream_write`, `.stream_finish`, `.stream_read`, `.stream_reset`, `.stream_stop_sending`, `.stream_state`, `.streams_bidi_left`, `.streams_uni_left`, `.max_data_left` |
 | Datagrams | `Connection.send_datagram`, `.recv_datagram`, `.max_datagram_size` |
 | Paths | `Connection.migrate`, `.remote_addr`, `.local_scids`, `.initiate_key_update` |
 | Events and ending | `Connection.next_event`, `.close` |
-| Sockets | `Burst.new`, `.len`, `.packet`, `.addr`, `.alike`, `.piece`, `.receive`, `.send`, `.send_on`; `tune`, `beside`, `peer_of` |
-| TLS over TCP | `TlsPipe.client`, `.server`, `.open`, `.seal`, `.rekey`, `.close` |
+| Sockets | `Burst.new`, `.len`, `.packet`, `.addr`, `.ecn`, `.alike`, `.piece`, `.receive`, `.send`, `.send_on`; `tune`, `beside`, `peer_of` |
 
-Types: `TransportConfig`, `ClientConfig`, `ServerConfig`, `RawKeyConfig`, `Error`, `Event`, `CloseInfo`, `ConnStats`, `RemoteParams`, `StreamState`, `StreamRead`, `PacketBatch`, `Role`.
+Types: `TransportConfig`, `RawKeyConfig`, `Error`, `Event`, `CloseInfo`, `ConnStats`, `RemoteParams`, `StreamState`, `StreamRead`.
 
 `ConnectionId`, `StreamId`, `PacketHeader` and `parse_packet_header` are `bquic.wire`'s, because `wire` cannot depend on `bquic`. A caller names them there.
 
-New, for multipath: `Connection.open_path(local, remote, now) -> u32`, `.close_path(id, code, now)`, `.set_path_status(id, status)`, `.paths()`, and the events `PathOpened`, `PathClosed`, `AddressObserved`. `migrate` stays: with a peer that has multipath it opens a path and moves there, with others it is RFC 9000's migration.
+**Not there yet.** Everything else in this file is in the code.
+
+| What | State |
+|---|---|
+| `ClientTlsCtx.new` with `ClientConfig`, `ServerTlsCtx.new` with `ServerConfig` (certificates, own roots), `ClientTlsCtx.pin_ca`, `TlsPipe.client`, `.server`, `.open`, `.seal`, `.rekey`, `.close` | not begun; as in blood-iroh's `quic` |
+| `peer_of`, `Connection.read_marked` and `Burst.ecn` | written, come with the next commit |
+| Sending a stateless reset | written, not yet merged |
+| 0-RTT | not planned |
+
+New, for multipath (`TransportConfig.max_paths` above 1, and the peer wants it too): `Connection.is_multipath`, `.open_path(local, remote, backup, now) -> u32` (client only), `.close_path(id, code, now)`, `.set_path_backup(id, backup)`, `.paths()`, `.addressed()` (from and to of the packet written last), and the events `PathOpened`, `PathClosed`, `PathStatus`. `migrate` stays: with a peer that has multipath it opens a path and moves there, with others it is RFC 9000's migration.
+
+New, for direct paths (`max_peer_addresses` above 0 on both sides, needs multipath): `Connection.add_address(addr)`, `.remove_address(addr)`, `.peer_addresses()`, `.reach_out(now)`, and the events `AddressAdded`, `AddressRemoved`. The server's `add_address` tells the client at once. Only the client begins a round, with `reach_out`, and it needs an address of its own first. A path that is found comes as `PathOpened` and is a backup until `set_path_backup(id, false)`. When to begin the next round is the application's to decide.
+
+New, for address discovery: `send_observed` and `take_observed`, each on its own, and the event `ObservedAddress { path, addr }`: where the peer sees us.
+
+New, for ECN: `Burst.ecn(i)` gives the mark a packet came with, and `Connection.read_marked(packet, ecn, local, remote, now)` takes it. `write_burst` marks what goes out and `Burst.send` puts it on the wire. `read_packet` is `read_marked` without a mark: then the peer hears of none and stops marking, and nothing else changes.
+
+`initiate_key_update` fails until the peer has acknowledged something under the present keys and the old ones are gone, three PTOs after a change, also after one of the peer's (RFC 9001, 6.5).
 
 ## What bquic.wire offers
 

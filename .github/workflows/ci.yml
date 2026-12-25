@@ -1,0 +1,157 @@
+# Builds and tests on Linux and macOS. It has no secrets and may only read: what it builds gets into the repository by
+# hand or not at all, see pkg/bquic/native/README.md.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD: 0.0.23
+  # The commit of Blood's tag v0.0.23, and its installer there.
+  BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
+  INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+  # iroh 1.7.0 as the tests' other end: pkg/iroh/interop of blood-iroh, which has the same owner, at its tag v0.1.1.
+  PEER: https://github.com/${{ github.repository_owner }}/blood-iroh
+  PEER_COMMIT: 951dc6e90304e819362fe468e8a4f8a98a298b2d
+  RUST: 1.99.1
+  # ubuntu:22.04. What is compiled against a newer glibc than 2.37 can ask for functions older systems do not have.
+  BUILD_IMAGE: ubuntu@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+
+jobs:
+  test:
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux-x86_64
+            runner: ubuntu-24.04
+            blood_sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - system: linux-arm64
+            runner: ubuntu-24.04-arm
+            blood_sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+          - system: macos-arm64
+            runner: macos-26
+            blood_sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        env:
+          SYSTEM: ${{ matrix.system }}
+          SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh" -o install.sh
+          echo "$INSTALLER_SHA256  install.sh" | shasum -a 256 -c
+          archive=blood-$BLOOD-$SYSTEM.tar.gz
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$BLOOD/$archive" -o "$archive"
+          # The installer compares, with the hash from this file and not with one that lies beside the archive.
+          echo "$SHA256  $archive" > sums
+          sh install.sh --version "$BLOOD" --archive "$archive" --checksums sums
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      # The libraries come from their source in every run and never from a cache: that is what these two steps are for.
+      - name: Build OpenSSL twice and compare
+        if: runner.os == 'Linux'
+        run: |
+          build() {
+            mkdir "$RUNNER_TEMP/$1"
+            cp pkg/bquic/native/native.sh pkg/bquic/native/openssl.patch "$RUNNER_TEMP/$1"
+            docker run --rm -v "$RUNNER_TEMP/$1:/src" "$BUILD_IMAGE" sh -euc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -qqy gcc make patch perl curl ca-certificates > /dev/null
+              /src/native.sh
+              dpkg-query -W gcc gcc-11 binutils libc6-dev make patch perl curl > /src/built-with.txt'
+          }
+          build 1 & first=$!
+          build 2
+          wait "$first"
+          cd "$RUNNER_TEMP"
+          (cd "$GITHUB_WORKSPACE/pkg/bquic/native" && grep -E '^[0-9a-f]{64}  ' README.md | sha256sum -c)
+          (cd 1/linux/lib && sha256sum *.a) | tee 1/SHA256SUMS
+          (cd 2/linux/lib && sha256sum *.a) | tee 2/SHA256SUMS
+          diff -r 1 2
+          cat 1/built-with.txt
+          echo "commit $GITHUB_SHA, run $GITHUB_RUN_ID" | tee 1/commit.txt
+          # Those for x86-64 are in the repository and have to be these. For arm64 there are none: it uses the new ones.
+          there=$GITHUB_WORKSPACE/pkg/bquic/native/linux
+          if [ "$(uname -m)" = x86_64 ]; then diff -r 1/linux "$there"; else rm -rf "$there"; cp -R 1/linux "$there"; fi
+
+      - name: Build OpenSSL twice and compare
+        if: runner.os == 'macOS'
+        env:
+          # The libraries in the repository were built with newer tools than GitHub has, which give other bytes. So these two
+          # are compared with each other, and those in the repository with the hashes in the README.
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+        run: |
+          (cd pkg/bquic/native && grep -E '^[0-9a-f]{64}  ' README.md | shasum -a 256 -c)
+          build() {
+            mkdir "$RUNNER_TEMP/$1"
+            cp pkg/bquic/native/native.sh pkg/bquic/native/openssl.patch "$RUNNER_TEMP/$1"
+            "$RUNNER_TEMP/$1/native.sh"
+          }
+          build 1 & first=$!
+          build 2
+          wait "$first"
+          for n in 1 2; do
+            (cd "$RUNNER_TEMP/$n/macos/lib" && shasum -a 256 *.a) | tee "$RUNNER_TEMP/$n/SHA256SUMS"
+            (xcodebuild -version && clang --version && echo "SDK $(xcrun --show-sdk-version)") | tee "$RUNNER_TEMP/$n/built-with.txt"
+          done
+          diff -r "$RUNNER_TEMP/1" "$RUNNER_TEMP/2"
+          echo "commit $GITHUB_SHA, run $GITHUB_RUN_ID" | tee "$RUNNER_TEMP/1/commit.txt"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # Only from main: a pull request or another branch may have changed what is built.
+        if: matrix.system != 'linux-arm64' && github.ref == 'refs/heads/main'
+        with:
+          name: native-${{ matrix.system }}
+          path: |
+            ${{ runner.temp }}/1/linux
+            ${{ runner.temp }}/1/macos
+            ${{ runner.temp }}/1/SHA256SUMS
+            ${{ runner.temp }}/1/built-with.txt
+            ${{ runner.temp }}/1/commit.txt
+          if-no-files-found: error
+
+      # The finished test program, as long as nothing it is made from changes. A pull request can read this cache of main's
+      # but not write it: what it saves is only for itself.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: peer
+        with:
+          path: ${{ runner.temp }}/peer/pkg/iroh/interop/target/release/iroh-interop
+          key: peer-${{ matrix.system }}-${{ matrix.runner }}-${{ env.RUST }}-${{ env.PEER_COMMIT }}
+
+      # Not inside this repository, where `blood check` would take blood-iroh's packages for ours.
+      - name: Build the peer that runs iroh
+        if: steps.peer.outputs.cache-hit != 'true'
+        run: |
+          git init -q "$RUNNER_TEMP/peer"
+          cd "$RUNNER_TEMP/peer"
+          git fetch -q --depth 1 "$PEER" "$PEER_COMMIT"
+          git checkout -q FETCH_HEAD
+          cd pkg/iroh/interop
+          rustup toolchain install "$RUST" --profile minimal
+          cargo "+$RUST" build --release --locked
+
+      - run: blood check
+      - run: blood test
+        if: ${{ !cancelled() }}
+        env:
+          # With this set, the tests against iroh fail when the program is not there. Without it they would pass untested.
+          IROH_INTEROP: ${{ runner.temp }}/peer/pkg/iroh/interop/target/release/iroh-interop
+      - run: blood lint
+        if: ${{ !cancelled() }}

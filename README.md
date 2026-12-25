@@ -1,3 +1,78 @@
 # bquic
 
-QUIC written in Blood. Work in progress.
+QUIC v1 written in [Blood](https://github.com/anomalyco/blood). It speaks to [iroh](https://github.com/n0-computer/iroh) 1.7.0, and is made to take the place of ngtcp2 in blood-iroh.
+
+**Pre-alpha and unaudited. Don't use it to protect anything.** Nobody has reviewed this code. The handshake is OpenSSL's; packets are sealed by Blood's `std.crypto`, which Blood itself calls unaudited.
+
+There is no release yet, and no measured speed: see [Not verified](#not-verified).
+
+## What it is
+
+A `Connection` has no socket and no clock. The program gives it the packets that came and the time, and takes from it the packets that are to go. `Burst` sends and receives them, many with one call to the system.
+
+| Package | Folder | What it does | C |
+|---|---|---|---|
+| `bquic` | `pkg/bquic` | the connection: handshake, streams, datagrams, ids, paths | none |
+| `bquic.wire` | `pkg/bquic/wire` | headers, frames, transport parameters, sealing and opening of packets | none |
+| `bquic.recovery` | `pkg/bquic/recovery` | what arrived, what is lost, how much may leave and when. BBR or CUBIC | none |
+| `bquic.native` | `pkg/bquic/native` | OpenSSL's TLS 1.3 handshake, one AES block for header protection, UDP in bursts | all of it: three files, and OpenSSL 3.5.10 |
+| `bquic.speed` | `pkg/bquic/speed` | a program that times key presses beside a stream | none |
+
+[`CONTRACT.md`](pkg/bquic/CONTRACT.md) says how they fit together. It is ahead of the code in places.
+
+**There today:** RFC 9000, 9001 and 9002, with Retry, version negotiation, key updates and moving to another address; datagrams (RFC 9221); raw public keys instead of certificates (RFC 7250), which is what iroh uses; several paths in one connection, as iroh speaks draft-ietf-quic-multipath; iroh's address discovery and NAT traversal; the search for the longest packet a path takes (RFC 8899); CUBIC (RFC 9438) and BBRv3 (draft-ietf-ccwg-bbr).
+
+**Not there:** certificates, TLS over TCP, which blood-iroh's https relay needs, 0-RTT, sending a stateless reset (one that comes is understood), marks of congestion (ECN) on the sockets, the frames that say a sender is blocked, HyStart++ for CUBIC, and sharing one connection's load between equal paths.
+
+BBR differs from its draft in five places. Four are marked "Not in the draft" in [`bbr.blood`](pkg/bquic/recovery/bbr.blood). The fifth is what a mark of congestion (ECN CE) does, which the draft leaves open: here it counts as a loss.
+
+BBR does not share a line evenly with CUBIC. In our simulation it takes most of it where the queue is short, and about half where the queue is deep. The draft without our changes does nearly the same there.
+
+## Building
+
+Needs Blood 0.0.23 and a C compiler. The OpenSSL libraries for macOS on Apple silicon and Linux on x86-64 are in the repository. For Linux on arm64 run `pkg/bquic/native/native.sh` once. Then:
+
+```
+blood check
+blood test
+```
+
+The tests against iroh need blood-iroh's test program and pass without having tested anything when it is not named; with `--show-output` they say `SKIPPED`:
+
+```
+IROH_INTEROP=…/blood-iroh/pkg/iroh/interop/target/release/iroh-interop blood test
+```
+
+## What is proved, and how
+
+All of it on one Mac with Apple silicon.
+
+| What | By |
+|---|---|
+| Packets are those of the standard | the examples of RFC 9001, appendix A, to the byte, and those of RFC 9000 for its numbers |
+| Bytes from the network fail and never trap | generated input for headers, frames, transport parameters and acknowledgements. `blood test` runs eight cases of each |
+| Streams, datagrams, Retry, key updates and several paths work, over lines that lose, repeat and mix up packets | two connections in one test program, on a line and a clock that are made up |
+| Loss detection, BBR and CUBIC | a simulated line with a delay, a speed, a queue and losses. Also two connections on one line, and a path that becomes longer |
+| Address discovery and NAT traversal | two connections in one test program again, behind simulated routers, with no loss and with 20 %. **Not yet tried with iroh** |
+| It speaks with iroh 1.7.0 | `interop_tests.blood`, over UDP on 127.0.0.1: a handshake and an echo, with either side calling, and a connection that goes on over twelve more paths, one after another, while keys change. Five runs of five passed at commit `9e84760` |
+| It carries a stream and key presses together, with bquic at both ends and with iroh at either | `bquic.speed` through blood-iroh's `line.c`, which delays packets between two programs on one Mac. One run of each, so it says that it works and not how well |
+
+## Not verified
+
+- **Linux:** nothing here has been built or run on it. The [CI](.github/workflows/ci.yml) is written to do that and has not run yet.
+- **Speed:** nobody has measured it under controlled conditions. The tests' numbers come from a simulation.
+- **Real networks:** every packet so far stayed on one machine. No real router and no real relay was in between.
+- **Other peers:** it has met iroh 1.7.0 and itself, no other QUIC implementation.
+- **Congestion marks** (ECN): `bquic.recovery` has the rules, tested by themselves, but no packet has carried a mark yet.
+- **The C** has not been run under sanitizers, and **the script** that builds OpenSSL has not been run in this repository's form. The libraries are blood-iroh's, to the byte.
+
+## Licence
+
+[MIT](LICENSE). [`THIRD-PARTY.md`](THIRD-PARTY.md) names what comes from others:
+
+- OpenSSL 3.5.10, Apache-2.0, as built libraries with a patch of one line. A program that links them has to carry [its licence](pkg/bquic/native/LICENSE.openssl).
+- UDP in bursts, from Blood's package `quic`, MIT.
+
+The rest is written from the RFCs and drafts. No code of another QUIC implementation is in it.
+
+This is not iroh and not from its authors: number zero (N0, INC.) has nothing to do with it. "iroh" names the protocol it speaks.
