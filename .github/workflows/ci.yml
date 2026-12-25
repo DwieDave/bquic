@@ -15,9 +15,9 @@ env:
   # The commit of Blood's tag v0.0.23, and its installer there.
   BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
   INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
-  # iroh 1.7.0 as the tests' other end: pkg/iroh/interop of blood-iroh, which has the same owner, at its tag v0.1.1.
+  # iroh 1.7.0 as the tests' other end: pkg/iroh/interop of blood-iroh, which has the same owner, at a commit after its 0.2.
   PEER: https://github.com/${{ github.repository_owner }}/blood-iroh
-  PEER_COMMIT: 951dc6e90304e819362fe468e8a4f8a98a298b2d
+  PEER_COMMIT: 8f21fac9331103010998be64d6207f4d7aac5e12
   RUST: 1.99.1
   # ubuntu:22.04. What is compiled against a newer glibc than 2.37 can ask for functions older systems do not have.
   BUILD_IMAGE: ubuntu@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
