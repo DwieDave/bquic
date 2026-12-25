@@ -1,0 +1,210 @@
+namespace bquic
+
+/// A datagram on its way between two addresses.
+struct Parcel { at: u64, from: std.sys.SocketAddr, to: std.sys.SocketAddr, bytes: std.bytes.Bytes }
+
+/// A client with several addresses and a server with one, `end_at(1)`. Every address of the client is a line of its own.
+linear struct Web {
+    ends: Vec<Connection>,
+    ctx: ServerTlsCtx,
+    config: TransportConfig,
+    air: Vec<Parcel>,
+    now: u64,
+    /// The client's lines that are cut.
+    cut: Vec<std.sys.SocketAddr>,
+    /// The router shows the client's first address as this one.
+    shown: Option<std.sys.SocketAddr>,
+    told: Vec<Event>,
+    loses: u64,
+    dice: Dice,
+}
+
+fn web(config: TransportConfig) -> Web needs { bquic.native.Native } fails { Error } {
+    let Pair { ends, ctx, config: same, .. } = pair_up(config, Line {}, 1, "echo", "echo")?
+    Web { ends: move ends, ctx: move ctx, config: move same, air: [], now: 1_000, cut: [], shown: .None, told: [], loses: 0, dice: Dice { state: 7 } }
+}
+
+fn Web.part(move p: Web) needs { bquic.native.Native } {
+    let Web { ends, ctx, .. } = move p
+    std.Vec.drain_with(move ends) { move c => c.destroy() }
+    ctx.close()
+}
+
+/// The client's first line takes 20 ms, the others 5.
+fn Web.fly(mut p: Web, i: u64, bytes: std.bytes.Bytes) {
+    let (from, to) = p.ends[i].addressed()
+    let line = if i == 0 { from } else { to }
+    if p.shown is .Some(s) {
+        if i == 0 && from == end_at(0) { from = s }
+        if i == 1 && to == s { to = end_at(0) } else if i == 1 && to == end_at(0) { return }
+    }
+    if p.cut.contains(line) || p.dice.below(100) < p.loses { return }
+    let slow = line == end_at(0) || p.shown == .Some(line)
+    p.air.push(Parcel { at: p.now + (if slow { 20_000_000 } else { 5_000_000 }), from, to, bytes: bytes.clone() })
+}
+
+fn Web.step(mut p: Web) needs { bquic.native.Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..p.ends.len_linear() {
+        for _ in 0..256u64 {
+            out.clear()
+            if p.ends[i].write_packet(mut out, p.now)? == 0 { break }
+            p.fly(i, out)
+        }
+    }
+    let at = std.u64.MAX
+    for i in 0..p.ends.len_linear() { at = std.num.min(at, p.ends[i].next_expiry_ns() ?? std.u64.MAX) }
+    for f in p.air { at = std.num.min(at, f.at) }
+    if at == std.u64.MAX { fail .Timeout }
+    p.now = std.num.max(p.now, at)
+    let later: Vec<Parcel> = []
+    for f in std.mem.replace(mut p.air, []) {
+        if f.at > p.now {
+            later.push(Parcel { at: f.at, from: f.from, to: f.to, bytes: f.bytes.clone() })
+            continue
+        }
+        let i: u64 = if f.to == end_at(1) { 1 } else { 0 }
+        if i == p.ends.len_linear() {
+            let made = Connection.server_with_tls(p.ctx, f.bytes.view_of(), p.config, f.to, f.from, p.now)?
+            p.ends.push_linear(move made)
+        }
+        p.ends[i].read_packet(f.bytes.view_of(), f.to, f.from, p.now)?
+    }
+    p.air = move later
+    for i in 0..p.ends.len_linear() { p.ends[i].handle_expiry(p.now)? }
+}
+
+/// Lets `ms` go by. The server sends back what comes.
+fn Web.run(mut p: Web, ms: u64) needs { bquic.native.Native } fails { Error } {
+    let until = p.now + ms * 1_000_000
+    while p.now < until {
+        p.step()?
+        if p.ends.len_linear() < 2 { continue }
+        while p.ends[1].next_event() is .Some(e) {
+            let .StreamReadable { id, .. } = e else { continue }
+            let got = std.bytes.Bytes.new()
+            let r = p.ends[1].stream_read(id, mut got, 1_000_000)?
+            let _ = p.ends[1].stream_write(id, got.view_of(), r.fin)?
+        }
+        while p.ends[0].next_event() is .Some(e) { if !(e is .ScidsChanged | .StreamReadable { .. }) { p.told.push(e) } }
+    }
+}
+
+/// Whether a word comes back within `ms`.
+fn Web.talks(mut p: Web, ms: u64) -> bool needs { bquic.native.Native } fails { Error } {
+    let id = p.ends[0].open_bidi_stream()?
+    let _ = p.ends[0].stream_write(id, "word", true)?
+    p.run(ms)?
+    let back = std.bytes.Bytes.new()
+    p.ends[0].stream_read(id, mut back, 100)?.fin && back.view_of() == b"word"
+}
+
+/// The way that end `i` uses: the client's address on it.
+fn Web.line_of(p: Web, i: u64) -> Option<std.sys.SocketAddr> {
+    for x in p.ends[i].paths() { if x.in_use { return .Some(if i == 0 { x.local } else { x.remote }) } }
+    .None
+}
+
+fn several() -> TransportConfig { TransportConfig { max_paths: 4, path_idle_ms: 5_000, path_keep_alive_ms: 500, keep_alive_ms: 1_000 } }
+
+test "a connection begins on one path and goes on over a better one" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        p.run(200)?
+        assert p.ends[0].is_multipath() && p.ends[1].is_multipath() && p.talks(100)?
+        let id = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+        p.run(100)?
+        assert id == 1 && p.told.contains(.PathOpened { id: 1 })
+        assert p.ends[1].paths().len() == 2 && p.line_of(0) == .Some(end_at(0))
+        // Each side says for itself where it sends, and is told what the other wants.
+        p.ends[0].set_path_backup(0, true)?
+        p.run(100)?
+        assert p.line_of(0) == .Some(end_at(2)) && p.line_of(1) == .Some(end_at(2))
+        assert p.talks(20)? && p.ends[0].stats().smoothed_rtt_ns < 15_000_000
+        p.ends[0].close_path(0, PATH_NOT_WANTED, p.now)?
+        assert p.talks(20)?
+        p.run(1_000)?
+        assert p.told.contains(.PathClosed { id: 0, code: PATH_NOT_WANTED }) && p.ends[0].paths().len() == 1 && p.ends[1].paths().len() == 1
+        for i in 0..2u64 { p.ends[i].initiate_key_update(p.now)? }
+        assert p.talks(20)?
+        assert (try p.ends[0].close_path(1, 0, p.now)).is_err()
+    }
+}
+
+test "more paths come and go than there can be at once" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        p.loses = 10
+        p.run(500)?
+        let last: u32 = 0
+        for i in 1..20u64 {
+            let id = p.ends[0].open_path(end_at(1 + i), end_at(1), false, p.now)?
+            // The first question may get lost, and nothing is known yet about how long an answer takes.
+            p.run(3_000)?
+            assert p.told.contains(.PathOpened { id })
+            p.ends[0].close_path(last, PATH_NOT_WANTED, p.now)?
+            p.run(1_500)?
+            last = id
+        }
+        assert p.talks(1_000)? && p.ends[0].paths().len() == 1 && p.ends[0].ways.len() == 4
+    }
+}
+
+test "when a line is cut, everything goes over the other" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        p.run(200)?
+        let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+        p.run(100)?
+        assert p.line_of(0) == .Some(end_at(0))
+        p.cut.push(end_at(0))
+        let id = p.ends[0].open_bidi_stream()?
+        let much = std.bytes.Bytes.zeroed(300_000)
+        let _ = p.ends[0].stream_write(id, much.view_of(), true)?
+        p.run(8_000)?
+        assert p.told.contains(.PathClosed { id: 0, code: 0x3e76 }) && p.line_of(0) == .Some(end_at(2))
+        let back = std.bytes.Bytes.new()
+        assert p.ends[0].stream_read(id, mut back, 1_000_000)?.fin && back.len() == 300_000
+        // And when that one is cut too, it is over for both.
+        p.cut.push(end_at(2))
+        while (try p.step()).is_ok() {}
+        assert p.ends[0].is_closed() || p.ends[1].is_closed()
+    }
+}
+
+test "the server follows a client whose router gives it another address" {
+    provide { bquic.native.Native } {
+        for config in [several(), TransportConfig { keep_alive_ms: 1_000 }] {
+            let p = web(config)?
+            defer p.part()
+            p.run(200)?
+            assert p.talks(100)?
+            p.shown = .Some(end_at(8))
+            assert p.talks(200)? && p.line_of(1) == .Some(end_at(8)) && p.ends[1].paths()[0].proven
+            // It is the same client, with an address that somebody made up: nobody answers there, and the server goes back.
+            p.shown = .None
+            assert p.talks(200)? && p.line_of(1) == .Some(end_at(0))
+        }
+    }
+}
+
+test "a client moves its path, if the server lets it" {
+    provide { bquic.native.Native } {
+        let p = web(TransportConfig { allow_migration: true, keep_alive_ms: 1_000 })?
+        defer p.part()
+        p.run(200)?
+        p.cut.push(end_at(3))
+        p.ends[0].migrate(end_at(3), end_at(1), p.now)?
+        assert p.talks(300)? && p.line_of(0) == .Some(end_at(0))
+        p.ends[0].migrate(end_at(2), end_at(1), p.now)?
+        p.run(200)?
+        assert p.line_of(0) == .Some(end_at(2)) && p.line_of(1) == .Some(end_at(2)) && p.talks(30)?
+        let q = web(TransportConfig { keep_alive_ms: 1_000 })?
+        defer q.part()
+        q.run(200)?
+        assert (try q.ends[0].migrate(end_at(2), end_at(1), q.now)).is_err()
+    }
+}

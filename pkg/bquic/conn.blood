@@ -4,11 +4,11 @@ namespace bquic
 /// How long the ids are that we give out.
 pub const CID_LEN: u64 = 16
 /// How many ids of ours the peer may hold, and how many of the peer's we hold.
-priv const CIDS: u64 = 8
-priv const NEVER: u64 = std.u64.MAX
-priv const MS: u64 = 1_000_000
+const CIDS: u64 = 4
+const NEVER: u64 = std.u64.MAX
+const MS: u64 = 1_000_000
 /// How long an ACK of 1-RTT packets waits at most, in ms.
-priv const ACK_DELAY: u64 = 25
+const ACK_DELAY: u64 = 25
 /// How much handshake may come out of order.
 priv const CRYPTO_ROOM: u64 = 65_536
 /// How many packets wait for keys that the handshake has yet to bring.
@@ -72,6 +72,7 @@ struct Theirs { seq: u64, cid: bquic.wire.ConnectionId, token: Option<[u8; 16]> 
 /// One path: two addresses, with packet numbers, ids and measurements of its own.
 struct Way {
     id: u32,
+    stage: Stage,
     local: std.sys.SocketAddr,
     remote: std.sys.SocketAddr,
     net: bquic.recovery.Path,
@@ -84,6 +85,8 @@ struct Way {
     retired_to: u64,
     /// The peer is known to be at `remote`.
     proven: bool,
+    /// Where it was before, our address and its own, if that was certain.
+    before: Option<(std.sys.SocketAddr, std.sys.SocketAddr)>,
     /// Bytes, for the limit before that.
     came: u64,
     went: u64,
@@ -95,6 +98,25 @@ struct Way {
     pace_at: u64,
     /// A PATH_CHALLENGE to answer.
     answer: Option<u64>,
+    /// Our own that have no answer yet, when the next goes, and how many went.
+    asked: Vec<u64>,
+    ask_at: u64,
+    asks: u64,
+    /// One of them had the full 1,200 bytes.
+    asked_wide: bool,
+    /// The application knows that it is open.
+    told: bool,
+    /// A PING of this way's own is owed.
+    ping: bool,
+    heard_at: u64,
+    kept_at: u64,
+    /// We would rather send elsewhere, and how often we told so. Then the same from the peer.
+    backup: bool,
+    status_seq: u64,
+    their_backup: bool,
+    their_seq: Option<u64>,
+    /// When `Left` is over.
+    until: u64,
 }
 
 @derive(Copy, Eq, Show)
@@ -138,8 +160,8 @@ pub linear struct Connection {
     before: Option<bquic.wire.Keys>,
     before_until: u64,
     phase: bool,
-    /// Our first packet with the present keys, on path 0, and how many there were on all.
-    phase_sent: Option<u64>,
+    /// Our first packet with the present keys, with its path, and how many there were on all.
+    phase_sent: Option<(u32, u64)>,
     sealed: u64,
     /// Packets that did not open.
     forged: u64,
@@ -147,7 +169,23 @@ pub linear struct Connection {
     early: Vec<Numbers>,
     held: Vec<std.bytes.Bytes>,
 
+    /// As long as there is a handshake the first is path 0. With multipath there is one for every number that is allowed and
+    /// not over, so there is always one.
     ways: Vec<Way>,
+    /// Both sides want multipath.
+    multi: bool,
+    /// The highest path number that we allow, and that the peer does.
+    paths_ours: u32,
+    paths_theirs: u32,
+    /// Without any path the connection ends then.
+    alone_until: u64,
+    probes: Vec<Probe>,
+    strays: std.VecDeque<Stray>,
+    /// The addresses of the datagram that came last, and of the one that went last.
+    here: std.sys.SocketAddr,
+    there: std.sys.SocketAddr,
+    sent_from: std.sys.SocketAddr,
+    sent_to: std.sys.SocketAddr,
     /// The id that the client made up for the server.
     first_dcid: bquic.wire.ConnectionId,
     /// The server named its own.
@@ -174,6 +212,8 @@ pub linear struct Connection {
     bytes_recv: u64,
 
     // Buffers that are used again and again.
+    /// What is in `scraps` has to go in a datagram of 1,200 bytes.
+    wide: bool,
     plain: std.bytes.Bytes,
     head: std.bytes.Bytes,
     /// The frames for each level's next packet, and what they are.
@@ -200,7 +240,7 @@ priv fn check_config(c: TransportConfig) fails { Error } {
     let most = bquic.wire.MAX_VARINT
     if c.initial_max_data > most || c.initial_max_stream_data_bidi_local > most || c.initial_max_stream_data_bidi_remote > most || c.initial_max_stream_data_uni > most
         || c.max_stream_window > most || c.initial_max_streams_bidi > bquic.wire.MAX_STREAMS || c.initial_max_streams_uni > bquic.wire.MAX_STREAMS
-        || c.max_idle_timeout_ms > most || c.max_datagram_frame_size > most {
+        || c.max_idle_timeout_ms > most || c.max_datagram_frame_size > most || c.max_paths > 256 {
         fail .InvalidConfig { detail: "a limit that QUIC cannot say" }
     }
 }
@@ -228,6 +268,7 @@ priv fn params_of(c: TransportConfig, scid: bquic.wire.ConnectionId) -> bquic.wi
         active_connection_id_limit: CIDS
         max_datagram_frame_size: if c.enable_datagrams { c.max_datagram_frame_size } else { 0 }
         grease_quic_bit: c.grease_quic_bit
+        initial_max_path_id: if c.max_paths > 1 { .Some((c.max_paths - 1).to_u32()) } else { .None }
     }
 }
 
@@ -237,16 +278,11 @@ priv fn begin(
     local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
 ) -> Connection needs { bquic.native.Native } {
     let client = role is .Client
-    let net = bquic.recovery.Path.new(bquic.recovery.Config {
-        client
-        congestion: if config.congestion_control is .Bbr { .Bbr } else { .Cubic }
-        packet_most: std.num.min(config.max_udp_payload_size, JUMBO)
-        seed: std.bytes.load_u64_le(random16(), 0)
-    }, now)
-    let way = Way {
-        id: 0, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [me], mine_next: 1, theirs: [Theirs { seq: 0, cid: dcid, token: .None }], retired_to: 0
-        proven: client, came: 0, went: 0, stuck: false, phase_from: .None, pace_at: NEVER, answer: .None
-    }
+    let way = blank_way(0, .Open, new_net(role, config, now), local, remote, now)
+    way.mine.push(me)
+    way.mine_next = 1
+    way.theirs.push(Theirs { seq: 0, cid: dcid, token: .None })
+    way.proven = client
     let (crypto, scraps, notes): (Vec<Crypto>, Vec<std.bytes.Bytes>, Vec<Vec<Item>>) = ([], [], [])
     for _ in 0..3 {
         crypto.push(Crypto { out: Sending.new(NEVER), into: Receiving.new(CRYPTO_ROOM, CRYPTO_ROOM, now) })
@@ -259,11 +295,12 @@ priv fn begin(
         initial: Guard { read: .Some(bquic.wire.Keys.initial(first_dcid, !client)), write: .Some(bquic.wire.Keys.initial(first_dcid, client)) }
         handshake: Guard.new(), app: Guard.new(), after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
         crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: []
-        ways: [move way], first_dcid, met: !client, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
+        ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], strays: std.VecDeque.new()
+        here: local, there: remote, sent_from: local, sent_to: remote, first_dcid, met: !client, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
         streams: Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window), owed: []
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false
         heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
-        plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), scraps: move scraps, notes: move notes
+        wide: false, plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), scraps: move scraps, notes: move notes
         news: bquic.recovery.News {}, items: [], nums: [], ranges: []
     }
 }
@@ -401,6 +438,11 @@ priv fn Connection.meet(mut c: Connection, move p: bquic.wire.Params, now: u64) 
     })
     c.ways[0].net.peer_ack_delay(p.max_ack_delay * MS)
     c.ways[0].net.peer_max_payload(p.max_udp_payload_size)
+    if c.config.max_paths > 1 && p.initial_max_path_id is .Some(max) {
+        if c.ways[0].theirs[0].cid.is_empty() { fail Violation { code: 0x08, why: "multipath without connection ids" } }
+        c.multi = true
+        c.paths_theirs = max
+    }
     c.peer = move p
     c.has_peer = true
 }
@@ -413,6 +455,7 @@ priv fn Connection.complete(mut c: Connection, now: u64) needs { bquic.native.Na
     c.tls_done = true
     c.streams.events.push_back(.HandshakeCompleted)
     c.give_ids(0)
+    if c.multi { for id in 1..c.paths_ours + 1 { c.add_way(id, now) } }
     if c.role is .Server {
         c.owe(.HandshakeDone)
         c.confirm(now)
@@ -437,17 +480,6 @@ fn Connection.forget_level(mut c: Connection, l: u64, now: u64) needs { bquic.na
     c.crypto[l] = Crypto { out: Sending.new(NEVER), into: Receiving.new(CRYPTO_ROOM, CRYPTO_ROOM, now) }
 }
 
-/// Gives the peer as many of our ids as it keeps.
-fn Connection.give_ids(mut c: Connection, w: u64) needs { bquic.native.Native } {
-    while c.ways[w].mine.len() < std.num.min(CIDS, c.peer.active_connection_id_limit) {
-        let seq = c.ways[w].mine_next
-        c.ways[w].mine.push(Mine { seq, cid: random_cid(), token: random16() })
-        c.ways[w].mine_next += 1
-        c.owed.push(.NewId { path: c.ways[w].id, seq })
-        c.streams.events.push_back(.ScidsChanged)
-    }
-}
-
 fn Connection.owe(mut c: Connection, item: Item) { if !c.owed.contains(item) { c.owed.push(item) } }
 
 // The end.
@@ -458,7 +490,7 @@ fn Connection.fault(mut c: Connection, v: Violation, frame: u64, now: u64) {
     c.bye = .Some(CloseInfo { is_application: false, code: v.code, frame_type: frame, reason: v.why.clone() })
     c.bye_owed = true
     c.life = .Closing
-    c.until = now + 3 * c.ways[0].net.pto()
+    c.until = now + 3 * c.longest_pto()
 }
 
 /// Ends the connection and appends the packet that says so to `out`. Gives its length, 0 when there is none to send.
@@ -467,7 +499,7 @@ pub fn Connection.close(mut c: Connection, app_error_code: u64, reason: str, mut
     c.clock = std.num.max(c.clock, now_ns)
     if c.life == .Open {
         c.life = .Closing
-        c.until = c.clock + 3 * c.ways[0].net.pto()
+        c.until = c.clock + 3 * c.longest_pto()
         c.bye = .Some(CloseInfo { is_application: true, code: app_error_code, frame_type: 0, reason: reason.clone() })
     }
     if c.life != .Closing { return 0 }
@@ -482,7 +514,7 @@ priv fn Connection.idle_after(c: Connection) -> u64 {
     let (ours, theirs) = (c.config.max_idle_timeout_ms, c.peer.max_idle_timeout)
     let ms = if ours == 0 { theirs } else if theirs == 0 { ours } else { std.num.min(ours, theirs) }
     if ms == 0 { return NEVER }
-    std.num.max(std.u64.saturating_mul(ms, MS), 3 * c.ways[0].net.pto())
+    std.num.max(std.u64.saturating_mul(ms, MS), 3 * c.longest_pto())
 }
 
 priv fn Connection.idle_at(c: Connection) -> u64 {
@@ -504,14 +536,15 @@ pub fn Connection.next_expiry_ns(c: Connection) -> Option<u64> {
     if c.life == .Closed { return .None }
     if c.life != .Open { return .Some(c.until) }
     let at = std.num.min(std.num.min(c.idle_at(), c.handshake_until()), std.num.min(c.keep_alive_at(), c.before_until))
+    at = std.num.min(at, std.num.min(c.alone_until, c.probe_at()))
     // Nothing is due while the peer first has to make room for it.
     if !c.ways[0].stuck { for n in c.early { at = std.num.min(at, n.got.ack_at()) } }
-    for w in c.ways { at = std.num.min(at, std.num.min(std.num.min(w.net.timer(), w.pace_at), if w.stuck { NEVER } else { w.nums.got.ack_at() })) }
+    for w in 0..c.ways.len() { at = std.num.min(at, c.way_at(w)) }
     if at == NEVER { .None } else { .Some(at) }
 }
 
 /// Does what is due. Packets may have to be written after it. Fails with `Timeout` when the connection is over for lack
-/// of an answer.
+/// of an answer, or of a path.
 pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { bquic.native.Native } fails { Error } {
     let now = std.num.max(c.clock, now_ns)
     c.clock = now
@@ -520,7 +553,7 @@ pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { bquic.na
         if now >= c.until { c.life = .Closed }
         return
     }
-    if now >= c.idle_at() || now >= c.handshake_until() {
+    if now >= c.idle_at() || now >= c.handshake_until() || now >= c.alone_until {
         c.life = .Closed
         c.streams.events.push_back(.ConnectionClosed { is_application: false, code: 0 })
         fail .Timeout
@@ -533,13 +566,7 @@ pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { bquic.na
         c.kept_at = now
         c.owe(.Ping)
     }
-    for w in 0..c.ways.len() {
-        if now >= c.ways[w].pace_at { c.ways[w].pace_at = NEVER }
-        if now >= c.ways[w].net.timer() {
-            c.ways[w].net.on_timer(now, mut c.news)
-            c.digest(w, now)
-        }
-    }
+    c.tend_ways(now)
 }
 
 // What there is to know.
@@ -558,7 +585,7 @@ pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { bquic.na
 /// The Ed25519 key that the peer has proven to hold.
 pub fn Connection.peer_raw_key(c: Connection) -> Option<[u8; 32]> needs { bquic.native.Native } { if c.tls_done { c.tls.peer_key() } else { .None } }
 
-pub fn Connection.remote_addr(c: Connection) -> Option<std.sys.SocketAddr> { .Some(c.ways[0].remote) }
+pub fn Connection.remote_addr(c: Connection) -> Option<std.sys.SocketAddr> { .Some(c.ways[c.chief()].remote) }
 
 /// The ids that packets for this connection carry.
 pub fn Connection.local_scids(c: Connection) -> Vec<bquic.wire.ConnectionId> {
@@ -568,8 +595,9 @@ pub fn Connection.local_scids(c: Connection) -> Vec<bquic.wire.ConnectionId> {
     all
 }
 
+/// Times and window are those of the path in use.
 pub fn Connection.stats(c: Connection) -> ConnStats {
-    let s = c.ways[0].net.stats()
+    let s = c.ways[c.chief()].net.stats()
     ConnStats {
         latest_rtt_ns: s.latest_rtt, min_rtt_ns: s.least_rtt, smoothed_rtt_ns: s.smoothed_rtt, rttvar_ns: s.rtt_variation, cwnd: s.window, bytes_in_flight: s.in_flight
         pkt_sent: c.pkt_sent, bytes_sent: c.bytes_sent, pkt_recv: c.pkt_recv, bytes_recv: c.bytes_recv, pkt_lost: s.lost_packets, bytes_lost: s.lost_bytes
@@ -600,7 +628,7 @@ pub fn Connection.streams_bidi_left(c: Connection) -> u64 { c.streams.left(false
 pub fn Connection.streams_uni_left(c: Connection) -> u64 { c.streams.left(true) }
 pub fn Connection.max_data_left(c: Connection) -> u64 { std.u64.saturating_sub(c.streams.sent_max, c.streams.sent) }
 
-priv fn Connection.usable(c: Connection) fails { Error } {
+fn Connection.usable(c: Connection) fails { Error } {
     if c.life == .Open { return }
     if c.ended is .Some(e) { fail .Closed { is_application: e.is_application, code: e.code, reason: e.reason.clone() } }
     fail .InvalidState { detail: "the connection has ended" }
@@ -627,7 +655,7 @@ pub fn Connection.stream_finish(mut c: Connection, id: bquic.wire.StreamId) fail
 
 /// Appends at most `max_bytes` to `out`.
 pub fn Connection.stream_read(mut c: Connection, id: bquic.wire.StreamId, mut out: std.bytes.Bytes, max_bytes: u64) -> StreamRead fails { Error } {
-    c.streams.read(id, mut out, max_bytes, c.clock, c.ways[0].net.stats().smoothed_rtt)?
+    c.streams.read(id, mut out, max_bytes, c.clock, c.ways[c.chief()].net.stats().smoothed_rtt)?
 }
 
 pub fn Connection.stream_reset(mut c: Connection, id: bquic.wire.StreamId, app_error_code: u64) fails { Error } {
@@ -645,9 +673,9 @@ pub fn Connection.stream_state(c: Connection, id: bquic.wire.StreamId) -> Stream
 /// The longest datagram that can be sent now; 0 when the peer takes none.
 pub fn Connection.max_datagram_size(c: Connection) -> u64 {
     // The frame's type and length, the packet's first byte, number and tag.
-    let around = 3 + 1 + c.ways[0].theirs[0].cid.len() + 4 + bquic.wire.TAG_LEN
+    let around = 3 + 1 + bquic.wire.MAX_CID_LEN + 4 + bquic.wire.TAG_LEN
     let frame = std.u64.saturating_sub(c.peer.max_datagram_frame_size, 3)
-    std.num.min(frame, c.ways[0].net.packet_size() - around)
+    std.num.min(frame, c.ways[c.chief()].net.packet_size() - around)
 }
 
 /// Queues a datagram (RFC 9221). It may get lost, and is not sent again then.

@@ -7,7 +7,7 @@ enum Item {
     Stream { id: u64, at: u64, len: u64, fin: bool },
     Crypto { at: u64, len: u64 },
     /// An ACK of ours that told of everything up to this number.
-    Ack { up_to: u64 },
+    Ack { path: u32, up_to: u64 },
     Reset { id: u64 },
     StopSending { id: u64 },
     MaxData,
@@ -17,7 +17,9 @@ enum Item {
     RetireId { path: u32, seq: u64 },
     HandshakeDone,
     Ping,
-    Challenge { data: u64 },
+    Abandon { path: u32, code: u64 },
+    Status { path: u32 },
+    MaxPathId,
 }
 
 @derive(Copy, Eq)
@@ -90,6 +92,11 @@ fn Log.settle(mut l: Log, pn: u64, fate: Fate, mut out: Vec<Item>) -> bool {
     l.entries.slots[i].fate = fate
     l.trim()
     true
+}
+
+/// Counts all that is under way as lost and appends what it carried to `out`.
+fn Log.lose_all(mut l: Log, mut out: Vec<Item>) {
+    for pn in l.entries.base..l.entries.next { let _ = l.settle(pn, .Lost, mut out) }
 }
 
 priv fn Log.trim(mut l: Log) {
