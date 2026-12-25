@@ -10,6 +10,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -18,8 +19,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-enum { MESSAGE = 1, READ_SECRET = 2, WRITE_SECRET = 3, PARAMS = 4, ALERT = 5, TROUBLE = 6 };
+enum { MESSAGE = 1, READ_SECRET = 2, WRITE_SECRET = 3, PARAMS = 4, ALERT = 5, TROUBLE = 6, REMEMBERED = 7, TICKET = 8 };
 
 /* What a context needs beside OpenSSL's own. It goes when OpenSSL frees the context, which every session keeps alive. */
 struct extra {
@@ -39,6 +41,8 @@ struct piece {
 struct tls {
     SSL *ssl;
     uint8_t *params;
+    uint8_t *theirs; /* for a client: the server's parameters, which go into its tickets */
+    size_t theirs_len;
     struct piece *first, *last; /* what came in and OpenSSL has not taken */
     uint8_t *out;
     size_t out_len, out_cap;
@@ -80,7 +84,10 @@ static int check_raw_key(X509_STORE_CTX *store, void *arg) {
 
 void bquic_tls_ctx_free(void *ctx) { SSL_CTX_free(ctx); }
 
-/* What all contexts have in common: TLS 1.3, the ciphers, the protocols in TLS's wire form. No tickets, no sessions kept. */
+static int on_ticket(SSL *s, SSL_SESSION *session);
+
+/* What all contexts have in common: TLS 1.3, the ciphers, the protocols in TLS's wire form. A server gives no tickets unless
+ * `bquic_tls_new` says so, and remembers here to whom it gave some: each counts once. A client's go to the caller. */
 static SSL_CTX *new_ctx(uint32_t is_server, const uint8_t *alpn, size_t alpn_len, struct extra **out) {
     ERR_clear_error();
     if (pthread_once(&once, make_index) != 0 || extra_index < 0 || alpn_len == 0 || alpn_len > 65535) return NULL;
@@ -101,7 +108,8 @@ static SSL_CTX *new_ctx(uint32_t is_server, const uint8_t *alpn, size_t alpn_len
     }
     if (is_server) SSL_CTX_set_alpn_select_cb(ctx, choose_alpn, x);
     SSL_CTX_set_num_tickets(ctx, 0);
-    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_session_cache_mode(ctx, is_server ? SSL_SESS_CACHE_SERVER : SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
+    if (!is_server) SSL_CTX_sess_set_new_cb(ctx, on_ticket);
     *out = x;
     return ctx;
 }
@@ -328,7 +336,8 @@ static int on_release(SSL *s, size_t len, void *arg) {
 
 static int on_secret(SSL *s, uint32_t level, int writes, const uint8_t *secret, size_t len, void *arg) {
     struct tls *t = arg;
-    const SSL_CIPHER *c = SSL_get_pending_cipher(s);
+    int early = level == OSSL_RECORD_PROTECTION_LEVEL_EARLY;
+    const SSL_CIPHER *c = early ? SSL_SESSION_get0_cipher(SSL_get0_session(s)) : SSL_get_pending_cipher(s);
     if (!c) c = SSL_get_current_cipher(s);
     if (!c) return 0;
     uint8_t *at = record(t, writes ? WRITE_SECRET : READ_SECRET, (uint8_t)level, len + 2);
@@ -337,15 +346,57 @@ static int on_secret(SSL *s, uint32_t level, int writes, const uint8_t *secret, 
     at[0] = (uint8_t)(id >> 8);
     at[1] = (uint8_t)id;
     memcpy(at + 2, secret, len);
-    if (writes) t->write_level = (uint8_t)level;
+    /* No message goes out in 0-RTT: a second ClientHello is an Initial one. */
+    if (writes && !early) t->write_level = (uint8_t)level;
     return 1;
 }
 
 static int on_params(SSL *s, const uint8_t *params, size_t len, void *arg) {
-    (void)s;
-    uint8_t *at = record(arg, PARAMS, 0, len);
-    if (at && len) memcpy(at, params, len);
-    return at != NULL;
+    struct tls *t = arg;
+    uint8_t *at = record(t, PARAMS, 0, len);
+    if (!at) return 0;
+    if (len) memcpy(at, params, len);
+    if (SSL_is_server(s) || len == 0) return 1;
+    free(t->theirs);
+    t->theirs = malloc(len);
+    t->theirs_len = t->theirs ? len : 0;
+    if (t->theirs) memcpy(t->theirs, params, len);
+    return 1;
+}
+
+/* A ticket as the caller gets it: SHA-256 of the rest, and the session with the server's parameters in it. */
+static int on_ticket(SSL *s, SSL_SESSION *session) {
+    struct tls *t = SSL_get_app_data(s);
+    if (!t || !t->theirs || SSL_SESSION_set1_ticket_appdata(session, t->theirs, t->theirs_len) != 1) return 0;
+    int len = i2d_SSL_SESSION(session, NULL);
+    uint8_t *at = len > 0 ? record(t, TICKET, 0, 32 + (size_t)len) : NULL;
+    if (!at) return 0;
+    uint8_t *end = at + 32;
+    i2d_SSL_SESSION(session, &end);
+    SHA256(at + 32, (size_t)len, at);
+    return 0; /* we keep no reference */
+}
+
+/* Goes on with the session of a ticket. One that is damaged, too old or not for `bind` changes nothing. */
+static void use_ticket(struct tls *t, const uint8_t *bind, const uint8_t *ticket, size_t len) {
+    uint8_t hash[32];
+    if (len <= 32 || len > 1 << 20 || !SHA256(ticket + 32, len - 32, hash) || CRYPTO_memcmp(hash, ticket, 32) != 0) return;
+    const uint8_t *at = ticket + 32;
+    SSL_SESSION *session = d2i_SSL_SESSION(NULL, &at, (long)(len - 32));
+    unsigned bound = 0;
+    const uint8_t *to = session ? SSL_SESSION_get0_id_context(session, &bound) : NULL;
+    time_t age = session ? time(NULL) - SSL_SESSION_get_time_ex(session) : 0;
+    void *theirs = NULL;
+    size_t theirs_len = 0;
+    if (session && at == ticket + len && bound == 32 && CRYPTO_memcmp(to, bind, 32) == 0 && SSL_SESSION_is_resumable(session) &&
+        age >= 0 && (unsigned long)age < SSL_SESSION_get_ticket_lifetime_hint(session) && SSL_set_session(t->ssl, session) == 1 &&
+        SSL_SESSION_get0_ticket_appdata(session, &theirs, &theirs_len) == 1 && theirs_len &&
+        SSL_set_quic_tls_early_data_enabled(t->ssl, 1) == 1) {
+        uint8_t *out = record(t, REMEMBERED, 0, theirs_len);
+        if (out) memcpy(out, theirs, theirs_len); else SSL_set_quic_tls_early_data_enabled(t->ssl, 0);
+    }
+    SSL_SESSION_free(session);
+    ERR_clear_error();
 }
 
 static int on_alert(SSL *s, uint8_t code, void *arg) {
@@ -358,6 +409,8 @@ static int on_alert(SSL *s, uint8_t code, void *arg) {
 void bquic_tls_free(void *tls) {
     struct tls *t = tls;
     if (!t) return;
+    /* QUIC has no close_notify, and without one OpenSSL forgets the last ticket it gave. */
+    if (t->ssl) SSL_set_shutdown(t->ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
     SSL_free(t->ssl);
     while (t->first) {
         struct piece *next = t->first->next;
@@ -366,11 +419,14 @@ void bquic_tls_free(void *tls) {
     }
     OPENSSL_clear_free(t->out, t->out_cap);
     free(t->params);
+    free(t->theirs);
     free(t);
 }
 
-/* `params`: our transport parameters, encoded. `name`: the server's, for a client; see `set_name`. */
-void *bquic_tls_new(void *ctx, uint32_t is_server, const uint8_t *name, size_t name_len, uint32_t is_ip, const uint8_t *params, size_t params_len) {
+/* `params`: our transport parameters, encoded. `name`: the server's, for a client; see `set_name`. `bind`: 32 bytes for all
+ * that has to be the same for a ticket to count. `early`: a server gives tickets and takes 0-RTT. `ticket`: a client's. */
+void *bquic_tls_new(void *ctx, uint32_t is_server, const uint8_t *name, size_t name_len, uint32_t is_ip, const uint8_t *params, size_t params_len,
+                    const uint8_t *bind, size_t bind_len, uint32_t early, const uint8_t *ticket, size_t ticket_len) {
     static const OSSL_DISPATCH calls[] = {
         {OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_SEND, (void (*)(void))on_send},
         {OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RECV_RCD, (void (*)(void))on_receive},
@@ -393,6 +449,10 @@ void *bquic_tls_new(void *ctx, uint32_t is_server, const uint8_t *name, size_t n
         goto fail;
     if (!is_server && !set_name(t->ssl, name, name_len, is_ip)) goto fail;
     if (is_server) SSL_set_accept_state(t->ssl); else SSL_set_connect_state(t->ssl);
+    SSL_set_app_data(t->ssl, t);
+    if (bind_len != 32 || SSL_set_session_id_context(t->ssl, bind, 32) != 1) goto fail;
+    if (is_server && early && (SSL_set_num_tickets(t->ssl, 2) != 1 || SSL_set_quic_tls_early_data_enabled(t->ssl, 1) != 1)) goto fail;
+    if (!is_server) use_ticket(t, bind, ticket, ticket_len);
     return t;
 fail:
     bquic_tls_free(t);
@@ -429,6 +489,9 @@ int32_t bquic_tls_step(void *tls, const uint8_t *data, size_t len) {
     if (!t->done) {
         rc = SSL_do_handshake(t->ssl);
         t->done = rc == 1;
+        /* OpenSSL 3.5.10 would offer 0-RTT in a second ClientHello too, which the server refuses (its issue 34125). It looks
+         * here whether to, and the first is out. */
+        if (!t->done && !SSL_is_server(t->ssl) && SSL_get0_session(t->ssl)) SSL_SESSION_set_max_early_data(SSL_get0_session(t->ssl), 0);
     }
     /* What comes after the handshake: tickets. Each read takes at least a piece or stops. */
     while (t->done && t->first) {
@@ -449,6 +512,9 @@ int32_t bquic_tls_step(void *tls, const uint8_t *data, size_t len) {
     ERR_clear_error();
     return -1;
 }
+
+/* Whether the server took 0-RTT, once the handshake is complete. */
+int32_t bquic_tls_early_taken(void *tls) { return SSL_get_early_data_status(((struct tls *)tls)->ssl) == SSL_EARLY_DATA_ACCEPTED; }
 
 size_t bquic_tls_waiting(void *tls) { return ((struct tls *)tls)->out_len; }
 

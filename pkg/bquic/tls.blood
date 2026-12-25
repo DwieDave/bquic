@@ -2,10 +2,11 @@
 /// prove in it, by a raw key or a certificate.
 namespace bquic
 
-/// Which keys protect a handshake message. 0-RTT is not spoken.
+/// Which keys protect what goes out or comes in. No handshake message is `Early`, which is 0-RTT.
 @derive(Copy, Eq, Show)
 enum Level {
     Initial,
+    Early,
     Handshake,
     App,
 }
@@ -19,6 +20,11 @@ enum TlsNews {
     Secret { level: Level, reads: bool, suite: u16, at: u64, len: u64 },
     /// The peer's transport parameters. They are proven only when the handshake is complete.
     Params { at: u64, len: u64 },
+    /// For a client with a ticket: the server's transport parameters of last time, which hold for 0-RTT.
+    Remembered { at: u64, len: u64 },
+    /// For a client, after the handshake: what `Tls.client` takes the next time, once each. Whoever has it can go on with
+    /// this session, so it is a secret.
+    Ticket { at: u64, len: u64 },
     Alert { code: u8 },
     Trouble { at: u64, len: u64 },
 }
@@ -38,15 +44,20 @@ linear struct Tls {
     at: u64,
 }
 
-/// `server_name` may be empty only where nobody checks it: with a raw key, or without verification.
-fn Tls.client(ctx: ClientTlsCtx, server_name: str, params: [u8]) -> Tls needs { bquic.native.Native } fails { Error } {
+/// `server_name` may be empty only where nobody checks it: with a raw key, or without verification. `ticket`: empty, or from
+/// an earlier connection, for 0-RTT. One that does not fit here, is damaged or too old leads to an ordinary handshake.
+fn Tls.client(ctx: ClientTlsCtx, server_name: str, params: [u8], ticket: [u8]) -> Tls needs { bquic.native.Native } fails { Error } {
     let (name, is_ip) = wire_name(ctx, server_name)?
-    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 0, name.view_of(), is_ip, params) else { fail .TlsError { detail: "no TLS session" } }
+    let bind = digest_of([ctx.mark, name.view_of()])
+    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 0, name.view_of(), is_ip, params, bind, 0, ticket) else { fail .TlsError { detail: "no TLS session" } }
     Tls { ptr, news: std.bytes.Bytes.new(), at: 0 }
 }
 
-fn Tls.server(ctx: ServerTlsCtx, params: [u8]) -> Tls needs { bquic.native.Native } fails { Error } {
-    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 1, b"", 0, params) else { fail .TlsError { detail: "no TLS session" } }
+/// `limits`: empty for no tickets and no 0-RTT, or whatever has to be as it was for an old ticket to count (RFC 9000, section
+/// 7.4.1). Each ticket counts once, and only for the `ctx` that gave it.
+fn Tls.server(ctx: ServerTlsCtx, params: [u8], limits: [u8]) -> Tls needs { bquic.native.Native } fails { Error } {
+    let early: u32 = if limits.is_empty() { 0 } else { 1 }
+    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 1, b"", 0, params, std.crypto.sha256(limits), early, b"") else { fail .TlsError { detail: "no TLS session" } }
     Tls { ptr, news: std.bytes.Bytes.new(), at: 0 }
 }
 
@@ -77,19 +88,24 @@ fn Tls.next(mut t: Tls) -> Option<TlsNews> {
         let d = t.news.view_of()
         let (kind, raw, len, at) = (d[t.at], d[t.at + 1], std.bytes.load_u32_le(d, t.at + 2).to_u64(), t.at + 6)
         t.at = at + len
-        let level: Level = if raw == 0 { .Initial } else if raw == 2 { .Handshake } else if raw == 3 { .App } else { continue }
+        let level: Level = if raw == 0 { .Initial } else if raw == 1 { .Early } else if raw == 2 { .Handshake } else if raw == 3 { .App } else { continue }
         if kind == 1 { return .Some(.Message { level, at, len }) }
         if kind == 2 || kind == 3 {
             return .Some(.Secret { level, reads: kind == 2, suite: d[at].to_u16() * 256 + d[at + 1].to_u16(), at: at + 2, len: len - 2 })
         }
         if kind == 4 { return .Some(.Params { at, len }) }
         if kind == 5 { return .Some(.Alert { code: d[at] }) }
+        if kind == 7 { return .Some(.Remembered { at, len }) }
+        if kind == 8 { return .Some(.Ticket { at, len }) }
         return .Some(.Trouble { at, len })
     }
     .None
 }
 
 fn Tls.data(t: Tls, at: u64, len: u64) -> [u8] from { t } { t.news.view_of()[at..at + len] }
+
+/// Whether the server took 0-RTT, once the handshake is complete. If not, all of it has to be sent again.
+fn Tls.early_taken(t: Tls) -> bool needs { bquic.native.Native } { bquic.native.Native.tls_early_taken(t.ptr) != 0 }
 
 fn Tls.alpn(t: Tls) -> Option<str> needs { bquic.native.Native } {
     let name = std.bytes.Bytes.zeroed(255)
@@ -142,6 +158,8 @@ pub linear struct ClientTlsCtx {
     priv ptr: std.ffi.MutPtr<u8>,
     /// It checks a certificate, so it has to know whose.
     priv verify: bool,
+    /// Stands for our key, the key or the roots we trust, and what we offer. A ticket counts only where it is the same.
+    priv mark: [u8; 32],
     /// What we offer: OpenSSL does not check that the server chose one of these.
     priv alpn: Vec<str>,
 }
@@ -149,6 +167,19 @@ pub linear struct ClientTlsCtx {
 /// Linear: release it with `close`. Connections made with it may live on.
 pub linear struct ServerTlsCtx {
     priv ptr: std.ffi.MutPtr<u8>,
+}
+
+/// SHA-256 of all parts, each with its length before it.
+priv fn digest_of(parts: Vec<[u8]>) -> [u8; 32] {
+    let all = std.bytes.Bytes.new()
+    for p in parts {
+        all.push_u64_le(p.len())
+        all.push_bytes(p)
+    }
+    let out = std.crypto.sha256(all.view_of())
+    // There may be a private key in it.
+    all.zeroize()
+    out
 }
 
 /// TLS's form of a list of protocols: each with its length before it.
@@ -175,7 +206,8 @@ priv fn raw_ctx(config: RawKeyConfig, peer: [u8], is_server: u32) -> std.ffi.Mut
 
 /// A client that completes a handshake only with the holder of `peer`.
 pub fn ClientTlsCtx.with_raw_key(config: RawKeyConfig, peer: [u8; 32]) -> ClientTlsCtx needs { bquic.native.Native } fails { Error } {
-    ClientTlsCtx { ptr: raw_ctx(config, peer, 0)?, verify: false, alpn: config.alpn.clone() }
+    let mark = digest_of([b"key", config.seed, peer, alpn_wire(config.alpn)?.view_of()])
+    ClientTlsCtx { ptr: raw_ctx(config, peer, 0)?, verify: false, mark, alpn: config.alpn.clone() }
 }
 
 /// A server that takes any client that proves an Ed25519 key.
@@ -195,7 +227,8 @@ pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { bquic.nati
     // Roots that are there and empty are a mistake, and not a wish for the system's.
     if config.ca_pem is .Some(pem) && pem.is_empty() { fail .InvalidConfig { detail: "no roots in ca_pem" } }
     let roots = if config.ca_pem is .Some(pem) { pem.clone() } else { move none }
-    ClientTlsCtx { ptr: cert_ctx(0, if verify { 1 } else { 0 }, roots.view_of(), b"", config.alpn)?, verify, alpn: config.alpn.clone() }
+    let mark = digest_of([if verify { b"roots" } else { b"anybody" }, roots.view_of(), alpn_wire(config.alpn)?.view_of()])
+    ClientTlsCtx { ptr: cert_ctx(0, if verify { 1 } else { 0 }, roots.view_of(), b"", config.alpn)?, verify, mark, alpn: config.alpn.clone() }
 }
 
 pub fn ServerTlsCtx.new(config: ServerConfig) -> ServerTlsCtx needs { bquic.native.Native } fails { Error } {
@@ -206,6 +239,7 @@ pub fn ServerTlsCtx.new(config: ServerConfig) -> ServerTlsCtx needs { bquic.nati
 /// Name and dates are checked as before. Call it before the first connection.
 pub fn ClientTlsCtx.pin_ca(mut c: ClientTlsCtx, sha256: [u8; 32]) needs { bquic.native.Native } fails { Error } {
     if bquic.native.Native.tls_pin(c.ptr, sha256) != 0 { fail .InvalidConfig { detail: "this context checks no certificate" } }
+    c.mark = digest_of([b"pin", c.mark, sha256])
 }
 
 /// Room for a reason in words, which a zero ends.

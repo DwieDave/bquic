@@ -1,0 +1,158 @@
+/// One end of bquic and one of ngtcp2 on a simulated line.
+namespace mixed
+
+pub struct Flying { at: u64, bytes: std.bytes.Bytes }
+
+/// What the line does, in percent.
+@derive(Copy)
+pub struct Line { loses: u64 = 0, doubles: u64 = 0, shuffles: u64 = 0, longest: u64 = 65_535 }
+
+/// One end of each kind. `to[0]` flies to ours, `to[1]` to theirs.
+pub linear struct Mixed {
+    ours: bquic.Connection,
+    theirs: quic.Connection,
+    now: u64,
+    line: Line,
+    dice: std.rand.Rng,
+    to: [Vec<Flying>; 2],
+}
+
+pub const DELAY: u64 = 5_000_000
+
+pub fn here(i: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((40_001 + i).to_u16()) }
+
+pub fn Mixed.part(move m: Mixed) needs { bquic.native.Native, quic.Native } {
+    let Mixed { ours, theirs, .. } = move m
+    ours.destroy()
+    theirs.destroy()
+}
+
+pub fn Mixed.put(mut m: Mixed, to: u64, bytes: std.bytes.Bytes) {
+    if m.dice.below(100) < m.line.loses || bytes.len() > m.line.longest { return }
+    let late = if m.dice.below(100) < m.line.shuffles { m.dice.below(DELAY) } else { 0 }
+    m.to[to].push(Flying { at: m.now + DELAY + late, bytes: bytes.clone() })
+    if m.dice.below(100) < m.line.doubles { m.to[to].push(Flying { at: m.now + DELAY + m.dice.below(DELAY), bytes: bytes.clone() }) }
+}
+
+pub fn Mixed.land(mut m: Mixed, i: u64) -> Option<std.bytes.Bytes> {
+    let (first, at): (u64, u64) = (0, std.u64.MAX)
+    for k in 0..m.to[i].len() {
+        if m.to[i][k].at <= m.now && m.to[i][k].at < at {
+            first = k
+            at = m.to[i][k].at
+        }
+    }
+    if at == std.u64.MAX { return .None }
+    let f = m.to[i].remove(first) ?? Flying { at: 0, bytes: std.bytes.Bytes.new() }
+    .Some(f.bytes.clone())
+}
+
+/// Sends what there is, goes on to the next thing that happens, and does that. False when nothing is left.
+pub fn Mixed.step(mut m: Mixed) -> bool needs { bquic.native.Native, quic.Native } fails { bquic.Error, quic.Error } { m.step_to(std.u64.MAX)? }
+
+/// The same, but not past `limit`.
+pub fn Mixed.step_to(mut m: Mixed, limit: u64) -> bool needs { bquic.native.Native, quic.Native } fails { bquic.Error, quic.Error } {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..256u64 {
+        out.clear()
+        if m.ours.write_packet(mut out, m.now)? == 0 { break }
+        m.put(1, out)
+    }
+    for _ in 0..256u64 {
+        out.clear()
+        if m.theirs.write_packet(mut out, m.now)? == 0 { break }
+        m.put(0, out)
+    }
+    let at = std.num.min(m.ours.next_expiry_ns() ?? std.u64.MAX, m.theirs.next_expiry_ns() ?? std.u64.MAX)
+    for i in 0..2u64 { for f in m.to[i] { at = std.num.min(at, f.at) } }
+    if at == std.u64.MAX { return false }
+    if at > limit {
+        m.now = limit
+        return true
+    }
+    // ngtcp2 names times that are over.
+    m.now = std.num.max(m.now + 1_000, at)
+    while m.land(0) is .Some(d) { m.ours.read_packet(d.view_of(), here(0), here(1), m.now)? }
+    while m.land(1) is .Some(d) { m.theirs.read_packet(d.view_of(), here(1), here(0), m.now)? }
+    if m.ours.next_expiry_ns() is .Some(t) && t <= m.now { m.ours.handle_expiry(m.now)? }
+    if m.theirs.next_expiry_ns() is .Some(t) && t <= m.now { m.theirs.handle_expiry(m.now)? }
+    true
+}
+
+pub fn Mixed.run(mut m: Mixed, ms: u64) needs { bquic.native.Native, quic.Native } fails { bquic.Error, quic.Error } {
+    let until = m.now + ms * 1_000_000
+    while m.now < until { let _ = m.step_to(until)? }
+}
+
+pub fn our_key() -> bquic.RawKeyConfig { bquic.RawKeyConfig { seed: [1; 32], alpn: ["mixed/1"] } }
+pub fn their_key() -> quic.RawKeyConfig { quic.RawKeyConfig { seed: [2; 32], alpn: ["mixed/1"] } }
+
+/// A pair whose client is ours or theirs, with or without a Retry first. The handshake is still to come.
+pub fn begin(we_ask: bool, retry: bool, a: bquic.TransportConfig, b: quic.TransportConfig, line: Line, seed: u64) -> Mixed needs { bquic.native.Native, quic.Native } fails { bquic.Error, quic.Error } {
+    let now: u64 = 1_000_000_000
+    let (first, answer, secret): (std.bytes.Bytes, std.bytes.Bytes, [u8; 32]) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), [9; 32])
+    if we_ask {
+        let ctx = quic.ServerTlsCtx.with_raw_key(their_key())?
+        defer ctx.close()
+        let mine = bquic.ClientTlsCtx.with_raw_key(our_key(), std.crypto.ed25519_public([2; 32]))?
+        defer mine.close()
+        let ours = bquic.Connection.client_with_tls(mine, "", a, here(0), here(1), now)?
+        errdefer ours.destroy()
+        let _ = ours.write_packet(mut first, now)?
+        if retry {
+            let _ = quic.write_retry(secret, first.view_of(), here(0), now, mut answer)?
+            ours.read_packet(answer.view_of(), here(0), here(1), now)?
+            first.clear()
+            let _ = ours.write_packet(mut first, now)?
+            let theirs = quic.Connection.server_after_retry(secret, ctx, first.view_of(), b, here(1), here(0), now)?
+            return Mixed { ours: move ours, theirs: move theirs, now, line, dice: std.rand.seeded(seed), to: [[], []] }
+        }
+        let theirs = quic.Connection.server_with_tls(ctx, first.view_of(), b, here(1), here(0), now)?
+        return Mixed { ours: move ours, theirs: move theirs, now, line, dice: std.rand.seeded(seed), to: [[], []] }
+    }
+    let ctx = bquic.ServerTlsCtx.with_raw_key(our_key())?
+    defer ctx.close()
+    let mine = quic.ClientTlsCtx.with_raw_key(their_key(), std.crypto.ed25519_public([1; 32]))?
+    defer mine.close()
+    let theirs = quic.Connection.client_with_tls(mine, "", b, here(1), here(0), now)?
+    errdefer theirs.destroy()
+    let _ = theirs.write_packet(mut first, now)?
+    if retry {
+        let _ = bquic.write_retry(secret, first.view_of(), here(1), now, mut answer)?
+        theirs.read_packet(answer.view_of(), here(1), here(0), now)?
+        first.clear()
+        let _ = theirs.write_packet(mut first, now)?
+    }
+    let ours = if retry { bquic.Connection.server_after_retry(secret, ctx, first.view_of(), a, here(0), here(1), now)? } else { bquic.Connection.server_with_tls(ctx, first.view_of(), a, here(0), here(1), now)? }
+    errdefer ours.destroy()
+    ours.read_packet(first.view_of(), here(0), here(1), now)?
+    Mixed { ours: move ours, theirs: move theirs, now, line, dice: std.rand.seeded(seed), to: [[], []] }
+}
+
+pub fn Mixed.shake_hands(mut m: Mixed) -> bool needs { bquic.native.Native, quic.Native } fails { bquic.Error, quic.Error } {
+    let until = m.now + 20_000_000_000
+    while m.now < until {
+        if !m.step()? { return false }
+        if m.ours.is_handshake_completed() && m.theirs.is_handshake_completed() { return true }
+    }
+    false
+}
+
+/// Sends `size` bytes from ours to theirs and back on one stream. Gives what came back right.
+pub fn Mixed.there_and_back(mut m: Mixed, size: u64) -> bool needs { bquic.native.Native, quic.Native } fails { bquic.Error, quic.Error, bquic.wire.Error } {
+    let data = std.bytes.Bytes.new()
+    for i in 0..size { data.push_byte((i * i % 253).to_u8()) }
+    let id = m.ours.open_bidi_stream()?
+    let peer_id = quic.StreamId.from_raw(id.raw())?
+    let (wrote, back): (u64, std.bytes.Bytes) = (0, std.bytes.Bytes.new())
+    let (there, sent, over, ended) = (std.bytes.Bytes.new(), 0u64, false, false)
+    let until = m.now + 60_000_000_000
+    while !ended && m.now < until {
+        if wrote < size { wrote += m.ours.stream_write(id, data.view_range(wrote, size), true)? }
+        if !m.step()? { return false }
+        while m.theirs.next_event() is .Some(e) { if e is .StreamReadable { .. } { if m.theirs.stream_read(peer_id, mut there, 1 << 24)?.fin { over = true } } }
+        if over && sent < size { sent += m.theirs.stream_write(peer_id, there.view_range(sent, size), true)? }
+        while m.ours.next_event() is .Some(e) { if e is .StreamReadable { .. } { ended = m.ours.stream_read(id, mut back, 1 << 24)?.fin } }
+    }
+    ended && back.view_of() == data.view_of()
+}

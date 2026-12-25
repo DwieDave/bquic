@@ -1,0 +1,111 @@
+namespace mixed
+
+test "handshake and echo, both ways, with and without a retry" {
+    provide { bquic.native.Native, quic.Native } {
+        for we_ask in [true, false] {
+            for retry in [false, true] {
+                let m = begin(we_ask, retry, bquic.TransportConfig {}, quic.TransportConfig {}, Line {}, 1)?
+                defer m.part()
+                assert m.shake_hands()?
+                assert m.ours.peer_raw_key() == .Some(std.crypto.ed25519_public([2; 32]))
+                assert m.theirs.peer_raw_key() == .Some(std.crypto.ed25519_public([1; 32]))
+                assert m.there_and_back(3_000_000)?
+            }
+        }
+    }
+}
+
+test "over a bad line" {
+    provide { bquic.native.Native, quic.Native } {
+        for we_ask in [true, false] {
+            for seed in 1..12u64 {
+                let m = begin(we_ask, false, bquic.TransportConfig {}, quic.TransportConfig {}, Line { loses: 15, doubles: 10, shuffles: 30 }, seed)?
+                defer m.part()
+                assert m.shake_hands()?
+                assert m.there_and_back(200_000)?
+            }
+        }
+    }
+}
+
+test "long packets" {
+    provide { bquic.native.Native, quic.Native } {
+        for we_ask in [true, false] {
+            let m = begin(we_ask, false, bquic.TransportConfig { max_udp_payload_size: 8_940 }, quic.TransportConfig { max_udp_payload_size: 8_940 }, Line { longest: 9_000 }, 1)?
+            defer m.part()
+            assert m.shake_hands()?
+            assert m.there_and_back(3_000_000)?
+            // Both have to have found out: far fewer packets than with 1,452 bytes.
+            let (a, b) = (m.ours.stats(), m.theirs.stats())
+            assert a.bytes_sent / a.pkt_sent > 1_452 || b.bytes_sent / b.pkt_sent > 1_452
+        }
+    }
+}
+
+test "datagrams, both ways" {
+    provide { bquic.native.Native, quic.Native } {
+        for we_ask in [true, false] {
+            let m = begin(we_ask, false, bquic.TransportConfig { enable_datagrams: true }, quic.TransportConfig { enable_datagrams: true }, Line {}, 1)?
+            defer m.part()
+            assert m.shake_hands()?
+            m.run(50)?
+            let (most_a, most_b) = (m.ours.max_datagram_size(), m.theirs.max_datagram_size())
+            assert most_a > 1_100 && most_b > 1_100
+            let long = std.bytes.Bytes.zeroed(most_a)
+            m.ours.send_datagram(long.view_of())?
+            m.ours.send_datagram(b"to them")?
+            m.theirs.send_datagram(b"to us")?
+            m.run(50)?
+            let (got, back) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            assert m.theirs.recv_datagram(mut got)? == .Some(most_a)
+            assert m.theirs.recv_datagram(mut got)? == .Some(7)
+            assert m.ours.recv_datagram(mut back)? == .Some(5) && back.view_of() == b"to us"
+        }
+    }
+}
+
+test "key updates by either side while data goes on" {
+    provide { bquic.native.Native, quic.Native } {
+        for we_ask in [true, false] {
+            let m = begin(we_ask, false, bquic.TransportConfig {}, quic.TransportConfig {}, Line {}, 1)?
+            defer m.part()
+            assert m.shake_hands()?
+            let (a, b): (u64, u64) = (0, 0)
+            for k in 0..30u64 {
+                // Twice: only packets that want an answer show that the present keys arrived.
+                assert m.there_and_back(20_000)?
+                assert m.there_and_back(20_000)?
+                m.run(200)?
+                if k % 2 == 0 { if (try m.ours.initiate_key_update(m.now)).is_ok() { a += 1 } } else { if (try m.theirs.initiate_key_update(m.now)).is_ok() { b += 1 } }
+            }
+            assert m.there_and_back(20_000)?
+            assert a > 10 && b > 10
+        }
+    }
+}
+
+test "either side closes, and the other knows why" {
+    provide { bquic.native.Native, quic.Native } {
+        for we_ask in [true, false] {
+            for we_close in [true, false] {
+                let m = begin(we_ask, false, bquic.TransportConfig {}, quic.TransportConfig {}, Line {}, 1)?
+                defer m.part()
+                assert m.shake_hands()?
+                m.run(50)?
+                let bye = std.bytes.Bytes.new()
+                if we_close {
+                    assert m.ours.close(77, "enough", mut bye, m.now)? > 0
+                    // That is how the shim says it.
+                    assert (try m.theirs.read_packet(bye.view_of(), here(1), here(0), m.now)) is .Err(quic.Error.Closed { is_application: true, code: 77, .. })
+                    let .Some(why) = m.theirs.close_info() else { assert false; return }
+                    assert why.is_application && why.code == 77 && why.reason == "enough"
+                } else {
+                    m.theirs.close(77, "enough", mut bye, m.now)?
+                    m.ours.read_packet(bye.view_of(), here(0), here(1), m.now)?
+                    let .Some(why) = m.ours.close_info() else { assert false; return }
+                    assert why.is_application && why.code == 77 && why.reason == "enough"
+                }
+            }
+        }
+    }
+}

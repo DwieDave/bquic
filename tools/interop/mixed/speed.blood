@@ -1,0 +1,213 @@
+/// Nanoseconds for each packet of a whole connection: two ends in memory, one sends, the other reads. No sockets, and what
+/// goes back is not counted.
+namespace mixed.speed
+
+const BURST: u64 = 16
+
+@derive(Copy)
+struct Cost { write: u64, read: u64, longest: u64, packets: u64 }
+
+fn middle(mut xs: Vec<u64>) -> u64 {
+    xs.sort()
+    xs[xs.len() / 2]
+}
+
+fn ours(size: u64, rounds: u64, each: u64) -> Cost needs { bquic.native.Native } fails { bquic.Error } {
+    let big: u64 = 1 << 30
+    let config = bquic.TransportConfig { max_udp_payload_size: size, initial_max_data: 1 << 40, initial_max_stream_data_uni: big, max_stream_window: big, max_idle_timeout_ms: 0 }
+    let ctx = bquic.ServerTlsCtx.with_raw_key(bquic.RawKeyConfig { seed: [2; 32], alpn: ["speed"] })?
+    defer ctx.close()
+    let asks = bquic.ClientTlsCtx.with_raw_key(bquic.RawKeyConfig { seed: [1; 32], alpn: ["speed"] }, std.crypto.ed25519_public([2; 32]))?
+    defer asks.close()
+    let now: u64 = 1_000_000_000
+    let (a, b) = (mixed.here(0), mixed.here(1))
+    let cli = bquic.Connection.client_with_tls(asks, "", config, a, b, now)?
+    defer cli.destroy()
+    let out = std.bytes.Bytes.new()
+    let _ = cli.write_packet(mut out, now)?
+    let srv = bquic.Connection.server_with_tls(ctx, out.view_of(), config, b, a, now)?
+    defer srv.destroy()
+    srv.read_packet(out.view_of(), b, a, now)?
+    for _ in 0..200u64 {
+        now += 1_000_000
+        loop {
+            out.clear()
+            if cli.write_packet(mut out, now)? == 0 { break }
+            srv.read_packet(out.view_of(), b, a, now)?
+        }
+        now += 1_000_000
+        loop {
+            out.clear()
+            if srv.write_packet(mut out, now)? == 0 { break }
+            cli.read_packet(out.view_of(), a, b, now)?
+        }
+        if cli.next_expiry_ns() is .Some(t) && t <= now { cli.handle_expiry(now)?
+        }
+        if srv.next_expiry_ns() is .Some(t) && t <= now { srv.handle_expiry(now)?
+        }
+    }
+    assert cli.is_handshake_completed() && srv.is_handshake_completed()
+    let id = cli.open_uni_stream()?
+    let data = std.bytes.Bytes.zeroed(256 * 1024)
+    let (burst, got) = (bquic.Burst.new(), std.bytes.Bytes.new())
+    let (writes, reads): (Vec<u64>, Vec<u64>) = ([], [])
+    let longest: u64 = 0
+    for round in 0..rounds + 1 {
+        let (t_write, t_read, sent): (u64, u64, u64) = (0, 0, 0)
+        while sent < each {
+            now += 1_000_000
+            let t0 = std.perf.now_ns()
+            let _ = cli.stream_write(id, data.view_of(), false)?
+            let _ = cli.write_burst(mut burst, now)?
+            let t1 = std.perf.now_ns()
+            now += 1_000_000
+            let n = burst.len()
+            let t2 = std.perf.now_ns()
+            for i in 0..n { srv.read_packet(burst.packet(i), b, a, now)?
+        }
+            got.clear()
+            let _ = srv.stream_read(id, mut got, 1 << 24)?
+            let t3 = std.perf.now_ns()
+            t_write += t1 - t0
+            t_read += t3 - t2
+            sent += n
+            for i in 0..n { longest = std.num.max(longest, burst.packet(i).len()) }
+            loop {
+            out.clear()
+            if srv.write_packet(mut out, now)? == 0 { break }
+            cli.read_packet(out.view_of(), a, b, now)?
+        }
+            while cli.next_event() is .Some(_) {}
+            while srv.next_event() is .Some(_) {}
+            if n == 0 { now += 30_000_000 }
+            if cli.next_expiry_ns() is .Some(t) && t <= now { cli.handle_expiry(now)?
+        }
+            if srv.next_expiry_ns() is .Some(t) && t <= now { srv.handle_expiry(now)?
+        }
+        }
+        if round > 0 {
+            writes.push(t_write / sent)
+            reads.push(t_read / sent)
+        }
+    }
+    Cost { write: middle(mut writes), read: middle(mut reads), longest, packets: rounds * each }
+}
+
+fn theirs(size: u64, rounds: u64, each: u64) -> Cost needs { quic.Native } fails { quic.Error } {
+    let big: u64 = 1 << 30
+    let config = quic.TransportConfig { max_udp_payload_size: size, initial_max_data: 1 << 40, initial_max_stream_data_uni: big, max_stream_window: big, max_idle_timeout_ms: 0 }
+    let ctx = quic.ServerTlsCtx.with_raw_key(quic.RawKeyConfig { seed: [2; 32], alpn: ["speed"] })?
+    defer ctx.close()
+    let asks = quic.ClientTlsCtx.with_raw_key(quic.RawKeyConfig { seed: [1; 32], alpn: ["speed"] }, std.crypto.ed25519_public([2; 32]))?
+    defer asks.close()
+    let now: u64 = 1_000_000_000
+    let (a, b) = (mixed.here(0), mixed.here(1))
+    let cli = quic.Connection.client_with_tls(asks, "", config, a, b, now)?
+    defer cli.destroy()
+    let out = std.bytes.Bytes.new()
+    let _ = cli.write_packet(mut out, now)?
+    let srv = quic.Connection.server_with_tls(ctx, out.view_of(), config, b, a, now)?
+    defer srv.destroy()
+    for _ in 0..200u64 {
+        now += 1_000_000
+        loop {
+            out.clear()
+            if cli.write_packet(mut out, now)? == 0 { break }
+            srv.read_packet(out.view_of(), b, a, now)?
+        }
+        now += 1_000_000
+        loop {
+            out.clear()
+            if srv.write_packet(mut out, now)? == 0 { break }
+            cli.read_packet(out.view_of(), a, b, now)?
+        }
+        if cli.next_expiry_ns() is .Some(t) && t <= now { cli.handle_expiry(now)?
+        }
+        if srv.next_expiry_ns() is .Some(t) && t <= now { srv.handle_expiry(now)?
+        }
+    }
+    assert cli.is_handshake_completed() && srv.is_handshake_completed()
+    let id = cli.open_uni_stream()?
+    let data = std.bytes.Bytes.zeroed(256 * 1024)
+    let (wire, got, lens) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), Vec.new<u32>())
+    let (writes, reads): (Vec<u64>, Vec<u64>) = ([], [])
+    let longest: u64 = 0
+    for round in 0..rounds + 1 {
+        let (t_write, t_read, sent): (u64, u64, u64) = (0, 0, 0)
+        while sent < each {
+            now += 1_000_000
+            let t0 = std.perf.now_ns()
+            let _ = cli.stream_write(id, data.view_of(), false)?
+            wire.clear()
+            let n = cli.write_packets_batch(mut wire, mut lens, BURST, now)?.packet_count
+            let t1 = std.perf.now_ns()
+            now += 1_000_000
+            let at: u64 = 0
+            let t2 = std.perf.now_ns()
+            for i in 0..n {
+                let len = lens[i].to_u64()
+                srv.read_packet(wire.view_range(at, at + len), b, a, now)?
+                at += len
+            }
+            got.clear()
+            let _ = srv.stream_read(id, mut got, 1 << 24)?
+            let t3 = std.perf.now_ns()
+            t_write += t1 - t0
+            t_read += t3 - t2
+            sent += n
+            for i in 0..n { longest = std.num.max(longest, lens[i].to_u64()) }
+            loop {
+            out.clear()
+            if srv.write_packet(mut out, now)? == 0 { break }
+            cli.read_packet(out.view_of(), a, b, now)?
+        }
+            while cli.next_event() is .Some(_) {}
+            while srv.next_event() is .Some(_) {}
+            if n == 0 { now += 30_000_000 }
+            if cli.next_expiry_ns() is .Some(t) && t <= now { cli.handle_expiry(now)?
+        }
+            if srv.next_expiry_ns() is .Some(t) && t <= now { srv.handle_expiry(now)?
+        }
+        }
+        if round > 0 {
+            writes.push(t_write / sent)
+            reads.push(t_read / sent)
+        }
+    }
+    Cost { write: middle(mut writes), read: middle(mut reads), longest, packets: rounds * each }
+}
+
+/// Without an argument both; `ours` or `theirs` for one alone, for a profiler, with ten times the packets,
+/// and with a length behind it only that one.
+pub fn main() -> u8 {
+    provide { std.sys.Host, bquic.native.Native, quic.Native } {
+        let args = std.os.args()
+        let only: str = if args.len() > 0 { args[0].clone() } else { "" }
+        let rounds: u64 = if only == "" { 3 } else { 30 }
+        for size in [1_200u64, 8_940] {
+            if args.len() > 1 && args[1] != "$size" { continue }
+            let each: u64 = if size > 4_000 { 20_000 } else { 60_000 }
+            if only != "theirs" {
+                match try ours(size, rounds, each) {
+                    .Ok(c) => say("bquic", size, c),
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("bquic $size: $e")
+                        return 1
+                    },
+                }
+            }
+            if only != "ours" {
+                match try theirs(size, rounds, each) {
+                    .Ok(c) => say("ngtcp2", size, c),
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("ngtcp2 $size: $e")
+                        return 1
+                    },
+                }
+            }
+        }
+        0
+    }
+}
+
+fn say(who: str, size: u64, c: Cost) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$who $size write ${c.write} read ${c.read} longest ${c.longest}\n") ?? () }
