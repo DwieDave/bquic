@@ -196,7 +196,7 @@ priv fn run(t: Trial) -> Outcome fails { Violation } {
 }
 
 test "100 ms there and back: no key beside a stream takes longer than the way itself, whenever it is pressed" {
-    // ngtcp2 1.27.0 as it is does 187 ms here with the same line and keys, and CUBIC without the reserve for small packets 170.
+    // Without the reserve for small packets CUBIC here takes 170 ms, and BBR 187 if its first rate also is the draft's guess.
     for congestion in [Congestion.Bbr, Congestion.Cubic] {
         let o = all(Trial { congestion })?
         assert o.keys > 1_800 && o.slowest_us < 105_000 && o.lost == 0
