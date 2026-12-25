@@ -1,0 +1,119 @@
+namespace bquic.wire
+
+priv fn full_params() -> Params {
+    Params {
+        original_dcid: .Some(cid("8394c8f03e515708")),
+        initial_scid: .Some(ConnectionId.empty()),
+        retry_scid: .Some(cid("01")),
+        reset_token: .Some([7; 16]),
+        preferred_address: .Some(PreferredAddress {
+            v4: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), 443),
+            v6: std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([1; 16]), 444),
+            cid: cid("aabbcc"),
+            reset_token: [8; 16],
+        }),
+        max_idle_timeout: 30_000,
+        max_udp_payload_size: 1_472,
+        initial_max_data: 1 << 40,
+        initial_max_stream_data_bidi_local: 1,
+        initial_max_stream_data_bidi_remote: 2,
+        initial_max_stream_data_uni: 3,
+        initial_max_streams_bidi: MAX_STREAMS,
+        initial_max_streams_uni: 100,
+        ack_delay_exponent: 20,
+        max_ack_delay: 16_383,
+        disable_active_migration: true,
+        active_connection_id_limit: 8,
+        max_datagram_frame_size: 65_535,
+        grease_quic_bit: true,
+        min_ack_delay: .Some(1_000),
+        initial_max_path_id: .Some(0),
+        address_role: .Some(.Both),
+        nat_traversal: .Some(32),
+    }
+}
+
+test "transport parameters come back as they went" {
+    let out = std.bytes.Bytes.new()
+    Params.encode(Params {}, mut out)
+    assert out.len() == 0
+    assert Params.decode("", false)? == Params {}
+    full_params().encode(mut out)
+    assert Params.decode(out.view_of(), true)? == full_params()
+    // Most of it is not for a client to say.
+    assert (try Params.decode(out.view_of(), false)) is .Err(Error.Malformed)
+    // Said twice.
+    out.push_bytes(hex("0c00").view_of())
+    assert (try Params.decode(out.view_of(), true)) is .Err(Error.Malformed)
+}
+
+test "the numbers of the parameters that iroh adds" {
+    let out = std.bytes.Bytes.new()
+    Params { max_datagram_frame_size: 9, grease_quic_bit: true, min_ack_delay: .Some(5), initial_max_path_id: .Some(12), address_role: .Some(.Receives), nat_traversal: .Some(200) }.encode(mut out)
+    assert out.view_of() == hex("2001096ab200c0000000ff04de1b01053e010cc00000009f81a1760101c0003d7f9112040101c8").view_of()
+}
+
+test "parameters nobody knows are skipped, also twice" {
+    let p = Params.decode(hex("1b02aabb1b000401057fff00").view_of(), false)?
+    assert p == Params { initial_max_data: 5 }
+}
+
+test "parameters that break a rule" {
+    let bad: [str; 20] = [
+        "00080102030405060708",
+        "021007070707070707070707070707070707",
+        "100101",
+        "030244af",
+        "0808d000000000000001",
+        "0908d000000000000001",
+        "0a0115",
+        "0b0480004000",
+        "0c0100",
+        "0e0101",
+        "0f15aabbccddeeaabbccddeeaabbccddeeaabbccddeeaa",
+        // A number with a byte left, a number cut short, and none.
+        "04020505",
+        "040140",
+        "0400",
+        "3e08c000000100000000",
+        "6ab20100",
+        // 26 ms at least, 25 ms at most.
+        "c0000000ff04de1b0480006590",
+        "c00000009f81a1760103",
+        "c0003d7f911204010100",
+        "c0003d7f91120401024001",
+    ]
+    for text in bad { assert (try Params.decode(hex(text).view_of(), false)) is .Err(Error.Malformed) }
+    assert (try Params.decode(hex("0402").view_of(), false)) is .Err(Error.Truncated)
+    // A preferred address without an id.
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hex("0d29").view_of())
+    out.resize(out.len() + 41, 0)
+    assert (try Params.decode(out.view_of(), true)) is .Err(Error.Malformed)
+}
+
+test "fuzz: parameters fail, or come back the same" (seed: u64, mut t: std.Tape) {
+    let ids: [u64; 6] = [MAX_DATAGRAM_FRAME_SIZE, INITIAL_MAX_PATH_ID, GREASE_QUIC_BIT, MIN_ACK_DELAY, ADDRESS_ROLE, NAT_TRAVERSAL]
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..t.pick(6) {
+        put_varint(mut bytes, if t.bool() { t.pick(0x12) } else { ids[t.pick(6)] })
+        if t.bool() {
+            put_varint(mut bytes, 1)
+            bytes.push_byte(t.pick(64).to_u8())
+        } else {
+            let len = t.pick(50)
+            put_varint(mut bytes, len)
+            for _ in 0..len { bytes.push_byte(t.pick(256).to_u8()) }
+        }
+    }
+    let cut = bytes.len() - t.pick(2) * t.pick(bytes.len() + 1)
+    let from_server = t.bool()
+    match try Params.decode(bytes.view_range(0, cut), from_server) {
+        .Ok(p) => {
+            let out = std.bytes.Bytes.new()
+            p.encode(mut out)
+            assert Params.decode(out.view_of(), from_server)? == p
+        },
+        .Err(e) => assert e is .Truncated | .Malformed,
+    }
+}

@@ -444,14 +444,17 @@ priv fn put_numbers(mut out: std.bytes.Bytes, kind: u64, numbers: [u64]) {
 
 /// The type for IPv6 is the one behind that for IPv4.
 priv fn put_addr(mut out: std.bytes.Bytes, kind: u64, seq: u64, addr: std.sys.SocketAddr) {
+    put_numbers(mut out, if addr is .V6 { .. } { kind + 1 } else { kind }, [seq])
+    put_ip_port(mut out, addr)
+}
+
+priv fn put_ip_port(mut out: std.bytes.Bytes, addr: std.sys.SocketAddr) {
     match addr {
         .V4 { ip, port } => {
-            put_numbers(mut out, kind, [seq])
             out.push_bytes(ip.octets())
             out.push_u16_be(port)
         },
         .V6 { ip, port, .. } => {
-            put_numbers(mut out, kind + 1, [seq])
             out.push_bytes(ip.octets())
             out.push_u16_be(port)
         },
