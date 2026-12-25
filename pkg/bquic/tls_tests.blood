@@ -55,9 +55,9 @@ fn feed(mut t: Tls, mut side: Side, pieces: Vec<(Level, std.bytes.Bytes)>, step:
 
 /// Runs a handshake, at most `step` bytes at a time.
 fn meet(client: ClientTlsCtx, server: ServerTlsCtx, step: u64) -> (Side, Side, Option<[u8; 32]>, Option<[u8; 32]>, Option<str>) needs { bquic.native.Native } fails { Error } {
-    let c = Tls.new(client.ptr, false, b"from the client")?
+    let c = Tls.client(client, "", b"from the client")?
     defer c.close()
-    let s = Tls.new(server.ptr, true, b"from the server")?
+    let s = Tls.server(server, b"from the server")?
     defer s.close()
     let (near, far) = (Side.new(), Side.new())
     let up: Vec<(Level, std.bytes.Bytes)> = []
@@ -130,7 +130,7 @@ test "noise instead of a handshake fails" {
         let server = ServerTlsCtx.with_raw_key(config(0x42, "raw/1", ""))?
         defer server.close()
         for seed in 1..200 {
-            let s = Tls.new(server.ptr, true, b"")?
+            let s = Tls.server(server, b"")?
             defer s.close()
             let side = Side.new()
             let noise: [u8; 64] = [seed.to_u8(); 64]
