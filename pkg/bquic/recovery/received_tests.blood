@@ -13,16 +13,20 @@ test "ranges join, and an old or doubled packet is refused" {
     assert !r.on_packet(1, true, .NotEct, 1_000)
 }
 
-test "an ACK is owed for every second packet, for a gap at once, and else after the delay" {
+test "an ACK is owed for ten packets, for a gap at once, and else after the delay" {
     let r = Received.new(25 * MS)
     assert r.on_packet(0, false, .NotEct, 5) && r.ack_at() == NEVER
     assert r.on_packet(1, true, .NotEct, 10) && r.ack_at() == 25 * MS + 10
-    assert r.on_packet(2, true, .NotEct, 20) && r.ack_at() == 20
+    for pn in 2..10u64 { assert r.on_packet(pn, true, .NotEct, 15) && r.ack_at() == 25 * MS + 10 }
+    assert r.on_packet(10, true, .NotEct, 20) && r.ack_at() == 20
     r.on_ack_sent(20)
     assert r.ack_at() == NEVER && r.delay(120) == 100
-    assert r.on_packet(4, true, .NotEct, 30) && r.ack_at() == 30
+    assert r.on_packet(12, true, .NotEct, 30) && r.ack_at() == 30
     r.on_ack_sent(30)
-    assert r.on_packet(5, true, .Ce, 40) && r.ack_at() == 40
+    assert r.on_packet(13, true, .Ce, 40) && r.ack_at() == 40
+    r.on_ack_sent(40)
+    r.round_trip(80 * MS)
+    assert r.on_packet(14, true, .NotEct, 50) && r.ack_at() == 10 * MS + 50
     assert r.counts() is .Some(Counts { ect0: 0, ect1: 0, ce: 1 })
 }
 

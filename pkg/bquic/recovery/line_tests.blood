@@ -1,0 +1,240 @@
+namespace bquic.recovery
+
+// A line in made-up time: two ends, an endless stream one way and single keys beside it, each echoed. No sockets, no clock.
+
+priv const CHUNK: u64 = 1_400
+priv const LONG: u64 = 1_452
+priv const SHORT: u64 = 80
+/// Half of the 100 ms there and back.
+priv const FAR: u64 = 50_000_000
+
+@derive(Copy)
+priv enum Load { Chunk { n: u64 }, Key, Nothing }
+
+priv struct Parcel { due: u64, pn: u64, load: Load, ranges: Vec<Range> = [], delay: u64 = 0, credit: u64 = 0, echo: u64 = 0 }
+
+/// One direction. `rate`: bytes a second, 0 for any number. What finds more than `queue` bytes waiting is dropped.
+priv struct Way { delay: u64, rate: u64 = 0, queue: u64 = NEVER, lose: u64 = 0, seed: u64 = 88_172_645_463_325_252, free: u64 = 0, on: Vec<Parcel> = [], came: u64 = 0, dropped: u64 = 0, longest: u64 = 0 }
+
+priv fn Way.put(mut w: Way, move p: Parcel, bytes: u64, now: u64) {
+    w.free = std.num.max(w.free, now)
+    let waits = w.free - now
+    let waiting = if w.rate > 0 { waits * w.rate / 1_000_000_000 } else { 0 }
+    w.seed = w.seed ^ (w.seed << 13)
+    w.seed = w.seed ^ (w.seed >> 7)
+    w.seed = w.seed ^ (w.seed << 17)
+    if waiting + bytes > w.queue || w.seed % 1_000 < w.lose {
+        w.dropped += 1
+        return
+    }
+    if w.rate > 0 { w.free += bytes * 1_000_000_000 / w.rate }
+    w.longest = std.num.max(w.longest, waits)
+    p.due = w.free + w.delay
+    w.on.push(move p)
+}
+
+priv fn Way.due(w: Way) -> u64 { if w.came < w.on.len() { w.on[w.came].due } else { NEVER } }
+
+/// What is measured, and how.
+@derive(Copy)
+priv struct Trial { congestion: Congestion = .Bbr, delay: u64 = FAR, rate: u64 = 0, queue: u64 = NEVER, lose: u64 = 0, window: u64 = 1_250_000, seconds: u64 = 12, press: u64 = 5_000_000 }
+
+@derive(Show)
+priv struct Outcome { keys: u64, slowest_us: u64, median_us: u64, bytes: u64, late_bytes: u64, first_second: u64, dropped: u64, queued_us: u64, lost: u64 }
+
+/// The same with the first key at sixteen places in the round trip: the slowest key of all, and the stream of the first.
+priv fn all(t: Trial) -> Outcome fails { Violation } {
+    let first = run(t)?
+    for i in 1..16u64 {
+        let other = run(Trial { press: 5 * MS + i * t.delay / 8, ..t })?
+        first.slowest_us = std.num.max(first.slowest_us, other.slowest_us)
+        first.keys += other.keys
+    }
+    first
+}
+
+priv fn run(t: Trial) -> Outcome fails { Violation } {
+    let p = Path.new(Config { client: true, congestion: t.congestion, packet: LONG, packet_most: LONG, seed: 11 }, 0)
+    let news = News {}
+    let (up, down) = (Way { delay: t.delay, rate: t.rate, queue: t.queue, lose: t.lose }, Way { delay: t.delay })
+    let r = Received.new(25 * MS)
+    r.round_trip(2 * t.delay)
+    // The handshake gives the first round trip.
+    p.on_sent(.Initial, Packet { pn: 0, bytes: 1_200, eliciting: true, in_flight: true }, 0)
+    let now = 2 * t.delay
+    p.on_ack(.Initial, [Range { first: 0, last: 0 }], 0, .None, now, mut news)?
+    p.discard(.Initial, now)
+    p.confirmed()
+    let (start, end) = (now, now + t.seconds * 1_000 * MS)
+    // Sender: what each packet carried, what to send again, how far the peer lets the stream go.
+    let (carried, again): (Vec<Load>, Vec<u64>) = ([], [])
+    let (next_chunk, credit) = (0u64, t.window)
+    // Receiver: which chunks came, up to where all did, what the sender was last told.
+    let (came, read, told): (Vec<bool>, u64, u64) = ([], 0, 0)
+    let (echoes, down_pn, late_from) = (0u64, 0u64, 0u64)
+    let first_second: u64 = 0
+    // The key: each is pressed 5 ms after the answer to the one before.
+    let (press_at, pressed_at, waiting, answered, unsent) = (start + t.press, 0u64, false, 0u64, false)
+    let times: Vec<u64> = []
+    let wake: u64 = now
+    while now < end {
+        while up.due() <= now {
+            let i = up.came
+            up.came += 1
+            let (pn, load) = (up.on[i].pn, up.on[i].load)
+            if !r.on_packet(pn, true, .NotEct, now) { continue }
+            match load {
+                .Chunk { n } => {
+                    while came.len() <= n { came.push(false) }
+                    came[n] = true
+                    while read < came.len() && came[read] { read += 1 }
+                },
+                .Key => echoes += 1,
+                .Nothing => {},
+            }
+            // An echo leaves at once, and as with iroh an eighth of the window that was read is worth a packet.
+            let more = read * CHUNK >= told + t.window / 8
+            if load is .Key || more || r.ack_at() <= now {
+                told = read * CHUNK
+                down.put(Parcel { due: 0, pn: down_pn, load: .Nothing, ranges: [x for x in r.ranges()], delay: r.delay(now), credit: told + t.window, echo: echoes }, 100, now)
+                down_pn += 1
+                r.on_ack_sent(now)
+            }
+        }
+        if r.ack_at() <= now {
+            told = read * CHUNK
+            down.put(Parcel { due: 0, pn: down_pn, load: .Nothing, ranges: [x for x in r.ranges()], delay: r.delay(now), credit: told + t.window, echo: echoes }, 100, now)
+            down_pn += 1
+            r.on_ack_sent(now)
+        }
+        while down.due() <= now {
+            let i = down.came
+            down.came += 1
+            credit = std.num.max(credit, down.on[i].credit)
+            if waiting && down.on[i].echo > answered {
+                answered = down.on[i].echo
+                times.push((now - pressed_at) / 1_000)
+                waiting = false
+                press_at = now + 5 * MS
+            }
+            p.on_ack(.App, down.on[i].ranges, down.on[i].delay, .None, now, mut news)?
+            for pn in news.lost {
+                match carried[pn] {
+                    .Chunk { n } => again.push(n),
+                    .Key => unsent = true,
+                    .Nothing => {},
+                }
+            }
+        }
+        if p.timer() <= now {
+            p.on_timer(now, mut news)
+            for pn in news.lost {
+                match carried[pn] {
+                    .Chunk { n } => again.push(n),
+                    .Key => unsent = true,
+                    .Nothing => {},
+                }
+            }
+            if news.probe is .Some(_) {
+                let pn = carried.len()
+                let load: Load = if waiting { .Key } else { .Nothing }
+                carried.push(load)
+                p.on_sent(.App, Packet { pn, bytes: SHORT, eliciting: true, in_flight: true }, now)
+                up.put(Parcel { due: 0, pn, load }, SHORT, now)
+            }
+        }
+        if !waiting && press_at <= now {
+            waiting = true
+            unsent = true
+            pressed_at = now
+        }
+        wake = NEVER
+        loop {
+            let pn = carried.len()
+            if unsent {
+                match p.may_send(SHORT, .Urgent, now) {
+                    .Now => {
+                        carried.push(.Key)
+                        p.on_sent(.App, Packet { pn, bytes: SHORT, eliciting: true, in_flight: true }, now)
+                        up.put(Parcel { due: 0, pn, load: .Key }, SHORT, now)
+                        unsent = false
+                        continue
+                    },
+                    .At { time } => wake = std.num.min(wake, time),
+                    .Full => {},
+                }
+            }
+            if again.is_empty() && (next_chunk + 1) * CHUNK > credit { break }
+            match p.may_send(LONG, .Bulk, now) {
+                .Now => {
+                    let n = if again.is_empty() { next_chunk } else { again.pop() ?? 0 }
+                    if n == next_chunk { next_chunk += 1 }
+                    carried.push(.Chunk { n })
+                    p.on_sent(.App, Packet { pn, bytes: LONG, eliciting: true, in_flight: true }, now)
+                    up.put(Parcel { due: 0, pn, load: .Chunk { n } }, LONG, now)
+                },
+                .At { time } => {
+                    wake = std.num.min(wake, time)
+                    break
+                },
+                .Full => break,
+            }
+        }
+        let next = std.num.min(std.num.min(up.due(), down.due()), std.num.min(p.timer(), r.ack_at()))
+        next = std.num.min(next, wake)
+        if !waiting { next = std.num.min(next, press_at) }
+        if now < start + 2_000 * MS { late_from = read }
+        if now < start + 1_000 * MS { first_second = read * CHUNK }
+        now = std.num.max(now + 1, next)
+    }
+    times.sort()
+    let s = p.stats()
+    Outcome {
+        keys: times.len(), slowest_us: times[times.len() - 1], median_us: times[times.len() / 2], bytes: read * CHUNK
+        late_bytes: (read - late_from) * CHUNK / (t.seconds - 2), first_second, dropped: up.dropped, queued_us: up.longest / 1_000, lost: s.lost_packets
+    }
+}
+
+test "100 ms there and back: no key beside a stream takes longer than the way itself, whenever it is pressed" {
+    // ngtcp2 1.27.0 as it is does 187 ms here with the same line and keys, and CUBIC without the reserve for small packets 170.
+    for congestion in [Congestion.Bbr, Congestion.Cubic] {
+        let o = all(Trial { congestion })?
+        assert o.keys > 1_800 && o.slowest_us < 105_000 && o.lost == 0
+    }
+}
+
+test "100 ms there and back: the stream's bytes in 12 s" {
+    // 150 MB is what a window of 1.25 MB allows from the first moment on.
+    assert run(Trial {})?.bytes > 139_500_000
+    assert run(Trial { congestion: .Cubic })?.bytes > 141_000_000
+    let wide = run(Trial { window: 10_000_000 })?
+    assert wide.bytes > 1_090_000_000 && wide.late_bytes > 99_000_000 && wide.slowest_us < 105_000
+}
+
+test "20 Mbit/s and 40 ms: BBR hardly fills the queue, long or short, and still fills the line" {
+    // 1.25 MB are half a second and 250 kB a tenth. The line carries 2.41 MB/s of the stream.
+    for queue in [1_250_000u64, 250_000] {
+        let o = all(Trial { delay: 20 * MS, rate: 2_500_000, queue })?
+        assert o.slowest_us < 100_000 && o.median_us < 42_000 && o.queued_us < 55_000
+        assert o.late_bytes > 2_380_000 && o.dropped == 0
+    }
+}
+
+test "20 Mbit/s and 40 ms: CUBIC fills the queue and the line" {
+    let long = run(Trial { congestion: .Cubic, delay: 20 * MS, rate: 2_500_000, queue: 1_250_000 })?
+    let short = run(Trial { congestion: .Cubic, delay: 20 * MS, rate: 2_500_000, queue: 250_000 })?
+    assert long.median_us > 400_000 && long.late_bytes > 2_400_000
+    assert short.slowest_us < 165_000 && short.dropped > 0 && short.late_bytes > 2_390_000
+}
+
+test "a queue of 12 ms on a line of 100 ms is not flooded at the start" {
+    // With the draft's guess of 1 ms for the first round trip this was 4.5 MB in 5 s.
+    let o = run(Trial { rate: 2_500_000, queue: 30_000, seconds: 5 })?
+    assert o.bytes > 9_500_000
+}
+
+test "one packet in a hundred lost: BBR keeps the line in use" {
+    let bbr = run(Trial { lose: 10 })?
+    let cubic = run(Trial { lose: 10, congestion: .Cubic })?
+    assert bbr.late_bytes > 5_000_000 && bbr.late_bytes > 5 * cubic.late_bytes
+}

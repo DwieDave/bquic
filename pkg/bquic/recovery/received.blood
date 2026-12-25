@@ -17,8 +17,11 @@ const MS: u64 = 1_000_000
 
 /// As many ranges as are kept, and so the most that an ACK names.
 pub const MOST_RANGES: u64 = 64
-/// This many packets that want an answer get one at once (RFC 9000, section 13.2.2).
-const ACK_EVERY: u64 = 2
+/// This many packets that want an answer get one at once. RFC 9000, section 13.2.2, proposes two and allows more: with two,
+/// answers cost both ends as much as the data.
+const ACK_EVERY: u64 = 10
+/// An answer waits for no more than this part of a round trip.
+const ACK_PART: u64 = 8
 
 /// Which packets came in one packet number space, and when an ACK for them is owed.
 pub struct Received {
@@ -26,6 +29,7 @@ pub struct Received {
     priv ranges: Vec<Range>
     /// Everything below counts as seen.
     priv floor: u64
+    priv most_delay: u64
     priv max_delay: u64
     priv waiting: u64
     priv owed_at: u64
@@ -35,8 +39,12 @@ pub struct Received {
 
 /// `max_ack_delay`: how long an ACK may wait, 0 for Initial and Handshake.
 pub fn Received.new(max_ack_delay: u64) -> Received {
-    Received { ranges: [], floor: 0, max_delay: max_ack_delay, waiting: 0, owed_at: NEVER, largest_at: 0, marks: Counts {} }
+    Received { ranges: [], floor: 0, most_delay: max_ack_delay, max_delay: max_ack_delay, waiting: 0, owed_at: NEVER, largest_at: 0, marks: Counts {} }
 }
+
+/// The path's round trip, whenever it was measured: an ACK then waits for an eighth of it at most, so that a sender whose
+/// window is small does not run dry.
+pub fn Received.round_trip(mut r: Received, smoothed: u64) { r.max_delay = std.num.min(r.most_delay, smoothed / ACK_PART) }
 
 /// Notes a packet that was decrypted. False: it was here before, or is too old to tell; it must not be used.
 pub fn Received.on_packet(mut r: Received, pn: u64, eliciting: bool, ecn: Ecn, now: u64) -> bool {

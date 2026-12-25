@@ -129,9 +129,9 @@ priv fn search(carries: u64, most: u64) -> (u64, u64) fails { Violation } {
 
 test "the search finds what a path carries, and its losses are no congestion" {
     assert search(1_452, 1_452)? == (1_452u64, 1u64)
-    assert search(9_000, 8_940)? == (8_940u64, 1u64)
+    assert search(9_000, 8_940)? == (8_940u64, 2u64)
     let (size, probes) = search(1_452, 8_940)?
-    assert size == 1_452 && probes <= 40
+    assert size == 1_452 && probes == 4
     let (narrow, _) = search(1_380, 1_452)?
     assert narrow > 1_360 && narrow <= 1_380
 }
