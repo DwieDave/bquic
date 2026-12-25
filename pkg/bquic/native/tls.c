@@ -8,6 +8,7 @@
 #include <openssl/core_dispatch.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <pthread.h>
@@ -318,3 +319,6 @@ int32_t bquic_tls_peer_key(void *tls, uint8_t *out, size_t cap) {
     return peer && cap >= 32 && SSL_get_verify_result(t->ssl) == X509_V_OK && EVP_PKEY_get_raw_public_key(peer, out, &len) == 1 &&
         len == 32 ? 0 : -1;
 }
+
+/* Random bytes nobody can guess. 0 when it worked. */
+int32_t bquic_random(uint8_t *out, size_t len) { return len <= 65536 && RAND_bytes(out, (int)len) == 1 ? 0 : -1; }

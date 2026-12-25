@@ -64,7 +64,7 @@ pub fn parse_packet_header(packet: [u8], cid_len: u64) -> PacketHeader fails { E
 pub struct PacketHeader { kind, version, fixed_bit, dcid, scid, token_at: u64, token_len: u64, pn_at: u64, end: u64 }
 pub fn put_long_header(mut out: Bytes, kind: PacketKind, dcid: ConnectionId, scid: ConnectionId, token: [u8], pn: u64, pn_len: u64) -> u64
     // gives the place of the length field: two bytes, filled in by `seal`
-pub fn put_short_header(mut out: Bytes, dcid: ConnectionId, pn: u64, pn_len: u64, phase: bool, spin: bool)
+pub fn put_short_header(mut out: Bytes, dcid: ConnectionId, pn: u64, pn_len: u64, phase: bool)
 pub fn pn_len(pn: u64, largest_acked: Option<u64>) -> u64
 
 // Protection. Secrets come from OpenSSL's handshake; everything after them is wire's.
@@ -105,7 +105,7 @@ pub fn Frame.allowed_in(f: Frame, kind: PacketKind) -> bool              // RFC 
 pub fn put_stream_head(mut out: Bytes, id: StreamId, offset: u64, len: Option<u64>, fin: bool)
 pub fn stream_head_len(id: StreamId, offset: u64, len: Option<u64>) -> u64
 pub fn put_frame(mut out: Bytes, f: Frame)                               // all without a body of data
-pub fn put_crypto(...), put_datagram(...), put_close(...), put_new_connection_id(...), put_new_token(...)
+pub fn put_crypto(...), put_datagram(...), put_close(...), put_close_by_app(...), put_new_token(...)
 
 // The rest of the handshake's bytes
 pub struct Params { ... }                                                // transport parameters, defaults as in RFC 9000, 18.2
@@ -153,6 +153,7 @@ pub fn Received.largest(r) -> Option<u64>
 pub fn Received.delay(r, now: u64) -> u64
 pub fn Received.counts(r) -> Option<Counts>
 pub fn Received.on_ack_sent(mut r, now: u64)
+pub fn Received.round_trip(mut r, smoothed: u64)          // when it changed: an ACK goes after an eighth of it at the latest
 pub fn Received.forget(mut r, up_to: u64)                // the peer has our ACK up to there
 
 // Sending

@@ -10,6 +10,9 @@ const WINDOW_GAIN: f64 = 2.0
 const UP_WINDOW_GAIN: f64 = 2.25
 const PROBE_RTT_GAIN: f64 = 0.5
 const MARGIN: f64 = 0.99
+/// Not in the draft: how much faster than its rate the first window leaves, so within an eleventh of a round trip. With 1
+/// the start is slower on every line tried, with 8 it loses too much where a queue holds 30 kB.
+const FIRST_FLIGHT: f64 = 4.0
 const LOSS_THRESHOLD: f64 = 0.02
 const BBR_BETA: f64 = 0.7
 const HEADROOM: f64 = 0.15
@@ -89,6 +92,8 @@ struct Bbr {
     priv least_rtt: u64 = NEVER
     priv least_at: u64
     priv least_expired: bool = false
+    /// The latest round trip was as short as the shortest: nothing waits on the line.
+    priv empty: bool = false
     priv flight_long: u64 = NEVER
     priv flight_short: u64 = NEVER
     // The latest round trip and what it lost.
@@ -133,7 +138,7 @@ fn Bbr.new(window: u64, seed: u64, now: u64) -> Bbr {
     Bbr { seed: seed | 1, first_window: window, least_at: now, extra_from: now }
 }
 
-/// Before a round trip is known the draft takes 1 ms [InitPacingRate].
+/// The rate before anything was delivered [InitPacingRate]. Before a round trip is known the draft takes 1 ms.
 fn first_rate(window: u64, rtt: u64) -> f64 { STARTUP_GAIN * window.to_f64() * 1.0e9 / std.num.max(rtt, 1_000).to_f64() }
 
 fn Bbr.phase(b: Bbr) -> Phase { b.phase }
@@ -278,9 +283,10 @@ priv fn Bbr.time_to_go_down(mut b: Bbr, a: Ack, o: Orders) -> bool {
 /// [UpdateOnACK]
 fn Bbr.on_ack(mut b: Bbr, a: Ack, mut o: Orders) {
     if !b.paced_by_rtt && a.smoothed > 0 {
-        // The rate only rises until the pipe is full, so the guess of 1 ms must go as soon as something was measured.
+        // The rate only rises until the pipe is full, so the guess of 1 ms must go as soon as something was measured: with it
+        // whole windows leave at once, a key beside them waits a round trip, and a short queue loses most of them.
         b.paced_by_rtt = true
-        o.rate = first_rate(b.first_window, a.smoothed)
+        o.rate = FIRST_FLIGHT * first_rate(b.first_window, a.smoothed)
     }
     b.latest_signals(a)
     b.congestion_signals(a, o)
@@ -443,8 +449,13 @@ priv fn Bbr.adapt_long(mut b: Bbr, a: Ack, o: Orders) -> bool {
 priv fn Bbr.update_least_rtt(mut b: Bbr, a: Ack) {
     b.least_expired = a.now > b.least_at + LEAST_RTT_FOR
     if b.least_expired { b.probe_window = b.pipe(b.bw, PROBE_RTT_GAIN) }
+    if a.has { b.empty = a.rtt <= std.u64.saturating_add(b.least_rtt, b.least_rtt / 64) }
     if a.has && (a.rtt < b.least_rtt || b.least_expired) {
         b.least_rtt = a.rtt
+        b.least_at = a.now
+    } else if a.has && b.empty {
+        // Not in the draft: a round trip as short as the shortest says that the queue is empty now. ProbeRTT would empty the
+        // line, for a fifth of a second and more, to learn just that.
         b.least_at = a.now
     }
 }
@@ -493,7 +504,8 @@ fn Bbr.wants_app_limited(b: Bbr) -> bool { b.phase is .ProbeRtt }
 
 /// [SetPacingRateWithGain]
 priv fn Bbr.set_rate(b: Bbr, gain: f64, mut o: Orders) {
-    let rate = gain * b.bw * MARGIN
+    // The margin is there to drain a queue. Not in the draft: without a queue it goes.
+    let rate = gain * b.bw * if b.empty { 1.0 } else { MARGIN }
     if b.filled || rate > o.rate { o.rate = std.f64.max(rate, 1.0) }
 }
 

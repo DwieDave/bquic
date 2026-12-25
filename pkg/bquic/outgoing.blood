@@ -1,0 +1,363 @@
+/// Packets that go out.
+namespace bquic
+
+/// A stream's piece up to this length is copied beside others; the last one of a packet goes straight from the ring.
+priv const COPIED: u64 = 300
+
+/// Appends one datagram to `out` and gives its length, 0 when there is nothing to send now.
+pub fn Connection.write_packet(mut c: Connection, mut out: std.bytes.Bytes, now_ns: u64) -> u64 needs { bquic.native.Native } fails { Error } {
+    let now = std.num.max(c.clock, now_ns)
+    c.clock = now
+    if c.life == .Closing && c.bye_owed {
+        c.bye_owed = false
+        return c.write_bye(mut out, now)
+    }
+    if c.life != .Open { return 0 }
+    c.write_way(0, mut out, now)
+}
+
+/// Fills `b` with what there is to send now, and no more than may leave at once. True when it is full, so that there may be
+/// more.
+pub fn Connection.write_burst(mut c: Connection, mut b: Burst, now_ns: u64) -> bool needs { bquic.native.Native } fails { Error } {
+    b.len = 0
+    b.bytes.clear()
+    let to = raw_addr_of(c.ways[0].remote)
+    while b.len < BURST {
+        let at = b.bytes.len()
+        let n = c.write_packet(mut b.bytes, now_ns)?
+        if n == 0 { return false }
+        b.starts[b.len] = at
+        b.sizes[b.len] = n.to_u32()
+        b.addrs[b.len] = to
+        b.len += 1
+    }
+    true
+}
+
+/// How many bytes a packet at level `l` has around its frames.
+priv fn Connection.around(c: Connection, w: u64, l: u64) -> u64 {
+    let dcid = c.ways[w].theirs[0].cid.len()
+    if l == APP { return 1 + dcid + bquic.wire.pn_len(c.ways[w].nums.log.next(), c.ways[w].nums.acked) + bquic.wire.TAG_LEN }
+    let token = if l == INITIAL { bquic.wire.varint_len(c.token.len()) + c.token.len() } else { 0 }
+    1 + 4 + 1 + dcid + 1 + CID_LEN + token + 2 + bquic.wire.pn_len(c.early[l].log.next(), c.early[l].acked) + bquic.wire.TAG_LEN
+}
+
+/// Whether there is something other than an ACK to send.
+priv fn Connection.has_more(c: Connection, w: u64) -> bool {
+    for l in 0..3u64 { if c.crypto[l].out.waiting() > 0 && c.can_write(l) { return true } }
+    if !c.can_write(APP) { return false }
+    c.ways[w].answer != .None || !c.owed.is_empty() || !c.streams.owed.is_empty() || !c.datagrams_out.is_empty() || c.streams.has_small() || c.streams.has_bulk()
+}
+
+priv fn Connection.can_write(c: Connection, l: u64) -> bool {
+    match l {
+        INITIAL => c.initial.write is .Some(_),
+        HANDSHAKE => c.handshake.write is .Some(_),
+        // A server could send before the client has proven itself; there is nothing to say that early.
+        _ => c.app.write is .Some(_) && c.tls_done,
+    }
+}
+
+/// Whether frames may go that count against the window.
+@derive(Copy)
+struct Leave { small: bool, bulk: bool }
+
+priv fn Connection.write_way(mut c: Connection, w: u64, mut out: std.bytes.Bytes, now: u64) -> u64 needs { bquic.native.Native } {
+    let size = c.ways[w].net.packet_size()
+    if !c.ways[w].proven {
+        let room = bquic.wire.unvalidated_room(c.ways[w].came, c.ways[w].went)
+        // Less than a whole packet is not worth it: the client's next one makes room for three.
+        if room < size {
+            c.ways[w].net.amplification_blocked(true, now)
+            return 0
+        }
+    }
+    let probing = c.ways[w].nums.probes > 0 || c.early[INITIAL].probes > 0 || c.early[HANDSHAKE].probes > 0
+    let may = Leave { small: false, bulk: false }
+    if c.has_more(w) {
+        let v = c.ways[w].net.may_send(size, .Bulk, now)
+        may.bulk = v is .Now
+        may.small = may.bulk
+        if !may.bulk {
+            let u = c.ways[w].net.may_send(size, .Urgent, now)
+            may.small = u is .Now
+            // The pacer says when to come back. When the window is full, an ACK does.
+            c.ways[w].pace_at = if v is .At { time } { time } else { NEVER }
+        }
+    } else if c.confirmed && !probing {
+        if c.ways[w].net.packet_probe(now) is .Some(len) && c.ways[w].net.may_send(len, .Bulk, now) is .Now { return c.write_mtu_probe(w, len, mut out, now) }
+        c.ways[w].net.idle(now)
+    }
+
+    // First the frames of all levels, then the packets: only then is it known which one has to be padded.
+    let used: u64 = 0
+    for l in 0..2u64 {
+        c.scraps[l].clear()
+        c.notes[l].clear()
+        if !c.can_write(l) { continue }
+        let around = c.around(w, l)
+        if used + around + 64 > size { continue }
+        c.gather_early(l, size - used - around, may.small, now)
+        if !c.scraps[l].is_empty() { used += around + c.scraps[l].len() }
+    }
+    let first = !c.scraps[INITIAL].is_empty()
+    let tail: Option<(u64, Piece)> = .None
+    c.scraps[APP].clear()
+    c.notes[APP].clear()
+    let around = c.around(w, APP)
+    if c.can_write(APP) && used + around + 64 <= size { tail = c.gather_app(w, size - used - around, may, !first, now) }
+    let has_app = !c.scraps[APP].is_empty()
+    if has_app { used += around + c.scraps[APP].len() }
+    if used == 0 { return 0 }
+    if first {
+        // RFC 9000, section 14.1.
+        let last: u64 = if has_app { APP } else if c.scraps[HANDSHAKE].is_empty() { INITIAL } else { HANDSHAKE }
+        c.scraps[last].resize(c.scraps[last].len() + std.u64.saturating_sub(bquic.wire.MIN_INITIAL_DATAGRAM, used), 0)
+    }
+
+    let start = out.len()
+    for l in 0..2u64 { if !c.scraps[l].is_empty() { c.seal_early(w, l, mut out, now) } }
+    if has_app { c.seal_app(w, tail, mut out, now) }
+    // A client is done with the first keys once it uses the next (RFC 9001, section 4.9.1).
+    if c.role is .Client && !c.scraps[HANDSHAKE].is_empty() { c.forget_level(INITIAL, now) }
+    let n = out.len() - start
+    c.ways[w].went += n
+    c.pkt_sent += 1
+    c.bytes_sent += n
+    n
+}
+
+/// The ACK that `got` owes, if it is due or something else goes along.
+priv fn put_owed_ack(mut into: std.bytes.Bytes, mut notes: Vec<Item>, mut got: bquic.recovery.Received, mut nums: Vec<u64>, path: Option<u32>, room: u64, now: u64) {
+    let .Some(largest) = got.largest() else { return }
+    nums.clear()
+    for r in got.ranges() {
+        nums.push(r.last)
+        nums.push(r.first)
+    }
+    let ecn: Option<bquic.wire.Ecn> = if got.counts() is .Some(e) { .Some(bquic.wire.Ecn { ect0: e.ect0, ect1: e.ect1, ce: e.ce }) } else { .None }
+    // In units of 8 microseconds: the exponent is 3, as we say nothing else.
+    if bquic.wire.put_ack(mut into, path, nums.view_of(), got.delay(now) / 8_000, ecn, room) {
+        notes.push(.Ack { up_to: largest })
+        got.on_ack_sent(now)
+    }
+}
+
+/// Handshake bytes of level `l`, as many as fit.
+priv fn Connection.put_handshake(mut c: Connection, l: u64, room: u64) {
+    loop {
+        let left = std.u64.saturating_sub(room, c.scraps[l].len())
+        if left < 32 { return }
+        let .Some(p) = c.crypto[l].out.piece(left - 11, NEVER) else { return }
+        // Where the ring goes over its end, the rest gets a frame of its own.
+        let bytes = c.crypto[l].out.ring.first(p.at, p.len)
+        let part = Piece { len: bytes.len(), fin: false, ..p }
+        bquic.wire.put_crypto(mut c.scraps[l], p.at, bytes)
+        c.crypto[l].out.on_sent(part)
+        c.notes[l].push(.Crypto { at: part.at, len: part.len })
+    }
+}
+
+priv fn Connection.gather_early(mut c: Connection, l: u64, room: u64, may: bool, now: u64) {
+    let probe = c.early[l].probes > 0
+    let more = (may || probe) && c.crypto[l].out.waiting() > 0
+    if more || probe || c.early[l].got.ack_at() <= now { put_owed_ack(mut c.scraps[l], mut c.notes[l], mut c.early[l].got, mut c.nums, .None, room / 2, now) }
+    if more { c.put_handshake(l, room) }
+    if probe {
+        c.early[l].probes -= 1
+        if !more {
+            c.scraps[l].push_byte(1)
+            c.notes[l].push(.Ping)
+        }
+    }
+}
+
+/// The frame that says what is owed, as things are now.
+priv fn Connection.frame(c: Connection, item: Item) -> Option<bquic.wire.Frame> {
+    match item {
+        .HandshakeDone => .Some(.HandshakeDone),
+        .Ping => .Some(.Ping),
+        .RetireId { seq, .. } => .Some(.RetireConnectionId { path: .None, seq }),
+        .NewId { path, seq } => {
+            for w in c.ways { for m in w.mine { if w.id == path && m.seq == seq { return .Some(.NewConnectionId { path: .None, seq, retire_prior_to: 0, cid: m.cid, reset_token: m.token }) } } }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Appends `f` if it fits.
+priv fn put_within(mut into: std.bytes.Bytes, f: bquic.wire.Frame, room: u64) -> bool {
+    let before = into.len()
+    bquic.wire.put_frame(mut into, f)
+    if into.len() <= room { return true }
+    into.truncate(before)
+    false
+}
+
+/// Fills `scraps` with 1-RTT frames. Gives the piece of a stream that comes behind them, whose head they end with.
+/// `last`: whether there may be one.
+priv fn Connection.gather_app(mut c: Connection, w: u64, room: u64, may: Leave, last: bool, now: u64) -> Option<(u64, Piece)> {
+    let probe = c.ways[w].nums.probes > 0
+    let go = may.small || probe
+    if go || c.ways[w].nums.got.ack_at() <= now {
+        // An ACK that is not owed yet goes along with something else only.
+        let owed = c.ways[w].nums.got.ack_at() != NEVER
+        if owed { put_owed_ack(mut c.scraps[APP], mut c.notes[APP], mut c.ways[w].nums.got, mut c.nums, .None, room / 2, now) }
+    }
+    if !go { return .None }
+    let acked = c.scraps[APP].len()
+    c.put_handshake(APP, room)
+    if c.ways[w].answer is .Some(data) && put_within(mut c.scraps[APP], .PathResponse { data }, room) {
+        c.ways[w].answer = .None
+        c.notes[APP].push(.Ping)
+    }
+    if !c.owed.is_empty() {
+        for item in std.mem.replace(mut c.owed, []) {
+            let .Some(f) = c.frame(item) else { continue }
+            if put_within(mut c.scraps[APP], f, room) { c.notes[APP].push(item) } else { c.owed.push(item) }
+        }
+    }
+    if !c.streams.owed.is_empty() {
+        for item in std.mem.replace(mut c.streams.owed, []) {
+            let .Some(f) = c.streams.frame(item) else { continue }
+            if put_within(mut c.scraps[APP], f, room) { c.notes[APP].push(item) } else { c.streams.owed.push(item) }
+        }
+    }
+    while c.datagrams_out.front() is .Some(d) {
+        let len = d.len()
+        // One that has become too long, since packets got shorter, is lost.
+        if len + 3 > room { let _ = c.datagrams_out.pop_front(); continue }
+        if len + 3 > room - c.scraps[APP].len() { break }
+        bquic.wire.put_datagram(mut c.scraps[APP], d.view_of())
+        let _ = c.datagrams_out.pop_front()
+        c.notes[APP].push(.Ping)
+    }
+    loop {
+        let left = room - c.scraps[APP].len()
+        if left < 24 { break }
+        // With a length, whose two bytes have to fit, unless nothing comes behind it.
+        let .Some((i, p)) = c.streams.next(left - 2, may.bulk || (probe && !c.streams.has_small())) else { break }
+        let id = c.streams.slots[i].id
+        c.streams.took(i, p)
+        c.notes[APP].push(.Stream { id: id.raw(), at: p.at, len: p.len, fin: p.fin })
+        if last && p.len > COPIED {
+            bquic.wire.put_stream_head(mut c.scraps[APP], id, p.at, .None, p.fin)
+            c.end_probe(w)
+            return .Some((i, p))
+        }
+        bquic.wire.put_stream_head(mut c.scraps[APP], id, p.at, .Some(p.len), p.fin)
+        c.scraps[APP].push_bytes(c.streams.slots[i].out.ring.first(p.at, p.len))
+        c.scraps[APP].push_bytes(c.streams.slots[i].out.ring.rest(p.at, p.len))
+    }
+    if probe && c.scraps[APP].len() == acked {
+        c.scraps[APP].push_byte(1)
+        c.notes[APP].push(.Ping)
+    }
+    c.end_probe(w)
+    .None
+}
+
+priv fn Connection.end_probe(mut c: Connection, w: u64) { if c.ways[w].nums.probes > 0 { c.ways[w].nums.probes -= 1 } }
+
+/// Whether the notes name more than an ACK.
+priv fn wants_answer(notes: Vec<Item>) -> bool {
+    for n in notes { if !(n is .Ack { .. }) { return true } }
+    false
+}
+
+priv fn Connection.seal_early(mut c: Connection, w: u64, l: u64, mut out: std.bytes.Bytes, now: u64) needs { bquic.native.Native } {
+    let (pn, start) = (c.early[l].log.next(), out.len())
+    let len = bquic.wire.pn_len(pn, c.early[l].acked)
+    let (dcid, scid) = (c.ways[w].theirs[0].cid, c.ways[0].mine[0].cid)
+    if l == INITIAL {
+        let _ = bquic.wire.put_long_header(mut out, .Initial, dcid, scid, c.token.view_of(), pn, len)
+        if c.initial.write is .Some(k) { k.seal(0, pn, len, start, c.scraps[l].view_of(), b"", b"", mut out) }
+    } else {
+        let _ = bquic.wire.put_long_header(mut out, .Handshake, dcid, scid, b"", pn, len)
+        if c.handshake.write is .Some(k) { k.seal(0, pn, len, start, c.scraps[l].view_of(), b"", b"", mut out) }
+    }
+    let eliciting = wants_answer(c.notes[l])
+    c.early[l].log.open()
+    for item in c.notes[l] { c.early[l].log.note(item) }
+    c.ways[w].net.on_sent(space_of(l), bquic.recovery.Packet { pn, bytes: out.len() - start, eliciting, in_flight: eliciting || l == INITIAL }, now)
+    if eliciting && c.asked_at == NEVER { c.asked_at = now }
+}
+
+priv fn Connection.seal_app(mut c: Connection, w: u64, tail: Option<(u64, Piece)>, mut out: std.bytes.Bytes, now: u64) needs { bquic.native.Native } {
+    let (pn, start) = (c.ways[w].nums.log.next(), out.len())
+    let len = bquic.wire.pn_len(pn, c.ways[w].nums.acked)
+    bquic.wire.put_short_header(mut out, c.ways[w].theirs[0].cid, pn, len, c.phase)
+    if c.app.write is .Some(k) {
+        if tail is .Some((i, p)) {
+            k.seal(c.ways[w].id, pn, len, start, c.scraps[APP].view_of(), c.streams.slots[i].out.ring.first(p.at, p.len), c.streams.slots[i].out.ring.rest(p.at, p.len), mut out)
+        } else {
+            k.seal(c.ways[w].id, pn, len, start, c.scraps[APP].view_of(), b"", b"", mut out)
+        }
+    }
+    let eliciting = wants_answer(c.notes[APP])
+    c.ways[w].nums.log.open()
+    for item in c.notes[APP] { c.ways[w].nums.log.note(item) }
+    c.ways[w].net.on_sent(.App, bquic.recovery.Packet { pn, bytes: out.len() - start, eliciting, in_flight: eliciting }, now)
+    if eliciting && c.asked_at == NEVER { c.asked_at = now }
+    if c.phase_sent == .None { c.phase_sent = .Some(pn) }
+    c.sealed += 1
+    // Long before a key has sealed too much (RFC 9001, section 6.6).
+    if c.app.write is .Some(k) && c.sealed >= k.suite().confidentiality_limit() / 2 { c.initiate_key_update(now) ?? () }
+}
+
+/// A packet of `len` bytes that only finds out whether such a one arrives.
+priv fn Connection.write_mtu_probe(mut c: Connection, w: u64, len: u64, mut out: std.bytes.Bytes, now: u64) -> u64 needs { bquic.native.Native } {
+    let (pn, start) = (c.ways[w].nums.log.next(), out.len())
+    let n = bquic.wire.pn_len(pn, c.ways[w].nums.acked)
+    c.scraps[APP].clear()
+    c.scraps[APP].push_byte(1)
+    c.scraps[APP].resize(len - (1 + c.ways[w].theirs[0].cid.len() + n + bquic.wire.TAG_LEN), 0)
+    bquic.wire.put_short_header(mut out, c.ways[w].theirs[0].cid, pn, n, c.phase)
+    if c.app.write is .Some(k) { k.seal(c.ways[w].id, pn, n, start, c.scraps[APP].view_of(), b"", b"", mut out) }
+    c.ways[w].nums.log.open()
+    c.ways[w].nums.log.note(.Ping)
+    c.ways[w].net.on_sent(.App, bquic.recovery.Packet { pn, bytes: len, eliciting: true, in_flight: true, mtu_probe: true }, now)
+    if c.asked_at == NEVER { c.asked_at = now }
+    c.sealed += 1
+    c.ways[w].went += len
+    c.pkt_sent += 1
+    c.bytes_sent += len
+    len
+}
+
+/// The packets that end the connection, one for each level that the peer may be at.
+fn Connection.write_bye(mut c: Connection, mut out: std.bytes.Bytes, now: u64) -> u64 needs { bquic.native.Native } {
+    let start = out.len()
+    let info = c.bye.clone()
+    let .Some(why) = info else { return 0 }
+    let room = if c.ways[0].proven { c.ways[0].net.packet_size() } else { bquic.wire.unvalidated_room(c.ways[0].came, c.ways[0].went) }
+    if room < 200 { return 0 }
+    let text = std.bytes.of_str(why.reason)
+    let short = text.view_of()[0..std.num.min(text.len(), 100)]
+    for l in 0..3u64 {
+        c.scraps[l].clear()
+        c.notes[l].clear()
+        // Before the end of the handshake a client cannot read 1-RTT packets, and we don't know how far it is.
+        let open = if l == APP { c.app.write is .Some(_) && (c.tls_done || c.role is .Server) } else { c.can_write(l) }
+        if !open { continue }
+        if why.is_application && l == APP {
+            bquic.wire.put_close_by_app(mut c.scraps[l], why.code, short)
+        } else if why.is_application {
+            // An application's reason is nobody else's business (RFC 9000, section 10.2.3).
+            bquic.wire.put_close(mut c.scraps[l], 0x0c, 0, b"")
+        } else {
+            bquic.wire.put_close(mut c.scraps[l], why.code, why.frame_type, short)
+        }
+        if l == INITIAL && c.role is .Client { c.scraps[l].resize(bquic.wire.MIN_INITIAL_DATAGRAM - c.around(0, l), 0) }
+        if out.len() - start + c.around(0, l) + c.scraps[l].len() > room { continue }
+        if l == APP { c.seal_app(0, .None, mut out, now) } else { c.seal_early(0, l, mut out, now) }
+    }
+    let n = out.len() - start
+    c.ways[0].went += n
+    if n > 0 {
+        c.pkt_sent += 1
+        c.bytes_sent += n
+    }
+    n
+}

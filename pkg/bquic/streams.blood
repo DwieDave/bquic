@@ -1,0 +1,464 @@
+/// All streams of a connection: which there are, whose turn it is, and the flow control over them together.
+namespace bquic
+
+struct Stream {
+    id: bquic.wire.StreamId,
+    /// We send on it, we receive on it.
+    writes: bool,
+    reads: bool,
+    out: Sending,
+    into: Receiving,
+    /// It is in `small` or `bulk`.
+    queued: bool,
+    /// Only a MAX_STREAM_DATA helps.
+    blocked: bool,
+    /// The last write was cut short.
+    stalled: bool,
+    /// The app knows that there is something to read.
+    told: bool,
+    /// It has read some since, and left some.
+    partly: bool,
+    told_fin: bool,
+    reset_acked: bool,
+    stop_code: u64,
+    closed: bool,
+}
+
+/// The limits that the peer's transport parameters set, or ours. As in RFC 9000, "local" is who sent them.
+@derive(Copy)
+struct Limits {
+    data: u64 = 0,
+    bidi_local: u64 = 0,
+    bidi_remote: u64 = 0,
+    uni: u64 = 0,
+    streams_bidi: u64 = 0,
+    streams_uni: u64 = 0,
+}
+
+/// Which streams have one direction only; an index into the pairs below.
+priv const BIDI: u64 = 0
+priv const UNI: u64 = 1
+
+struct Streams {
+    /// 0 for the client's streams, 1 for the server's: the lowest bit of the ids that we open.
+    own: u64,
+    slots: Vec<Stream>,
+    free: Vec<u64>,
+    by_id: Map<u64, u64>,
+    /// How many were opened, and how many may be, by direction.
+    ours: [u64; 2],
+    ours_max: [u64; 2],
+    theirs: [u64; 2],
+    theirs_max: [u64; 2],
+    /// Closed ones that the app may still ask about, oldest first.
+    tombs: std.VecDeque<u64>,
+    mine: Limits,
+    peer: Limits,
+    most_window: u64,
+    /// How much a stream may hold to send.
+    room: u64,
+    /// The connection's flow control: what we have sent and may, what came, may come and was read.
+    sent: u64,
+    sent_max: u64,
+    came: u64,
+    came_max: u64,
+    read: u64,
+    /// Streams with something to send: those with little of it go first, the others take turns.
+    small: std.VecDeque<u64>,
+    bulk: std.VecDeque<u64>,
+    /// Streams that wait for the connection's MAX_DATA.
+    dry: Vec<u64>,
+    /// What has to be said about streams.
+    owed: Vec<Item>,
+    events: std.VecDeque<Event>,
+}
+
+/// A stream with at most this much to send does not wait behind those with more.
+priv const SMALL: u64 = 1_000
+/// How much of the connection's MAX_DATA is left for such streams.
+priv const KEPT: u64 = 16_384
+/// How many streams that ended by a reset or a stop are remembered for the app.
+priv const TOMBS: u64 = 64
+
+fn Streams.new(own: u64, mine: Limits, most_window: u64) -> Streams {
+    Streams {
+        own, slots: [], free: [], by_id: Map.new()
+        ours: [0, 0], ours_max: [0, 0], theirs: [0, 0], theirs_max: [mine.streams_bidi, mine.streams_uni]
+        tombs: std.VecDeque.new(), mine, peer: Limits {}, most_window
+        room: std.num.max(mine.bidi_local, 65_536)
+        sent: 0, sent_max: 0, came: 0, came_max: mine.data, read: 0
+        small: std.VecDeque.new(), bulk: std.VecDeque.new(), dry: [], owed: [], events: std.VecDeque.new()
+    }
+}
+
+/// The peer's transport parameters are here.
+fn Streams.set_peer(mut s: Streams, peer: Limits) {
+    s.peer = peer
+    s.sent_max = std.num.max(s.sent_max, peer.data)
+    s.ours_max = [std.num.max(s.ours_max[BIDI], peer.streams_bidi), std.num.max(s.ours_max[UNI], peer.streams_uni)]
+}
+
+fn Streams.owe(mut s: Streams, item: Item) { if !s.owed.contains(item) { s.owed.push(item) } }
+
+priv fn Streams.add(mut s: Streams, id: bquic.wire.StreamId, now: u64) -> u64 {
+    let raw = id.raw()
+    let (is_ours, is_uni) = (raw & 1 == s.own, raw & 2 != 0)
+    let send_max = if is_uni { s.peer.uni } else if is_ours { s.peer.bidi_remote } else { s.peer.bidi_local }
+    let window = if is_uni { s.mine.uni } else if is_ours { s.mine.bidi_local } else { s.mine.bidi_remote }
+    let stream = Stream {
+        id, writes: is_ours || !is_uni, reads: !is_ours || !is_uni
+        out: Sending.new(send_max), into: Receiving.new(window, s.most_window, now)
+        queued: false, blocked: false, stalled: false, told: false, partly: false, told_fin: false, reset_acked: false, stop_code: 0, closed: false
+    }
+    let i = s.free.pop() ?? s.slots.len()
+    if i == s.slots.len() { s.slots.push(move stream) } else { s.slots[i] = move stream }
+    s.by_id.insert(raw, i)
+    i
+}
+
+/// Lets go of a stream that both sides and the app are finished with.
+priv fn Streams.drop(mut s: Streams, i: u64) {
+    let _ = s.by_id.remove(s.slots[i].id.raw())
+    s.slots[i].out = Sending.new(0)
+    s.slots[i].into = Receiving.new(0, 0, 0)
+    // The queues may still name it.
+    s.slots[i].closed = true
+    if !s.slots[i].queued { s.free.push(i) }
+}
+
+fn Streams.open(mut s: Streams, uni: bool, now: u64) -> bquic.wire.StreamId fails { Error } {
+    let d = if uni { UNI } else { BIDI }
+    if s.ours[d] >= s.ours_max[d] { fail .StreamLimit }
+    let id = bquic.wire.StreamId.from_raw(s.ours[d] * 4 + d * 2 + s.own) catch { _ => fail .StreamLimit }
+    s.ours[d] += 1
+    let _ = s.add(id, now)
+    id
+}
+
+/// How many more streams we may open.
+fn Streams.left(s: Streams, uni: bool) -> u64 {
+    let d = if uni { UNI } else { BIDI }
+    std.u64.saturating_sub(s.ours_max[d], s.ours[d])
+}
+
+/// The place of a stream that the peer names in a frame that goes to its sender (`to_sender`) or its receiver. None:
+/// it has come and gone.
+priv fn Streams.named(mut s: Streams, id: bquic.wire.StreamId, to_sender: bool, now: u64) -> Option<u64> fails { Violation } {
+    let raw = id.raw()
+    let (is_ours, d) = (raw & 1 == s.own, (raw >> 1) & 1)
+    if d == UNI && is_ours != to_sender { fail Violation { code: 0x05, why: "a frame for the other side of a stream" } }
+    if s.by_id.lookup(raw) is .Some(i) { return .Some(i) }
+    let n = raw >> 2
+    if is_ours {
+        if n >= s.ours[d] { fail Violation { code: 0x05, why: "a stream that we never opened" } }
+        return .None
+    }
+    if n < s.theirs[d] { return .None }
+    if n >= s.theirs_max[d] { fail Violation { code: 0x04, why: "more streams than allowed" } }
+    // One opens all below it (RFC 9000, section 3.2).
+    let last: Option<u64> = .None
+    while s.theirs[d] <= n {
+        let next = bquic.wire.StreamId.from_raw(s.theirs[d] * 4 + d * 2 + (1 - s.own)) ?? id
+        s.theirs[d] += 1
+        last = .Some(s.add(next, now))
+        s.events.push_back(.StreamOpened { id: next })
+    }
+    last
+}
+
+/// The place of a stream that the app names.
+priv fn Streams.find(s: Streams, id: bquic.wire.StreamId) -> u64 fails { Error } {
+    let .Some(i) = s.by_id.lookup(id.raw()) else { fail .StreamNotFound { id: id.raw() } }
+    i
+}
+
+// What the peer says.
+
+/// Counts `more` new bytes against what we allowed the peer in all.
+priv fn Streams.count(mut s: Streams, more: u64) fails { Violation } {
+    if more > s.came_max - s.came { fail Violation { code: 0x03, why: "more on all streams than allowed" } }
+    s.came += more
+}
+
+/// `n` bytes less lie here: the peer may send as many more, and hears so after each eighth of the window.
+priv fn Streams.free_up(mut s: Streams, n: u64) {
+    s.read += n
+    if s.read + s.mine.data >= s.came_max + s.mine.data / 8 {
+        s.came_max = s.read + s.mine.data
+        s.owe(.MaxData)
+    }
+}
+
+fn Streams.on_stream(mut s: Streams, id: bquic.wire.StreamId, at: u64, data: [u8], fin: bool, now: u64) fails { Violation } {
+    let .Some(i) = s.named(id, false, now)? else { return }
+    let more = s.slots[i].into.on_data(at, data, fin)?
+    s.count(more)?
+    if s.slots[i].into.deaf || s.slots[i].into.reset != .None {
+        let n = s.slots[i].into.discard()
+        s.free_up(n)
+    } else {
+        let (some, ended) = (s.slots[i].into.readable() > 0, s.slots[i].into.is_whole())
+        let ends = ended && !s.slots[i].told_fin
+        if (!s.slots[i].told && (some || ends)) || (s.slots[i].partly && ends) {
+            s.slots[i].told = true
+            s.slots[i].partly = false
+            s.slots[i].told_fin = ended
+            s.events.push_back(.StreamReadable { id, fin: ended })
+        }
+    }
+    s.settle(i)
+}
+
+fn Streams.on_reset(mut s: Streams, id: bquic.wire.StreamId, code: u64, size: u64, now: u64) fails { Violation } {
+    let .Some(i) = s.named(id, false, now)? else { return }
+    let before = s.slots[i].into.reset
+    let more = s.slots[i].into.on_reset(code, size)?
+    s.count(more)?
+    if s.slots[i].into.reset == before { return }
+    let n = s.slots[i].into.discard()
+    s.free_up(n)
+    s.events.push_back(.StreamReset { id, error_code: code })
+    s.settle(i)
+}
+
+fn Streams.on_stop(mut s: Streams, id: bquic.wire.StreamId, code: u64, now: u64) fails { Violation } {
+    let .Some(i) = s.named(id, true, now)? else { return }
+    if s.slots[i].out.stopped != .None { return }
+    s.slots[i].out.stopped = .Some(code)
+    s.events.push_back(.StreamStopSending { id, error_code: code })
+    if s.slots[i].out.reset == .None && !s.slots[i].out.is_done() {
+        s.slots[i].out.give_up(code)
+        s.owe(.Reset { id: id.raw() })
+    }
+}
+
+fn Streams.on_max_data(mut s: Streams, max: u64) {
+    if max <= s.sent_max { return }
+    s.sent_max = max
+    let dry = std.mem.replace(mut s.dry, [])
+    for i in dry { s.wake(i) }
+}
+
+fn Streams.on_max_stream_data(mut s: Streams, id: bquic.wire.StreamId, max: u64, now: u64) fails { Violation } {
+    let .Some(i) = s.named(id, true, now)? else { return }
+    if max <= s.slots[i].out.max { return }
+    s.slots[i].out.max = max
+    if s.slots[i].blocked {
+        s.slots[i].blocked = false
+        s.wake(i)
+    }
+}
+
+fn Streams.on_max_streams(mut s: Streams, uni: bool, max: u64) {
+    let d = if uni { UNI } else { BIDI }
+    s.ours_max[d] = std.num.max(s.ours_max[d], max)
+}
+
+// What became of our packets.
+
+fn Streams.on_acked(mut s: Streams, item: Item) {
+    let raw = match item {
+        .Stream { id, .. } | .Reset { id } => id,
+        _ => return,
+    }
+    let .Some(i) = s.by_id.lookup(raw) else { return }
+    match item {
+        .Stream { at, len, fin, .. } => s.slots[i].out.on_acked(at, len, fin),
+        _ => s.slots[i].reset_acked = true,
+    }
+    if s.slots[i].stalled && s.slots[i].out.held() < s.room {
+        s.slots[i].stalled = false
+        s.events.push_back(.StreamWritable { id: s.slots[i].id })
+    }
+    s.settle(i)
+}
+
+fn Streams.on_lost(mut s: Streams, item: Item) {
+    match item {
+        .Stream { id, at, len, fin } => {
+            let .Some(i) = s.by_id.lookup(id) else { return }
+            s.slots[i].out.on_lost(at, len, fin)
+            s.slots[i].blocked = false
+            s.wake(i)
+        },
+        .Reset { id } | .StopSending { id } | .MaxStreamData { id } => {
+            if s.by_id.contains(id) { s.owe(item) }
+        },
+        _ => s.owe(item),
+    }
+}
+
+/// Finds out whether both sides are finished: then the stream is closed, and gone once the app has read all.
+priv fn Streams.settle(mut s: Streams, i: u64) {
+    if !s.slots[i].closed {
+        let sent = !s.slots[i].writes || s.slots[i].out.is_done() || s.slots[i].reset_acked
+        let got = !s.slots[i].reads || s.slots[i].into.reset != .None || s.slots[i].into.is_whole()
+        if !sent || !got { return }
+        s.slots[i].closed = true
+        let id = s.slots[i].id
+        let code = s.slots[i].into.reset ?? (s.slots[i].out.reset ?? 0)
+        s.events.push_back(.StreamClosed { id, error_code: code })
+        if id.raw() & 1 != s.own {
+            s.theirs_max[(id.raw() >> 1) & 1] += 1
+            s.owe(.MaxStreams { uni: id.is_unidirectional() })
+        }
+        if s.slots[i].into.reset != .None || s.slots[i].out.stopped != .None {
+            s.tombs.push_back(id.raw())
+            if s.tombs.len() > TOMBS && s.tombs.pop_front() is .Some(old) && s.by_id.lookup(old) is .Some(k) { s.drop(k) }
+            return
+        }
+    }
+    if s.slots[i].into.reset != .None || s.slots[i].out.stopped != .None { return }
+    if !s.slots[i].reads || s.slots[i].into.deaf || (s.slots[i].into.is_done() && s.slots[i].told_fin && !s.slots[i].told) { s.drop(i) }
+}
+
+// What the app does.
+
+/// Takes what fits of `data`, and the end with `fin` when all of it did.
+fn Streams.write(mut s: Streams, id: bquic.wire.StreamId, data: [u8], fin: bool) -> u64 fails { Error } {
+    let i = s.find(id)?
+    if !s.slots[i].writes || s.slots[i].out.reset != .None || s.slots[i].out.stopped != .None || s.slots[i].out.fin { fail .StreamState { detail: "nothing more can be sent on this stream" } }
+    let n = s.slots[i].out.write(data, s.room)
+    if n < data.len { s.slots[i].stalled = true } else if fin { s.slots[i].out.fin = true }
+    s.wake(i)
+    n
+}
+
+/// Appends at most `max` bytes to `out`.
+fn Streams.read(mut s: Streams, id: bquic.wire.StreamId, mut out: std.bytes.Bytes, max: u64, now: u64, round_trip: u64) -> StreamRead fails { Error } {
+    let i = s.find(id)?
+    if !s.slots[i].reads { fail .StreamState { detail: "nothing is received on this stream" } }
+    let n = s.slots[i].into.read(mut out, max)
+    let rest = s.slots[i].into.readable()
+    let fin = rest == 0 && (s.slots[i].into.is_whole() || s.slots[i].into.reset != .None || s.slots[i].into.deaf)
+    if rest == 0 { s.slots[i].told = false }
+    s.slots[i].partly = rest > 0 && (n > 0 || s.slots[i].partly)
+    if fin { s.slots[i].told_fin = true }
+    if n > 0 {
+        s.free_up(n)
+        if s.slots[i].into.new_max(now, round_trip) != .None { s.owe(.MaxStreamData { id: id.raw() }) }
+    }
+    if s.slots[i].closed { s.settle(i) }
+    StreamRead { bytes_read: n, fin }
+}
+
+fn Streams.reset(mut s: Streams, id: bquic.wire.StreamId, code: u64) fails { Error } {
+    let i = s.find(id)?
+    if !s.slots[i].writes { fail .StreamState { detail: "nothing is sent on this stream" } }
+    if s.slots[i].out.reset != .None || s.slots[i].out.is_done() { return }
+    s.slots[i].out.give_up(code)
+    s.owe(.Reset { id: id.raw() })
+}
+
+fn Streams.stop(mut s: Streams, id: bquic.wire.StreamId, code: u64) fails { Error } {
+    let i = s.find(id)?
+    if !s.slots[i].reads { fail .StreamState { detail: "nothing is received on this stream" } }
+    if s.slots[i].into.deaf { return }
+    if s.slots[i].into.reset == .None && !s.slots[i].into.is_whole() {
+        s.slots[i].stop_code = code
+        s.owe(.StopSending { id: id.raw() })
+    }
+    s.slots[i].into.deaf = true
+    let n = s.slots[i].into.discard()
+    s.free_up(n)
+    s.settle(i)
+}
+
+fn Streams.state(s: Streams, id: bquic.wire.StreamId) -> StreamState fails { Error } {
+    let i = s.find(id)?
+    let held = s.slots[i].out.held()
+    let shut = !s.slots[i].writes || s.slots[i].out.reset != .None || s.slots[i].out.fin || held >= s.room
+    StreamState {
+        readable_bytes: s.slots[i].into.readable()
+        tx_queued_bytes: held
+        tx_writable_bytes: if shut { 0 } else { s.room - held }
+        rx_fin: s.slots[i].into.deaf || s.slots[i].into.reset != .None || s.slots[i].into.is_whole()
+        tx_fin_queued: s.slots[i].out.fin
+        tx_fin_sent: s.slots[i].out.fin_sent
+        peer_reset: s.slots[i].into.reset
+        peer_stop_sending: s.slots[i].out.stopped
+        closed: s.slots[i].closed
+    }
+}
+
+// Whose turn it is.
+
+priv fn front(d: std.VecDeque<u64>) -> Option<u64> { if d.front() is .Some(i) { .Some(i.to_owned()) } else { .None } }
+
+priv fn Streams.wake(mut s: Streams, i: u64) {
+    if s.slots[i].queued || s.slots[i].closed { return }
+    s.slots[i].queued = true
+    if s.slots[i].out.waiting() <= SMALL { s.small.push_back(i) } else { s.bulk.push_back(i) }
+}
+
+/// Whether there is a stream with little to send while another has much, so that a packet may go as `Urgent`.
+fn Streams.has_small(s: Streams) -> bool { !s.small.is_empty() }
+
+fn Streams.has_bulk(s: Streams) -> bool { !s.bulk.is_empty() }
+
+/// The next piece to send, with its frame's head in at most `room` bytes, and the place of its stream. `bulk`: also
+/// from streams that have much. `took` has to follow.
+fn Streams.next(mut s: Streams, room: u64, bulk: bool) -> Option<(u64, Piece)> {
+    loop {
+        let little = !s.small.is_empty()
+        if !little && (!bulk || s.bulk.is_empty()) { return .None }
+        let .Some(i) = if little { front(s.small) } else { front(s.bulk) } else { return .None }
+        if little && s.slots[i].out.waiting() > SMALL {
+            let _ = s.small.pop_front()
+            s.bulk.push_back(i)
+            continue
+        }
+        let left = std.u64.saturating_sub(s.sent_max, s.sent)
+        let credit = if little { left } else { std.u64.saturating_sub(left, KEPT) }
+        // Lost pieces come first, so the head may name a lower offset than `next`, never a higher one.
+        let head = bquic.wire.stream_head_len(s.slots[i].id, s.slots[i].out.next, .None)
+        if room <= head { return .None }
+        if s.slots[i].out.piece(room - head, credit) is .Some(p) { return .Some((i, p)) }
+        // It has nothing that may go: out of the queue, until something changes.
+        let _ = if little { s.small.pop_front() } else { s.bulk.pop_front() }
+        s.slots[i].queued = false
+        let more = s.slots[i].out.end - s.slots[i].out.next
+        if s.slots[i].closed {
+            if !s.by_id.contains(s.slots[i].id.raw()) { s.free.push(i) }
+        } else if more > 0 && s.slots[i].out.reset == .None {
+            if s.slots[i].out.max == s.slots[i].out.next { s.slots[i].blocked = true } else { s.dry.push(i) }
+        }
+    }
+}
+
+/// Piece `p` of the stream at `i`, which `next` gave, is in a packet.
+fn Streams.took(mut s: Streams, i: u64, p: Piece) {
+    if !p.again { s.sent += p.len }
+    s.slots[i].out.on_sent(p)
+    // Whoever has more goes behind the others. `next` takes those out that don't.
+    if s.small.front() is .Some(f) && f == i {
+        let _ = s.small.pop_front()
+        s.small.push_back(i)
+    } else if s.bulk.len() > 1 {
+        let _ = s.bulk.pop_front()
+        s.bulk.push_back(i)
+    }
+}
+
+/// The frame that says what is owed, as things are now; none if that is no longer needed.
+fn Streams.frame(s: Streams, item: Item) -> Option<bquic.wire.Frame> {
+    match item {
+        .MaxData => .Some(.MaxData { max: s.came_max }),
+        .MaxStreams { uni } => .Some(.MaxStreams { dir: if uni { .Uni } else { .Bidi }, max: s.theirs_max[if uni { UNI } else { BIDI }] }),
+        .Reset { id } => {
+            let .Some(i) = s.by_id.lookup(id) else { return .None }
+            .Some(.ResetStream { id: s.slots[i].id, code: s.slots[i].out.reset ?? 0, final_size: s.slots[i].out.next })
+        },
+        .StopSending { id } => {
+            let .Some(i) = s.by_id.lookup(id) else { return .None }
+            if s.slots[i].closed { return .None }
+            .Some(.StopSending { id: s.slots[i].id, code: s.slots[i].stop_code })
+        },
+        .MaxStreamData { id } => {
+            let .Some(i) = s.by_id.lookup(id) else { return .None }
+            if s.slots[i].into.size != .None || s.slots[i].into.deaf { return .None }
+            .Some(.MaxStreamData { id: s.slots[i].id, max: s.slots[i].into.max })
+        },
+        _ => .None,
+    }
+}

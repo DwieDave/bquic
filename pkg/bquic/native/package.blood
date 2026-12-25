@@ -17,6 +17,7 @@ Package {
             "bquic_tls_take",
             "bquic_tls_alpn",
             "bquic_tls_peer_key",
+            "bquic_random",
             "bquic_whole_udp_fd",
             "bquic_tune_udp_fd",
             "bquic_udp_beside",

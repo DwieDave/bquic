@@ -1,0 +1,150 @@
+namespace bquic
+
+priv fn limits() -> Limits { Limits { data: 60_000, bidi_local: 20_000, bidi_remote: 20_000, uni: 10_000, streams_bidi: 3, streams_uni: 2 } }
+
+priv fn pair() -> (Streams, Streams) {
+    let (a, b) = (Streams.new(0, limits(), 0), Streams.new(1, limits(), 0))
+    a.set_peer(limits())
+    b.set_peer(limits())
+    (a, b)
+}
+
+/// Carries what `a` has to send to `b`, a packet at a time, and loses some. Gives how many packets there were.
+priv fn carry(mut a: Streams, mut b: Streams, mut dice: Dice, lose: u64, now: u64) -> u64 fails { Violation } {
+    let (packets, data) = (0u64, std.bytes.Bytes.new())
+    loop {
+        let sent: Vec<Item> = []
+        let gone = dice.below(100) < lose
+        for item in std.mem.replace(mut a.owed, []) {
+            let .Some(f) = a.frame(item) else { continue }
+            sent.push(item)
+            if gone { continue }
+            match f {
+                .MaxData { max } => b.on_max_data(max),
+                .MaxStreamData { id, max } => b.on_max_stream_data(id, max, now)?,
+                .MaxStreams { dir, max } => b.on_max_streams(dir is .Uni, max),
+                .ResetStream { id, code, final_size } => b.on_reset(id, code, final_size, now)?,
+                .StopSending { id, code } => b.on_stop(id, code, now)?,
+                _ => assert false,
+            }
+        }
+        if a.next(1_200, true) is .Some((i, p)) {
+            let id = a.slots[i].id
+            a.took(i, p)
+            sent.push(.Stream { id: id.raw(), at: p.at, len: p.len, fin: p.fin })
+            if !gone {
+                data.clear()
+                data.push_bytes(a.slots[i].out.ring.first(p.at, p.len))
+                data.push_bytes(a.slots[i].out.ring.rest(p.at, p.len))
+                b.on_stream(id, p.at, data.view_of(), p.fin, now)?
+            }
+        }
+        if sent.is_empty() { return packets }
+        packets += 1
+        for item in sent { if gone { a.on_lost(item) } else { a.on_acked(item) } }
+    }
+}
+
+test "every byte of many streams arrives, both ways, over a line that loses a third" {
+    for seed in 1..20u64 {
+        let dice = Dice { state: seed }
+        let (a, b) = pair()
+        let (now, got, total): (u64, u64, u64) = (0, 0, 0)
+        let block = std.bytes.Bytes.new()
+        for i in 0..30_000u64 { block.push_byte((i % 251).to_u8()) }
+        let into = std.bytes.Bytes.new()
+        // Twelve streams, though only three may be open at once.
+        let (open, begun, left): (Vec<(bquic.wire.StreamId, u64)>, u64, u64) = ([], 0, 200_000)
+        while total < 12 * 30_000 && left > 0 {
+            left -= 1
+            now += 1_000_000
+            while begun < 12 && a.left(false) > 0 {
+                open.push((a.open(false, now)?, 0))
+                begun += 1
+            }
+            for k in 0..open.len() {
+                let (id, at) = open[k]
+                if at == 30_001 { continue }
+                let n = a.write(id, block.view_of()[at..30_000], true)?
+                open[k] = (id, if at + n == 30_000 { 30_001 } else { at + n })
+            }
+            let _ = carry(mut a, mut b, mut dice, 33, now)?
+            while b.events.pop_front() is .Some(e) {
+                let .StreamReadable { id, .. } = e else { continue }
+                into.clear()
+                let r = b.read(id, mut into, 100_000, now, 1_000_000)?
+                for x in 0..into.len() { got = got * 31 % 1_000_003 + into.view_of()[x].to_u64() }
+                total += r.bytes_read
+                // The other half ends as soon as the first one did.
+                if r.fin { let _ = b.write(id, b"", true)? }
+            }
+            let _ = carry(mut b, mut a, mut dice, 33, now)?
+            while a.events.pop_front() is .Some(e) {
+                if e is .StreamReadable { id, fin } {
+                    into.clear()
+                    assert fin && a.read(id, mut into, 10, now, 1_000_000)? == StreamRead { bytes_read: 0, fin: true }
+                }
+            }
+        }
+        assert total == 12 * 30_000
+        for _ in 0..100u64 {
+            let _ = carry(mut b, mut a, mut dice, 33, now)?
+            while a.events.pop_front() is .Some(e) { if e is .StreamReadable { id, .. } { let _ = a.read(id, mut into, 10, now, 1)? } }
+            let _ = carry(mut a, mut b, mut dice, 33, now)?
+        }
+        // Nothing stays behind, and places are used again.
+        assert a.by_id.is_empty() && b.by_id.is_empty()
+        assert a.slots.len() <= 4 && b.slots.len() <= 4
+        assert a.sent == total && b.came == total && b.read == total
+    }
+}
+
+test "what a peer may not do ends the connection" {
+    let (_, b) = pair()
+    let too_far = try b.on_stream(bquic.wire.StreamId.from_raw(0)?, 20_000, b"x", false, 0)
+    assert too_far.err() == .Some(Violation { code: 0x03, why: "more on a stream than allowed" })
+    let too_many = try b.on_stream(bquic.wire.StreamId.from_raw(12)?, 0, b"x", false, 0)
+    assert too_many.err() == .Some(Violation { code: 0x04, why: "more streams than allowed" })
+    let never_opened = try b.on_max_stream_data(bquic.wire.StreamId.from_raw(1)?, 5, 0)
+    assert never_opened.err() == .Some(Violation { code: 0x05, why: "a stream that we never opened" })
+    let wrong_side = try b.on_stop(bquic.wire.StreamId.from_raw(2)?, 5, 0)
+    assert wrong_side.err() == .Some(Violation { code: 0x05, why: "a frame for the other side of a stream" })
+}
+
+test "a reset and a stop reach the other side and leave nothing" {
+    let (a, b) = pair()
+    let dice = Dice { state: 1 }
+    let id = a.open(false, 0)?
+    let _ = a.write(id, "hello", false)?
+    let _ = carry(mut a, mut b, mut dice, 0, 0)?
+    a.reset(id, 7)?
+    b.stop(id, 8) ?? ()
+    let _ = b.write(id, "bye", true)?
+    let _ = carry(mut a, mut b, mut dice, 0, 0)?
+    let _ = carry(mut b, mut a, mut dice, 0, 0)?
+    let _ = carry(mut a, mut b, mut dice, 0, 0)?
+    assert b.state(id)?.peer_reset == .Some(7) && b.state(id)?.closed
+    assert a.state(id)?.readable_bytes == 3
+    let late = try a.write(id, "x", false)
+    assert late.is_err()
+    // All that came counts as read, so the peer gets its room back.
+    assert b.came == 5 && b.read == 5
+}
+
+test "a small stream goes before a big one, and has the last of the connection's room" {
+    let (a, _) = pair()
+    let (big, key) = (a.open(false, 0)?, a.open(false, 0)?)
+    let block = std.bytes.Bytes.zeroed(60_000)
+    a.sent_max = 20_000
+    let _ = a.write(big, block.view_of(), false)?
+    let sent: u64 = 0
+    while a.next(1_200, true) is .Some((i, p)) {
+        assert a.slots[i].id == big
+        a.took(i, p)
+        sent += p.len
+    }
+    assert sent == 20_000 - 16_384
+    let _ = a.write(key, "k", false)?
+    let .Some((i, p)) = a.next(1_200, false) else { assert false; return }
+    assert a.slots[i].id == key && p.len == 1
+}

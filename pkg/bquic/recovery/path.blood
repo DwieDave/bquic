@@ -153,10 +153,11 @@ pub fn Path.new(config: Config, now: u64) -> Path {
     }
 }
 
-/// What bulk leaves of the window for a small packet: up to two packets, nothing of a tiny window.
+/// What bulk leaves of the window for a small packet: a sixteenth, two packets at most, nothing of a tiny window.
 priv fn Path.reserve(p: Path) -> u64 {
     let packet = p.mtu.size
-    std.num.min(std.u64.saturating_sub(p.orders.window, 4 * packet) / 4, 2 * packet)
+    if p.orders.window <= 4 * packet { return 0 }
+    std.num.min(p.orders.window / 16, 2 * packet)
 }
 
 priv fn Path.time_for(p: Path, bytes: u64) -> u64 { (bytes.to_f64() * 1.0e9 / p.orders.rate).to_u64() }

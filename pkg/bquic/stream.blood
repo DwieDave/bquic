@@ -154,6 +154,9 @@ fn Receiving.new(window: u64, most: u64, now: u64) -> Receiving {
 /// The app has all of it, or wants none.
 fn Receiving.is_done(r: Receiving) -> bool { r.size == .Some(r.ring.base) }
 
+/// Everything up to the end is here or was read.
+fn Receiving.is_whole(r: Receiving) -> bool { r.size == .Some(r.ring.base + r.readable()) }
+
 fn Receiving.readable(r: Receiving) -> u64 {
     if r.have.all.get_view(0) is .Some(s) && s.from == r.ring.base { s.to - s.from } else { 0 }
 }
