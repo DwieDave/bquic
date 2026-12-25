@@ -19,8 +19,7 @@ pub fn Connection.write_packet(mut c: Connection, mut out: std.bytes.Bytes, now_
 /// Fills `b` with what there is to send now, and no more than may leave at once. True when it is full, so that there may be
 /// more.
 pub fn Connection.write_burst(mut c: Connection, mut b: Burst, now_ns: u64) -> bool needs { bquic.native.Native } fails { Error } {
-    b.len = 0
-    b.bytes.clear()
+    b.turn(true)
     let to = raw_addr_of(c.ways[0].remote)
     while b.len < BURST {
         let at = b.bytes.len()

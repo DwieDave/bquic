@@ -35,6 +35,10 @@ fn raw_addr_of(addr: std.sys.SocketAddr) -> bquic.native.Addr {
 /// for as long as there is much to do, and use it again.
 pub struct Burst {
     bytes: std.bytes.Bytes,
+    /// `bytes` of the other direction. What goes out is appended, what comes in needs all of the room, and clearing that
+    /// anew each time would cost more than the packets.
+    other: std.bytes.Bytes,
+    goes_out: bool,
     sizes: Vec<u32>,
     addrs: Vec<bquic.native.Addr>,
     /// Where each packet begins.
@@ -49,7 +53,18 @@ pub fn Burst.new() -> Burst {
         addrs.push(NOWHERE)
         starts.push(0)
     }
-    Burst { bytes: std.bytes.Bytes.zeroed(BURST * SLOT), sizes, addrs, starts, len: 0 }
+    Burst { bytes: std.bytes.Bytes.zeroed(BURST * SLOT), other: std.bytes.Bytes.new(), goes_out: false, sizes, addrs, starts, len: 0 }
+}
+
+/// Empties `b` for packets that go out, or come in.
+fn Burst.turn(mut b: Burst, goes_out: bool) {
+    b.len = 0
+    if b.goes_out != goes_out {
+        let now = std.mem.replace(mut b.other, std.bytes.Bytes.new())
+        b.other = std.mem.replace(mut b.bytes, move now)
+        b.goes_out = goes_out
+    }
+    if goes_out { b.bytes.clear() } else if b.bytes.len() < BURST * SLOT { b.bytes.resize(BURST * SLOT, 0) }
 }
 
 pub fn Burst.len(b: Burst) -> u64 { b.len }
@@ -80,7 +95,7 @@ pub fn tune(fd: std.os.Fd) needs { bquic.native.Native } {
 /// Fills `b` with what the UDP socket `fd` has, without waiting. `fd` has to be the system's own:
 /// `std.sys.Net.native_fd` says so.
 pub fn Burst.receive(mut b: Burst, fd: std.os.Fd) needs { bquic.native.Native } fails { Error } {
-    b.len = 0
+    b.turn(false)
     let got = std.ffi.CSize.from_u64(0)
     let rc = bquic.native.Native.udp_recv_batch(
         fd.borrow().raw_fd(), mut b.bytes.slice_mut(0, BURST * SLOT), std.ffi.CSize.from_u64(SLOT), mut b.sizes.slice_mut(0, BURST), mut b.addrs.slice_mut(0, BURST),
