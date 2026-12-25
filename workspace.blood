@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.23"
-    members: ["pkg/bquic", "pkg/bquic/wire", "pkg/bquic/recovery"]
+    members: ["pkg/bquic", "pkg/bquic/native", "pkg/bquic/wire", "pkg/bquic/recovery"]
 }

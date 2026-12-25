@@ -1,0 +1,251 @@
+namespace bquic.wire
+
+priv fn stream(raw: u64) -> StreamId { StreamId { raw } }
+
+/// Every frame that `put_frame` writes.
+priv fn plain_frames() -> Vec<Frame> {
+    let v4 = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 7]), 4433)
+    let v6 = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]), 65_535)
+    let id = cid("8394c8f03e515708")
+    let token: [u8; 16] = [9; 16]
+    [
+        .Ping,
+        .ResetStream { id: stream(4), code: 77, final_size: MAX_VARINT },
+        .StopSending { id: stream(7), code: 0 },
+        .MaxData { max: 1 << 30 },
+        .MaxStreamData { id: stream(8), max: 70_000 },
+        .MaxStreams { dir: .Bidi, max: MAX_STREAMS },
+        .MaxStreams { dir: .Uni, max: 3 },
+        .DataBlocked { limit: 5 },
+        .StreamDataBlocked { id: stream(2), limit: 6 },
+        .StreamsBlocked { dir: .Bidi, limit: 7 },
+        .StreamsBlocked { dir: .Uni, limit: 8 },
+        .NewConnectionId { path: .None, seq: 3, retire_prior_to: 2, cid: id, reset_token: token },
+        .NewConnectionId { path: .Some(0xffff_ffff), seq: 3, retire_prior_to: 3, cid: id, reset_token: token },
+        .RetireConnectionId { path: .None, seq: 1 },
+        .RetireConnectionId { path: .Some(1), seq: 1 },
+        .PathChallenge { data: 0x0123_4567_89ab_cdef },
+        .PathResponse { data: std.u64.MAX },
+        .HandshakeDone,
+        .PathAbandon { path: 2, code: 0x3e76 },
+        .PathStatusBackup { path: 2, seq: 1 },
+        .PathStatusAvailable { path: 2, seq: 2 },
+        .MaxPathId { max: 12 },
+        .PathsBlocked { max: 12 },
+        .PathCidsBlocked { path: 1, next_seq: 4 },
+        .ObservedAddress { seq: 1, addr: v4 },
+        .ObservedAddress { seq: 2, addr: v6 },
+        .AddAddress { seq: 3, addr: v4 },
+        .AddAddress { seq: 4, addr: v6 },
+        .ReachOut { round: 5, addr: v4 },
+        .ReachOut { round: 6, addr: v6 },
+        .RemoveAddress { seq: 7 },
+        .Padding { count: 5 },
+    ]
+}
+
+test "frames without data come back as they went, alone and in a row, and not when cut" {
+    let frames = plain_frames()
+    let all = std.bytes.Bytes.new()
+    for f in frames {
+        let out = std.bytes.Bytes.new()
+        put_frame(mut out, f)
+        all.push_bytes(out.view_of())
+        let at: u64 = 0
+        assert next_frame(out.view_of(), mut at)? == .Some(f)
+        assert at == out.len()
+        if f is .Padding { .. } { continue }
+        for cut in 1..out.len() {
+            let from: u64 = 0
+            assert (try next_frame(out.view_range(0, cut), mut from)) is .Err(Error.Truncated)
+            assert from == 0
+        }
+    }
+    let at: u64 = 0
+    for f in frames { assert next_frame(all.view_of(), mut at)? == .Some(f) }
+    assert next_frame(all.view_of(), mut at)? is .None
+}
+
+test "the numbers of the frames that iroh adds" {
+    let samples: [(Frame, str); 8] = [
+        (.PathAbandon { path: 1, code: 0 }, "7e750100"),
+        (.PathStatusBackup { path: 1, seq: 2 }, "7e760102"),
+        (.PathStatusAvailable { path: 1, seq: 2 }, "7e770102"),
+        (.RetireConnectionId { path: .Some(1), seq: 2 }, "7e790102"),
+        (.MaxPathId { max: 9 }, "7e7a09"),
+        (.PathsBlocked { max: 9 }, "7e7b09"),
+        (.PathCidsBlocked { path: 1, next_seq: 2 }, "7e7c0102"),
+        (.RemoveAddress { seq: 1 }, "803d7f9401"),
+    ]
+    for (f, text) in samples {
+        let out = std.bytes.Bytes.new()
+        put_frame(mut out, f)
+        assert out.view_of() == hex(text).view_of()
+    }
+    let out = std.bytes.Bytes.new()
+    put_frame(mut out, .ObservedAddress { seq: 1, addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 80) })
+    assert out.view_of() == hex("809f81a6017f0000010050").view_of()
+}
+
+test "frames with data say where it lies" {
+    let out = std.bytes.Bytes.new()
+    put_crypto(mut out, 300, "hello")
+    put_new_token(mut out, "token")
+    put_datagram(mut out, "gram")
+    put_close(mut out, 0x0a, 0x1c, "why")
+    put_close_by_app(mut out, 9, "")
+    put_stream_head(mut out, stream(4), 0, .Some(3), false)
+    out.push_bytes("abc")
+    let before = out.len()
+    put_stream_head(mut out, stream(4), 3, .None, true)
+    assert out.len() - before == stream_head_len(stream(4), 3, .None)
+    out.push_bytes("to the end")
+    let src = out.view_of()
+    let at: u64 = 0
+    assert next_frame(src, mut at)? is .Some(.Crypto { offset: 300, at: a, len: 5 }) && src[a..a + 5] == b"hello"
+    assert next_frame(src, mut at)? is .Some(.NewToken { at: b, len: 5 }) && src[b..b + 5] == b"token"
+    assert next_frame(src, mut at)? is .Some(.Datagram { at: c, len: 4 }) && src[c..c + 4] == b"gram"
+    assert next_frame(src, mut at)? is .Some(.Close { code: 10, frame: 0x1c, at: d, len: 3 }) && src[d..d + 3] == b"why"
+    assert next_frame(src, mut at)? is .Some(.CloseByApp { code: 9, len: 0, .. })
+    assert next_frame(src, mut at)? is .Some(.Stream { id: _, offset: 0, fin: false, at: e, len: 3 }) && src[e..e + 3] == b"abc"
+    assert next_frame(src, mut at)? is .Some(.Stream { id: _, offset: 3, fin: true, at: g, len: 10 }) && src[g..g + 10] == b"to the end"
+    assert next_frame(src, mut at)? is .None
+}
+
+test "acknowledged ranges come back, as many as there is room for" {
+    let ranges: [u64; 8] = [1_000, 990, 980, 980, 700, 100, 98, 0]
+    let ecn = Ecn { ect0: 1, ect1: 2, ce: 300 }
+    let got: Vec<u64> = []
+    let paths: [Option<u32>; 2] = [.None, .Some(7)]
+    for path in paths {
+        let whole: u64 = 0
+        for room in 0..40 {
+            let out = std.bytes.Bytes.new()
+            if !put_ack(mut out, path, ranges, 25, .Some(ecn), room) {
+                assert out.len() == 0 && whole == 0
+                continue
+            }
+            assert out.len() <= room
+            let at: u64 = 0
+            let .Some(.Ack(ack)) = next_frame(out.view_of(), mut at)? else { assert false }
+            assert at == out.len() && ack.path == path && ack.largest == 1_000 && ack.delay == 25 && ack.ecn == .Some(ecn)
+            take_ack_ranges(out.view_of(), ack, mut got)?
+            assert got.len() >= whole && got.view_of() == ranges[0..got.len()]
+            whole = got.len()
+        }
+        assert whole == 8
+    }
+}
+
+test "frames that break a rule" {
+    let bad: [str; 17] = [
+        // ACK: a first range below 0, a gap below 0, a second range below 0.
+        "0205000006",
+        "02050001000400",
+        "02050001000005",
+        // STREAM and CRYPTO past 2^62 - 1.
+        "0e00ffffffffffffffff0161",
+        "06ffffffffffffffff0161",
+        // An empty NEW_TOKEN.
+        "0700",
+        // More than 2^60 streams.
+        "12d000000000000001",
+        "17d000000000000001",
+        // NEW_CONNECTION_ID that retires itself, has no id, has one of 21 bytes.
+        "18010201aa00000000000000000000000000000000",
+        "1801000000000000000000000000000000000000",
+        "18010015aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000000000000000000000000000",
+        // Path 2^32.
+        "7e7ac000000100000000",
+        "3ec00000010000000000000000",
+        // Types nobody knows, and two of the ack frequency draft, which we never offer.
+        "21",
+        "1f",
+        "40af01020304",
+        "ffffffffffffffff",
+    ]
+    for text in bad {
+        let src = hex(text)
+        let at: u64 = 0
+        assert (try next_frame(src.view_of(), mut at)) is .Err(Error.Malformed)
+        assert at == 0
+    }
+    assert frame_type(hex("40af").view_of(), 0) == 0xaf && frame_type("", 0) == 0
+    // More ranges than bytes.
+    let at: u64 = 0
+    assert (try next_frame(hex("02ffffffffffffffff00ffffffffffffffff000000").view_of(), mut at)) is .Err(Error.Truncated)
+}
+
+test "which frames ask for an answer, probe, and may come early" {
+    let ack: Frame = .Ack(AckFrame { path: .None, largest: 0, delay: 0, ecn: .None, at: 0 })
+    let path_ack: Frame = .Ack(AckFrame { path: .Some(1), largest: 0, delay: 0, ecn: .None, at: 0 })
+    let data: Frame = .Stream { id: stream(0), offset: 0, fin: false, at: 0, len: 0 }
+    let crypto: Frame = .Crypto { offset: 0, at: 0, len: 0 }
+    let by_app: Frame = .CloseByApp { code: 0, at: 0, len: 0 }
+    assert !ack.is_ack_eliciting() && !by_app.is_ack_eliciting() && data.is_ack_eliciting()
+    assert !data.is_probing() && !ack.is_probing()
+    assert ack.allowed_in(.Initial) && !path_ack.allowed_in(.Handshake) && path_ack.allowed_in(.Short) && !ack.allowed_in(.ZeroRtt)
+    assert crypto.allowed_in(.Handshake) && !crypto.allowed_in(.ZeroRtt)
+    assert !data.allowed_in(.Initial) && data.allowed_in(.ZeroRtt)
+    assert !by_app.allowed_in(.Initial) && by_app.allowed_in(.ZeroRtt)
+    let (early, probing): (u64, u64) = (0, 0)
+    for f in plain_frames() {
+        assert f.allowed_in(.Short) && !f.allowed_in(.Retry)
+        assert f.allowed_in(.Initial) == (f is .Ping | .Padding { .. })
+        assert f.is_ack_eliciting() == !(f is .Padding { .. })
+        if f.allowed_in(.ZeroRtt) { early += 1 }
+        if f.is_probing() { probing += 1 }
+    }
+    assert early == 15 && probing == 7
+}
+
+test "fuzz: a frame fails or lies within its packet, and comes back the same" (seed: u64, mut t: std.Tape) {
+    let kinds: [u64; 14] = [0x3e, 0x3f, 0x3e75, 0x3e76, 0x3e77, 0x3e78, 0x3e79, 0x3e7a, 0x3e7b, 0x3e7c, 0x9f81a6, 0x9f81a7, 0x3d7f90, 0x3d7f93]
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..1 + t.pick(4) {
+        put_varint(mut bytes, if t.bool() { t.pick(0x32) } else { kinds[t.pick(14)] })
+        for _ in 0..t.pick(30) { bytes.push_byte(if t.bool() { t.pick(8).to_u8() } else { t.pick(256).to_u8() }) }
+    }
+    let src = bytes.view_of()
+    let at: u64 = 0
+    let ranges: Vec<u64> = []
+    loop {
+        let before = at
+        let frame = match try next_frame(src, mut at) {
+            .Ok(.Some(f)) => f,
+            .Ok(.None) => {
+                assert at == src.len()
+                break
+            },
+            .Err(_) => {
+                assert at == before && before < src.len()
+                let _ = frame_type(src, at)
+                break
+            },
+        }
+        assert at > before && at <= src.len()
+        match frame {
+            .Ack(ack) => {
+                take_ack_ranges(src, ack, mut ranges)?
+                assert ranges.len() >= 2 && ranges.len() % 2 == 0 && ranges[0] == ack.largest
+                let out = std.bytes.Bytes.new()
+                assert put_ack(mut out, ack.path, ranges.view_of(), ack.delay, ack.ecn, std.u64.MAX)
+                let from: u64 = 0
+                let .Some(.Ack(again)) = next_frame(out.view_of(), mut from)? else { assert false }
+                assert again.path == ack.path && again.delay == ack.delay && again.ecn == ack.ecn
+                let once_more: Vec<u64> = []
+                take_ack_ranges(out.view_of(), again, mut once_more)?
+                assert once_more == ranges
+            },
+            .Crypto { at: a, len, .. } | .NewToken { at: a, len } | .Stream { at: a, len, .. } | .Close { at: a, len, .. } | .CloseByApp { at: a, len, .. } | .Datagram { at: a, len } => {
+                assert a <= src.len() && len <= src.len() - a
+            },
+            other => {
+                let out = std.bytes.Bytes.new()
+                put_frame(mut out, other)
+                let from: u64 = 0
+                assert next_frame(out.view_of(), mut from)? == .Some(other)
+            },
+        }
+    }
+}

@@ -1,0 +1,170 @@
+namespace bquic
+
+/// A datagram on its way.
+struct Flying { at: u64, bytes: std.bytes.Bytes }
+
+/// What the line does to datagrams, in percent.
+@derive(Copy)
+struct Line { delay: u64 = 5_000_000, loses: u64 = 0, doubles: u64 = 0, shuffles: u64 = 0 }
+
+/// Two ends, the client first, and what flies to each.
+linear struct Pair {
+    ends: Vec<Connection>,
+    ctx: ServerTlsCtx,
+    config: TransportConfig,
+    ways: [Vec<Flying>; 2],
+    now: u64,
+    dice: Dice,
+    line: Line,
+    sent: u64,
+}
+
+fn end_at(i: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((i + 1).to_u16()) }
+
+fn raw_key(seed: u8, alpn: str) -> RawKeyConfig { RawKeyConfig { seed: [seed; 32], alpn: [alpn.clone()] } }
+
+fn pair_up(config: TransportConfig, line: Line, seed: u64, asks: str, offers: str) -> Pair needs { bquic.native.Native } fails { Error } {
+    let ctx = ServerTlsCtx.with_raw_key(raw_key(2, offers))?
+    errdefer ctx.close()
+    let client = ClientTlsCtx.with_raw_key(raw_key(1, asks), std.crypto.ed25519_public([2; 32]))?
+    defer client.close()
+    let first = Connection.client_with_tls(client, "", config, end_at(0), end_at(1), 1_000)?
+    let ends: Vec<Connection> = Vec.new_linear()
+    ends.push_linear(move first)
+    Pair { ends: move ends, ctx: move ctx, config: config.clone(), ways: [[], []], now: 1_000, dice: Dice { state: seed }, line, sent: 0 }
+}
+
+fn Pair.part(move p: Pair) needs { bquic.native.Native } {
+    let Pair { ends, ctx, .. } = move p
+    std.Vec.drain_with(move ends) { move c => c.destroy() }
+    ctx.close()
+}
+
+fn Pair.put(mut p: Pair, to: u64, bytes: std.bytes.Bytes) {
+    p.sent += 1
+    if p.dice.below(100) < p.line.loses { return }
+    let late = if p.dice.below(100) < p.line.shuffles { p.dice.below(p.line.delay) } else { 0 }
+    p.ways[to].push(Flying { at: p.now + p.line.delay + late, bytes: bytes.clone() })
+    if p.dice.below(100) < p.line.doubles { p.ways[to].push(Flying { at: p.now + p.line.delay + p.dice.below(p.line.delay), bytes: bytes.clone() }) }
+}
+
+/// Takes from what flies to `i` the first that has arrived.
+fn Pair.land(mut p: Pair, i: u64) -> Option<std.bytes.Bytes> {
+    let (first, at): (u64, u64) = (0, std.u64.MAX)
+    for k in 0..p.ways[i].len() {
+        if p.ways[i][k].at <= p.now && p.ways[i][k].at < at {
+            first = k
+            at = p.ways[i][k].at
+        }
+    }
+    if at == std.u64.MAX { return .None }
+    let f = p.ways[i].remove(first) ?? Flying { at: 0, bytes: std.bytes.Bytes.new() }
+    .Some(f.bytes.clone())
+}
+
+/// Sends all there is now, lets time go on to the next thing that happens, and does that. False when nothing is left.
+fn Pair.step(mut p: Pair) -> bool needs { bquic.native.Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..p.ends.len_linear() {
+        for _ in 0..256u64 {
+            out.clear()
+            if p.ends[i].write_packet(mut out, p.now)? == 0 { break }
+            p.put(1 - i, out)
+        }
+    }
+    let at = std.u64.MAX
+    for i in 0..p.ends.len_linear() { at = std.num.min(at, p.ends[i].next_expiry_ns() ?? std.u64.MAX) }
+    for i in 0..2u64 { for f in p.ways[i] { at = std.num.min(at, f.at) } }
+    if at == std.u64.MAX { return false }
+    p.now = std.num.max(p.now, at)
+    for i in 0..2u64 {
+        while p.land(i) is .Some(d) {
+            if i == p.ends.len_linear() {
+                let made = try Connection.server_with_tls(p.ctx, d.view_of(), p.config, end_at(1), end_at(0), p.now)
+                let .Ok(s) = move made else { continue }
+                p.ends.push_linear(move s)
+            }
+            p.ends[i].read_packet(d.view_of(), end_at(i), end_at(1 - i), p.now)?
+        }
+    }
+    for i in 0..p.ends.len_linear() { p.ends[i].handle_expiry(p.now)? }
+    true
+}
+
+/// Goes on until both have completed the handshake.
+fn Pair.shake_hands(mut p: Pair) needs { bquic.native.Native } fails { Error } {
+    while p.now < 20_000_000_000 {
+        let _ = p.step()?
+        if p.ends.len_linear() == 2 && p.ends[0].is_handshake_completed() && p.ends[1].is_handshake_completed() { return }
+    }
+    fail .Timeout
+}
+
+/// The server sends back whatever comes.
+fn Pair.echo(mut p: Pair) needs { bquic.native.Native } fails { Error } {
+    while p.ends[1].next_event() is .Some(e) {
+        let .StreamReadable { id, .. } = e else { continue }
+        let got = std.bytes.Bytes.new()
+        let r = p.ends[1].stream_read(id, mut got, 1_000_000)?
+        assert p.ends[1].stream_write(id, got.view_of(), r.fin)? == r.bytes_read
+    }
+}
+
+test "a handshake and an echo" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        // The client is done after one round trip of 10 ms, the server half of one later.
+        assert p.now < 16_000_000
+        assert p.ends[0].next_event() == .Some(.HandshakeCompleted)
+        assert p.ends[0].negotiated_alpn() == .Some("echo") && p.ends[1].negotiated_alpn() == .Some("echo")
+        assert p.ends[1].peer_raw_key() == .Some(std.crypto.ed25519_public([1; 32]))
+        let id = p.ends[0].open_bidi_stream()?
+        assert p.ends[0].stream_write(id, "hello", true)? == 5
+        let (back, ended) = (std.bytes.Bytes.new(), false)
+        while !ended {
+            let _ = p.step()?
+            p.echo()?
+            while p.ends[0].next_event() is .Some(e) { if e is .StreamReadable { .. } { ended = p.ends[0].stream_read(id, mut back, 100)?.fin } }
+        }
+        assert back.view_of() == b"hello" && p.now < 40_000_000
+        // Then there is silence, until both give up.
+        while (try p.step()).is_ok() {}
+        assert p.ends[0].is_closed() && p.now > 30_000_000_000 && p.now < 31_000_000_000
+    }
+}
+
+test "over a bad line a handshake comes through, and all that is sent" {
+    provide { bquic.native.Native } {
+        for seed in 1..12u64 {
+            let p = pair_up(TransportConfig {}, Line { loses: 20, doubles: 10, shuffles: 30, ..Line {} }, seed, "echo", "echo")?
+            defer p.part()
+            p.shake_hands()?
+            let id = p.ends[0].open_bidi_stream()?
+            let block = std.bytes.Bytes.new()
+            for i in 0..200_000u64 { block.push_byte((i * i % 253).to_u8()) }
+            let (back, wrote, ended) = (std.bytes.Bytes.new(), 0u64, false)
+            while !ended && p.now < 60_000_000_000 {
+                if wrote < block.len() { wrote += p.ends[0].stream_write(id, block.view_of()[wrote..block.len()], true)? }
+                let _ = p.step()?
+                p.echo()?
+                while p.ends[0].next_event() is .Some(e) { if e is .StreamReadable { .. } { ended = p.ends[0].stream_read(id, mut back, 1_000_000)?.fin } }
+            }
+            assert ended && back.view_of() == block.view_of()
+        }
+    }
+}
+
+test "without a protocol in common both sides learn why" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "other")?
+        defer p.part()
+        let failed = false
+        for _ in 0..20u64 { if (try p.step()).is_err() { failed = true } }
+        assert failed && !p.ends[0].is_handshake_completed()
+        let .Some(why) = p.ends[0].close_info() else { assert false; return }
+        assert why.code == 0x178 && !why.is_application
+        assert p.ends[0].is_draining() || p.ends[0].is_closed()
+    }
+}

@@ -1,0 +1,16 @@
+# bquic.native
+
+All of bquic's C. `mask.c` is one block of AES for header protection, which Blood's `std.crypto` does not give out. `tls.c` is OpenSSL's TLS handshake, without records. `udp.c` sends and receives UDP in bursts; it comes from Blood's package `quic` ([`LICENSE.quic`](LICENSE.quic)). The rest is OpenSSL, for TLS alone.
+
+`macos` (Apple silicon, macOS 15 and later) and `linux` (x86-64) hold OpenSSL 3.5.10 as static libraries with their headers, built by `native.sh` with [`openssl.patch`](openssl.patch): one line that names the Apple M5, as OpenSSL's own commit `9b810d9256` did for 4.0 and later. On macOS OpenSSL takes its fastest AES-GCM only on processors it knows by name.
+
+```
+a80c3159e1388c56a844dad120701d49ebf4e53b5ea0336b502897f31591e79f  macos/lib/libcrypto.a
+082bc844a67f6f08694efa70a4705910aef5891e690d3e762581e377dabb7478  macos/lib/libssl.a
+885f1bb997408bd5e549534e1de079f083289a34f41050b7fd055248225bce95  linux/lib/libcrypto.a
+a7b8ae5c32254678708f19c29e1e26ea297770c607da57a596f7b074e6e5a751  linux/lib/libssl.a
+```
+
+These are the files of blood-iroh at commit `8ca56a9`, to the byte. Its README says with which compilers they were built, and that two runs of its CI gave the Linux ones alike. The script is that repository's without the other library it builds there, so the notes named `built` were written anew, by hand; it has not been run in this form.
+
+A program that links these contains OpenSSL (Apache-2.0) and has to carry [`LICENSE.openssl`](LICENSE.openssl).

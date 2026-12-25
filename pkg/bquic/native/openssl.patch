@@ -1,0 +1,15 @@
+OpenSSL's own commit 9b810d9256b3adbf558517f4fd7ee2d2c5464746
+("Enable AES and SHA3 optimisations on Apple Silicon M5-based macOS systems"), which is in 4.0 and later but not in 3.5.
+The same change, in the line breaks of 3.5.10. Drop it with an OpenSSL that has it.
+
+--- a/crypto/armcap.c
++++ b/crypto/armcap.c
+@@ -296,7 +296,7 @@
+             char uarch[64];
+ 
+             size_t len = sizeof(uarch);
+-            if ((sysctlbyname("machdep.cpu.brand_string", uarch, &len, NULL, 0) == 0) && ((strncmp(uarch, "Apple M1", 8) == 0) || (strncmp(uarch, "Apple M2", 8) == 0) || (strncmp(uarch, "Apple M3", 8) == 0) || (strncmp(uarch, "Apple M4", 8) == 0))) {
++            if ((sysctlbyname("machdep.cpu.brand_string", uarch, &len, NULL, 0) == 0) && ((strncmp(uarch, "Apple M1", 8) == 0) || (strncmp(uarch, "Apple M2", 8) == 0) || (strncmp(uarch, "Apple M3", 8) == 0) || (strncmp(uarch, "Apple M4", 8) == 0) || (strncmp(uarch, "Apple M5", 8) == 0))) {
+                 OPENSSL_armcap_P |= ARMV8_UNROLL8_EOR3;
+                 OPENSSL_armcap_P |= ARMV8_HAVE_SHA3_AND_WORTH_USING;
+             }

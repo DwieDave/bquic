@@ -1,0 +1,182 @@
+namespace bquic
+
+priv fn close(move fd: std.os.Fd) needs { std.sys.Net } { std.sys.Net.close_quiet(move fd) }
+
+priv fn udp() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer close(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+priv fn place(fd: std.os.Fd) -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoError } { std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?) }
+
+/// Packets of these sizes for `to`, each full of its own number.
+priv fn packets(sizes: [u64], to: std.sys.SocketAddr) -> Burst {
+    let b = Burst.new()
+    b.bytes.clear()
+    for i in 0..sizes.len() {
+        b.starts[i] = b.bytes.len()
+        b.sizes[i] = sizes[i].to_u32()
+        b.addrs[i] = raw_addr_of(to)
+        b.bytes.resize(b.bytes.len() + sizes[i], i.to_u8())
+    }
+    b.len = sizes.len()
+    b
+}
+
+@derive(Copy, Eq, Show)
+priv struct Came { len: u64, first: u8, from: Option<std.sys.SocketAddr> }
+
+/// What `read` finds at `fd`, until `n` packets are there or a second is over: even on one machine a packet may
+/// come a moment after it was sent.
+priv fn arrivals(fd: std.os.Fd, n: u64, read: (mut Burst) -> bool) -> Vec<Came> needs { bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let all: Vec<Came> = []
+    let b = Burst.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let until = std.sys.Clock.now() + 1_000_000_000
+    while all.len() < n && std.sys.Clock.now() < until {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000))?
+        if !read(mut b) { break }
+        for i in 0..b.len() { all.push(Came { len: b.packet(i).len(), first: b.packet(i)[0], from: b.addr(i) }) }
+    }
+    all
+}
+
+test "a burst arrives as it was sent" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (from, to) = (udp()?, udp()?)
+        defer close(move from)
+        defer close(move to)
+        let sizes = [1_200u64, 1_200, 300, 1_200, 1_300, JUMBO, SLOT + 1]
+        // macOS lets a socket send no more than 9,216 bytes otherwise.
+        tune(from)
+        packets(sizes, place(to)?).send(from, 0, 7)
+        let all = arrivals(to, 7) { mut b => (try b.receive(to)).is_ok() }?
+        assert all.len() == 7
+        for i in 0..7 { assert all[i] == Came { len: std.num.min(sizes[i], SLOT), first: i.to_u8(), from: .Some(place(from)?) } }
+        // Nothing there is no error.
+        let b = Burst.new()
+        b.receive(to)?
+        assert b.len() == 0
+    }
+}
+
+test "a burst knows which of its packets are alike" {
+    let b = packets([1_200, 1_200, 300, 1_200, 1_300, 2_048, 2_048], std.sys.SocketAddr.localhost(1))
+    // Two and a shorter last one; then each by itself, since a longer one can't follow.
+    assert b.alike(0) == 3 && b.alike(1) == 2 && b.alike(2) == 1 && b.alike(3) == 1 && b.alike(5) == 2
+}
+
+test "a packet that can't go takes none of the others along" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (from, to) = (udp()?, udp()?)
+        defer close(move from)
+        defer close(move to)
+        // No UDP packet is as long as the second and the last.
+        packets([1_200, 65_535, 300, 400, 65_520], place(to)?).send(from, 0, 5)
+        let all = arrivals(to, 3) { mut b => (try b.receive(to)).is_ok() }?
+        assert [c.len for c in all] == [1_200, 300, 400]
+    }
+}
+
+test "no packet is cut in pieces on its way" {
+    // Linux' own loopback takes every packet whole.
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, bquic.native.Native } {
+        let (from, to) = (udp()?, udp()?)
+        defer close(move from)
+        defer close(move to)
+        tune(from)
+        // Loopback takes 16,384 bytes with the headers.
+        packets([16_000, 17_000, 300], place(to)?).send(from, 0, 3)
+        let all = arrivals(to, 2) { mut b => (try b.receive(to)).is_ok() }?
+        assert [c.first for c in all] == [0, 2]
+    }
+}
+
+/// As on a system without the calls for many.
+priv fn receive_each(mut b: Burst, fd: std.os.Fd) needs { bquic.native.Native } fails { Error } {
+    let got = std.ffi.CSize.from_u64(0)
+    let (stride, room) = (std.ffi.CSize.from_u64(SLOT), std.ffi.CSize.from_u64(BURST))
+    let rc = bquic.native.Native.udp_recv_each(fd.borrow().raw_fd(), mut b.bytes.slice_mut(0, BURST * SLOT), stride, mut b.sizes.slice_mut(0, BURST), mut b.addrs.slice_mut(0, BURST), room, mut got)
+    if rc != 0 { fail Error.IoError { detail: "recv failed" } }
+    b.len = got.to_u64()
+    for i in 0..b.len { b.starts[i] = i * SLOT }
+}
+
+test "one call for each packet does the same" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (from, to) = (udp()?, udp()?)
+        defer close(move from)
+        defer close(move to)
+        let out = packets([1_200, 1_200, 300, 65_535, 400], place(to)?)
+        let sent = std.ffi.CSize.from_u64(0)
+        let there = raw_addr_of(place(to)?)
+        assert bquic.native.Native.udp_send_each(from.borrow().raw_fd(), mut there, out.piece(0, 5), out.sizes.view_of()[0..5], std.ffi.CSize.from_u64(5), mut sent) == 0 && sent.to_u64() == 3
+        let all = arrivals(to, 3) { mut b => (try receive_each(mut b, to)).is_ok() }?
+        let here = place(from)?
+        assert all == [Came { len: 1_200, first: 0, from: .Some(here) }, Came { len: 1_200, first: 1, from: .Some(here) }, Came { len: 300, first: 2, from: .Some(here) }]
+        // Nothing there is no error.
+        let b = Burst.new()
+        receive_each(mut b, to)?
+        assert b.len() == 0
+    }
+}
+
+/// A port that was just given back.
+priv fn nobody() -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = udp()?
+    defer close(move fd)
+    place(fd)?
+}
+
+test "a socket beside another gets the packets of its one peer, the other those of everyone else" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let shared = udp()?
+        defer close(move shared)
+        let (p, q) = (udp()?, udp()?)
+        defer {
+            close(move p)
+            close(move q)
+        }
+        let made = beside(shared, place(p)?)
+        if std.os.linux() {
+            if move made is .Some(fd) { close(move fd) }
+            return
+        }
+        let .Some(own) = move made else { fail std.NotFound {} }
+        defer close(move own)
+        // One more on the same port, for somebody who is not there.
+        let .Some(other) = move beside(shared, nobody()?) else { fail std.NotFound {} }
+        defer close(move other)
+        let _ = std.sys.Net.send_to(p, place(shared)?, "from p")?
+        let _ = std.sys.Net.send_to(q, place(shared)?, "from q")?
+        let (here, there) = (place(shared)?, place(p)?)
+        assert arrivals(own, 1) { mut b => (try b.receive(own)).is_ok() }? == [Came { len: 6, first: 'f', from: .Some(there) }]
+        assert arrivals(shared, 1) { mut b => (try b.receive(shared)).is_ok() }? == [Came { len: 6, first: 'f', from: .Some(place(q)?) }]
+        assert packets([5, 3], there).send_on(own, 0, 2)
+        assert arrivals(p, 2) { mut b => (try b.receive(p)).is_ok() }? == [Came { len: 5, first: 0, from: .Some(here) }, Came { len: 3, first: 1, from: .Some(here) }]
+        // Nobody can take the port that did not get it from us.
+        let taken = try std.sys.bind_udp(place(shared)?)
+        assert taken.is_err()
+        if move taken is .Ok(fd) { close(move fd) }
+        // The first packet finds out that nobody is there, the second is told.
+        let _ = packets([5], place(q)?).send_on(other, 0, 1)
+        let _ = arrivals(other, 1) { _ => false }?
+        assert !packets([5], place(q)?).send_on(other, 0, 1)
+    }
+}
+
+test "without a way to the peer there is no socket beside another" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let shared = udp()?
+        defer close(move shared)
+        let made = beside(shared, std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0u8; 16]), 9))
+        assert made.is_none()
+        if move made is .Some(fd) { close(move fd) }
+    }
+}

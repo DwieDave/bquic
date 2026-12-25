@@ -1,0 +1,105 @@
+namespace bquic
+
+test "all of a stream arrives over a line that loses, repeats and mixes up" {
+    for seed in 1..25u64 {
+        let dice = Dice { state: seed }
+        let text: Vec<u8> = []
+        for _ in 0..60_000 { text.push(dice.below(256).to_u8()) }
+        let (s, r) = (Sending.new(8_000), Receiving.new(8_000, 32_000, 0))
+        // On their way: what it is, its bytes, and that they arrive again.
+        let line: Vec<(Piece, std.bytes.Bytes)> = []
+        let got = std.bytes.Bytes.new()
+        let (written, reached, turns): (u64, u64, u64) = (0, 0, 0)
+        while !s.is_done() || !r.is_done() {
+            turns += 1
+            assert turns < 200_000
+            if written < text.len() {
+                written += s.write(text.view_of()[written..std.num.min(written + dice.below(3_000), text.len())], 10_000)
+                if written == text.len() { s.fin = true }
+            }
+            if s.piece(1 + dice.below(1_200), 1 + dice.below(5_000)) is .Some(p) {
+                let bytes = std.bytes.Bytes.new()
+                bytes.push_bytes(s.ring.first(p.at, p.len))
+                bytes.push_bytes(s.ring.rest(p.at, p.len))
+                assert bytes.len() == p.len && bytes.view_of() == text.view_of()[p.at..p.at + p.len]
+                assert p.at + p.len <= s.max
+                s.on_sent(p)
+                line.push((p, move bytes))
+            }
+            if !line.is_empty() && (line.len() > 12 || dice.below(2) == 0) {
+                let i = dice.below(line.len())
+                let p = line[i].0
+                let fate = dice.below(5)
+                if fate == 0 {
+                    s.on_lost(p.at, p.len, p.fin)
+                    let _ = line.swap_remove(i) ?? (p, std.bytes.Bytes.new())
+                } else {
+                    reached += r.on_data(p.at, line[i].1.view_of(), p.fin)?
+                    // Late news: thought lost, and then it was only slow.
+                    if fate == 1 { s.on_lost(p.at, p.len, p.fin) }
+                    s.on_acked(p.at, p.len, p.fin)
+                    if fate != 2 { let _ = line.swap_remove(i) ?? (p, std.bytes.Bytes.new()) }
+                }
+            }
+            let _ = r.read(mut got, dice.below(2_000))
+            if r.new_max(turns * 1_000, 1_000_000) is .Some(max) {
+                assert max > s.max
+                s.max = max
+            }
+        }
+        assert got.view_of() == text.view_of() && reached == text.len()
+        assert r.window > 8_000 && r.window <= 32_000
+        assert s.piece(1_000, 1_000) == .None && s.held() == 0
+    }
+}
+
+fn code_of(r: Result<u64, Violation>) -> u64 { match r { .Ok(_) => 0, .Err(v) => v.code } }
+
+test "what a peer must not do has its error" {
+    let r = Receiving.new(100, 100, 0)
+    assert r.on_data(0, b"0123456789", false)? == 10
+    assert code_of(try r.on_data(95, b"0123456789", false)) == 0x03
+    assert code_of(try r.on_data(0, b"01234", true)) == 0x06
+    assert r.on_data(10, b"0123456789", true)? == 10
+    assert code_of(try r.on_data(10, b"0123456789a", false)) == 0x06
+    assert code_of(try r.on_data(10, b"012345678", true)) == 0x06
+    assert code_of(try r.on_reset(7, 19)) == 0x06
+    // All of it is here: a reset that comes after changes nothing.
+    assert r.on_reset(7, 20)? == 0 && r.reset == .None
+    let out = std.bytes.Bytes.new()
+    assert r.read(mut out, 100) == 20 && r.is_done()
+}
+
+test "a reset takes back what was not read" {
+    let r = Receiving.new(100, 100, 0)
+    let _ = r.on_data(0, b"0123456789", false)?
+    let _ = r.on_data(20, b"0123456789", false)?
+    let out = std.bytes.Bytes.new()
+    assert r.read(mut out, 4) == 4
+    assert r.on_reset(7, 50)? == 20 && r.reset == .Some(7)
+    assert r.discard() == 46 && r.is_done() && r.readable() == 0
+
+    let s = Sending.new(6)
+    assert s.write(b"0123456789", 100) == 10
+    let .Some(p) = s.piece(100, 100) else { return assert false }
+    assert p == Piece { at: 0, len: 6, fin: false, again: false }
+    s.on_sent(p)
+    s.give_up(3)
+    s.on_lost(0, 6, false)
+    assert s.next == 6 && s.piece(100, 100) == .None && s.held() == 0
+}
+
+test "an end without bytes goes out, and again when it is lost" {
+    let s = Sending.new(0)
+    assert s.piece(100, 0) == .None
+    s.fin = true
+    let .Some(p) = s.piece(0, 0) else { return assert false }
+    assert p == Piece { at: 0, len: 0, fin: true, again: false }
+    s.on_sent(p)
+    assert s.piece(0, 0) == .None
+    s.on_lost(0, 0, true)
+    assert s.piece(0, 0) == .Some(p)
+    s.on_sent(p)
+    s.on_acked(0, 0, true)
+    assert s.is_done() && s.piece(0, 0) == .None
+}

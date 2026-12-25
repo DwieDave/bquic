@@ -1,0 +1,362 @@
+/*
+ * UDP in bursts, and what a socket needs for QUIC. No QUIC here.
+ *
+ * Taken from the C of Blood's package `quic` (MIT, Copyright (c) 2026 Anomaly; see LICENSE.quic) with the changes that
+ * blood-iroh made to it.
+ */
+#ifdef __linux__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
+#ifdef __APPLE__
+/* For IPV6_DONTFRAG. */
+#define __APPLE_USE_RFC_3542
+#endif
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#define BQ_OK 0
+#define BQ_ERR_INVALID_ARG -1
+#define BQ_ERR_INVALID_STATE -5
+#define BQ_ERR_INTERNAL -18
+
+/* `Addr` in native.blood. */
+typedef struct {
+    uint8_t ip[16];
+    uint32_t scope_id;
+    uint16_t port;
+    uint8_t family; /* 4 or 6; 0: none */
+    uint8_t pad;
+} bq_addr;
+
+static int bq_addr_to_sockaddr(const bq_addr *a, struct sockaddr_storage *ss, socklen_t *out_len) {
+    memset(ss, 0, sizeof(*ss));
+    if (a->family == 4) {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)ss;
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons(a->port);
+        memcpy(&s4->sin_addr, a->ip, 4);
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+        s4->sin_len = (uint8_t)sizeof(struct sockaddr_in);
+#endif
+        *out_len = (socklen_t)sizeof(struct sockaddr_in);
+        return 0;
+    } else if (a->family == 6) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)ss;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons(a->port);
+        s6->sin6_scope_id = a->scope_id;
+        memcpy(&s6->sin6_addr, a->ip, 16);
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+        s6->sin6_len = (uint8_t)sizeof(struct sockaddr_in6);
+#endif
+        *out_len = (socklen_t)sizeof(struct sockaddr_in6);
+        return 0;
+    }
+    return -1;
+}
+
+static void bq_sockaddr_to_addr(const struct sockaddr *sa, socklen_t salen, bq_addr *out) {
+    memset(out, 0, sizeof(*out));
+    if (!sa || salen < (socklen_t)sizeof(struct sockaddr)) return;
+    if (sa->sa_family == AF_INET && salen >= (socklen_t)sizeof(struct sockaddr_in)) {
+        struct sockaddr_in s4;
+        memcpy(&s4, sa, sizeof(s4));
+        out->family = 4;
+        out->port = ntohs(s4.sin_port);
+        memcpy(out->ip, &s4.sin_addr, 4);
+    } else if (sa->sa_family == AF_INET6 && salen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        struct sockaddr_in6 s6;
+        memcpy(&s6, sa, sizeof(s6));
+        out->family = 6;
+        out->port = ntohs(s6.sin6_port);
+        out->scope_id = s6.sin6_scope_id;
+        memcpy(out->ip, &s6.sin6_addr, 16);
+    }
+}
+
+/* Who is at the other end of a TCP connection. */
+int32_t bquic_peer_of_fd(int32_t fd, bq_addr *out) {
+    if (!out) return BQ_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    if (getpeername(fd, (struct sockaddr *)&ss, &len) != 0) return BQ_ERR_INVALID_STATE;
+    bq_sockaddr_to_addr((const struct sockaddr *)&ss, len, out);
+    return out->family != 0 ? BQ_OK : BQ_ERR_INVALID_STATE;
+}
+
+/* No packet is cut in pieces on its way, so that a long one arrives only where the path takes it whole. As far as
+ * the system can: without it packets still arrive, in pieces. */
+void bquic_whole_udp_fd(int32_t fd) {
+    int on = 1;
+#if defined(__APPLE__)
+    (void)setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &on, sizeof(on));
+    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &on, sizeof(on));
+#elif defined(__linux__)
+    /* PROBE: the kernel's own idea of the path, which anyone's ICMP could shrink, is not asked. */
+    on = IP_PMTUDISC_PROBE;
+    (void)setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &on, sizeof(on));
+    on = IPV6_PMTUDISC_PROBE;
+    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &on, sizeof(on));
+#else
+    (void)fd; (void)on;
+#endif
+}
+
+int32_t bquic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
+    if (fd < 0) return BQ_ERR_INVALID_ARG;
+    int sz = (buf_bytes > (uint32_t)INT_MAX) ? INT_MAX : (int)buf_bytes;
+    /* Best-effort kernel socket buffer sizing; fall back gracefully if capped by OS sysctl. */
+    while (sz >= 262144) {
+        int r1 = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, (socklen_t)sizeof(sz));
+        int r2 = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, (socklen_t)sizeof(sz));
+        if (r1 == 0 && r2 == 0) return BQ_OK;
+        sz /= 2;
+    }
+    return BQ_OK;
+}
+
+/* A UDP socket on the same port as `fd` that talks with `remote` only: the system finds the way once and not for each
+ * packet. What `remote` sends comes in there, all else still at `fd`. -1 where it can't be had: `fd` does it all then.
+ *
+ * It is bound to one address, never to all of them: macOS keeps other users away from a port only if one of the two
+ * sockets names an address (in_pcbbind in XNU's bsd/netinet/in_pcb.c). `fd` takes SO_REUSEPORT only while this binds,
+ * and only if it names an address itself. */
+int32_t bquic_udp_beside(int32_t fd, const bq_addr *remote) {
+#ifdef __APPLE__
+    struct sockaddr_storage to;
+    struct sockaddr_in at;
+    socklen_t to_len = 0, len = sizeof(at);
+    if (!remote || bq_addr_to_sockaddr(remote, &to, &to_len) != 0 || to.ss_family != AF_INET) return -1;
+    if (getsockname(fd, (struct sockaddr *)&at, &len) != 0 || at.sin_family != AF_INET || at.sin_port == 0) return -1;
+    int on = 1, off = 0;
+    int all = at.sin_addr.s_addr == htonl(INADDR_ANY);
+    if (all) {
+        /* The address that packets to `remote` leave from. */
+        struct sockaddr_in me;
+        len = sizeof(me);
+        int way = socket(AF_INET, SOCK_DGRAM, 0);
+        if (way < 0) return -1;
+        int known = connect(way, (struct sockaddr *)&to, to_len) == 0 && getsockname(way, (struct sockaddr *)&me, &len) == 0;
+        close(way);
+        if (!known || me.sin_addr.s_addr == htonl(INADDR_ANY)) return -1;
+        at.sin_addr = me.sin_addr;
+    }
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    int ok = fcntl(s, F_SETFD, FD_CLOEXEC) == 0 && fcntl(s, F_SETFL, O_NONBLOCK) == 0
+        && setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) == 0
+        && (all || setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) == 0);
+    ok = ok && bind(s, (struct sockaddr *)&at, sizeof(at)) == 0;
+    if (!all) (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &off, sizeof(off));
+    if (ok && connect(s, (struct sockaddr *)&to, to_len) == 0) return s;
+    close(s);
+#else
+    (void)fd; (void)remote;
+#endif
+    return -1;
+}
+
+#define BQ_UDP_BATCH_MAX 64u
+
+#ifdef __APPLE__
+struct bq_msghdr_x {
+    void *msg_name;
+    socklen_t msg_namelen;
+    struct iovec *msg_iov;
+    int msg_iovlen;
+    void *msg_control;
+    socklen_t msg_controllen;
+    int msg_flags;
+    size_t msg_datalen;
+};
+/* Private to Apple, so bound weakly: a macOS without them has to start this program all the same. */
+extern ssize_t sendmsg_x(int s, const struct bq_msghdr_x *msgp, unsigned int cnt, int flags) __attribute__((weak_import));
+extern ssize_t recvmsg_x(int s, struct bq_msghdr_x *msgp, unsigned int cnt, int flags) __attribute__((weak_import));
+#endif
+
+/* One call for each packet: where the system has no call for many, or refuses it. Up to the first that fails. */
+int32_t bquic_udp_send_each(int32_t fd, const bq_addr *remote, const uint8_t *buf, const uint32_t *lens, size_t count, size_t *sent_out) {
+    struct sockaddr_storage ss;
+    socklen_t slen = 0;
+    *sent_out = 0;
+    if (remote->family != 0 && bq_addr_to_sockaddr(remote, &ss, &slen) != 0) return BQ_ERR_INVALID_ARG;
+    for (size_t i = 0; i < count; i++) {
+        ssize_t n = sendto(fd, buf, lens[i], 0, slen ? (const struct sockaddr *)&ss : NULL, slen);
+        if (n < 0 && errno == EMSGSIZE) return *sent_out > 0 ? BQ_OK : BQ_ERR_INVALID_ARG;
+        if (n < 0) return (*sent_out > 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) ? BQ_OK : BQ_ERR_INTERNAL;
+        buf += lens[i];
+        (*sent_out)++;
+    }
+    return BQ_OK;
+}
+
+int32_t bquic_udp_recv_each(int32_t fd, uint8_t *buf, size_t slot_stride, uint32_t *lens_out, bq_addr *addrs_out, size_t max_pkts, size_t *recv_out) {
+    for (*recv_out = 0; *recv_out < max_pkts; (*recv_out)++) {
+        struct sockaddr_storage from;
+        socklen_t flen = (socklen_t)sizeof(from);
+        ssize_t n = recvfrom(fd, buf + *recv_out * slot_stride, slot_stride, MSG_DONTWAIT, (struct sockaddr *)&from, &flen);
+        /* What came before an error is still good. */
+        if (n < 0) return (*recv_out > 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? BQ_OK : BQ_ERR_INTERNAL;
+        lens_out[*recv_out] = (uint32_t)n;
+        bq_sockaddr_to_addr((const struct sockaddr *)&from, flen, &addrs_out[*recv_out]);
+    }
+    return BQ_OK;
+}
+
+int32_t bquic_udp_send_batch(
+    int32_t fd,
+    const bq_addr *remote,
+    const uint8_t *buf,
+    const uint32_t *lens,
+    size_t count,
+    size_t *sent_out
+) {
+    if (fd < 0 || !remote || !buf || !lens || !sent_out) return BQ_ERR_INVALID_ARG;
+    *sent_out = 0;
+    if (count == 0) return BQ_OK;
+    if (count > BQ_UDP_BATCH_MAX) count = BQ_UDP_BATCH_MAX;
+
+    struct sockaddr_storage ss;
+    socklen_t slen = 0;
+    void *msg_name = NULL;
+    if (remote->family != 0) {
+        if (bq_addr_to_sockaddr(remote, &ss, &slen) != 0) return BQ_ERR_INVALID_ARG;
+        msg_name = &ss;
+    }
+
+#ifdef __APPLE__
+    if (!sendmsg_x) return bquic_udp_send_each(fd, remote, buf, lens, count, sent_out);
+    struct iovec iovs[BQ_UDP_BATCH_MAX];
+    struct bq_msghdr_x hdrs[BQ_UDP_BATCH_MAX];
+    size_t off = 0;
+    for (size_t i = 0; i < count; i++) {
+        iovs[i].iov_base = (void *)(buf + off);
+        iovs[i].iov_len = lens[i];
+        memset(&hdrs[i], 0, sizeof(hdrs[i]));
+        hdrs[i].msg_name = msg_name;
+        hdrs[i].msg_namelen = slen;
+        hdrs[i].msg_iov = &iovs[i];
+        hdrs[i].msg_iovlen = 1;
+        off += lens[i];
+    }
+    ssize_t n = sendmsg_x(fd, hdrs, (unsigned int)count, 0);
+    if (n < 0) {
+        if (errno == ENOSYS || errno == EINVAL) return bquic_udp_send_each(fd, remote, buf, lens, count, sent_out);
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) {
+            return BQ_OK;
+        }
+        /* Too long for the path, which says nothing about the socket. */
+        return errno == EMSGSIZE ? BQ_ERR_INVALID_ARG : BQ_ERR_INTERNAL;
+    }
+    *sent_out = (size_t)n;
+    return BQ_OK;
+#elif defined(__linux__)
+    struct iovec iovs[BQ_UDP_BATCH_MAX];
+    struct mmsghdr hdrs[BQ_UDP_BATCH_MAX];
+    size_t off = 0;
+    for (size_t i = 0; i < count; i++) {
+        iovs[i].iov_base = (void *)(buf + off);
+        iovs[i].iov_len = lens[i];
+        memset(&hdrs[i], 0, sizeof(hdrs[i]));
+        hdrs[i].msg_hdr.msg_name = msg_name;
+        hdrs[i].msg_hdr.msg_namelen = slen;
+        hdrs[i].msg_hdr.msg_iov = &iovs[i];
+        hdrs[i].msg_hdr.msg_iovlen = 1;
+        off += lens[i];
+    }
+    int n = sendmmsg(fd, hdrs, (unsigned int)count, MSG_DONTWAIT);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) {
+            return BQ_OK;
+        }
+        return BQ_ERR_INTERNAL;
+    }
+    *sent_out = (size_t)n;
+    return BQ_OK;
+#else
+    return bquic_udp_send_each(fd, remote, buf, lens, count, sent_out);
+#endif
+}
+
+int32_t bquic_udp_recv_batch(
+    int32_t fd,
+    uint8_t *buf,
+    size_t slot_stride,
+    uint32_t *lens_out,
+    bq_addr *addrs_out,
+    size_t max_pkts,
+    size_t *recv_out
+) {
+    if (fd < 0 || !buf || slot_stride == 0 || !lens_out || !addrs_out || !recv_out) {
+        return BQ_ERR_INVALID_ARG;
+    }
+    *recv_out = 0;
+    if (max_pkts == 0) return BQ_OK;
+    if (max_pkts > BQ_UDP_BATCH_MAX) max_pkts = BQ_UDP_BATCH_MAX;
+
+    struct sockaddr_storage addrs[BQ_UDP_BATCH_MAX];
+    struct iovec iovs[BQ_UDP_BATCH_MAX];
+
+#ifdef __APPLE__
+    if (!recvmsg_x) return bquic_udp_recv_each(fd, buf, slot_stride, lens_out, addrs_out, max_pkts, recv_out);
+    struct bq_msghdr_x hdrs[BQ_UDP_BATCH_MAX];
+    for (size_t i = 0; i < max_pkts; i++) {
+        iovs[i].iov_base = buf + i * slot_stride;
+        iovs[i].iov_len = slot_stride;
+        memset(&hdrs[i], 0, sizeof(hdrs[i]));
+        hdrs[i].msg_name = &addrs[i];
+        hdrs[i].msg_namelen = (socklen_t)sizeof(addrs[i]);
+        hdrs[i].msg_iov = &iovs[i];
+        hdrs[i].msg_iovlen = 1;
+    }
+    ssize_t n = recvmsg_x(fd, hdrs, (unsigned int)max_pkts, MSG_DONTWAIT);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return BQ_OK;
+        if (errno == ENOSYS || errno == EINVAL) return bquic_udp_recv_each(fd, buf, slot_stride, lens_out, addrs_out, max_pkts, recv_out);
+        return BQ_ERR_INTERNAL;
+    }
+    for (ssize_t i = 0; i < n; i++) {
+        lens_out[i] = (uint32_t)hdrs[i].msg_datalen;
+        bq_sockaddr_to_addr((const struct sockaddr *)&addrs[i], hdrs[i].msg_namelen, &addrs_out[i]);
+    }
+    *recv_out = (size_t)n;
+    return BQ_OK;
+#elif defined(__linux__)
+    struct mmsghdr hdrs[BQ_UDP_BATCH_MAX];
+    for (size_t i = 0; i < max_pkts; i++) {
+        iovs[i].iov_base = buf + i * slot_stride;
+        iovs[i].iov_len = slot_stride;
+        memset(&hdrs[i], 0, sizeof(hdrs[i]));
+        hdrs[i].msg_hdr.msg_name = &addrs[i];
+        hdrs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(addrs[i]);
+        hdrs[i].msg_hdr.msg_iov = &iovs[i];
+        hdrs[i].msg_hdr.msg_iovlen = 1;
+    }
+    int n = recvmmsg(fd, hdrs, (unsigned int)max_pkts, MSG_DONTWAIT, NULL);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return BQ_OK;
+        return BQ_ERR_INTERNAL;
+    }
+    for (int i = 0; i < n; i++) {
+        lens_out[i] = (uint32_t)hdrs[i].msg_len;
+        bq_sockaddr_to_addr((const struct sockaddr *)&addrs[i], hdrs[i].msg_hdr.msg_namelen, &addrs_out[i]);
+    }
+    *recv_out = (size_t)n;
+    return BQ_OK;
+#else
+    return bquic_udp_recv_each(fd, buf, slot_stride, lens_out, addrs_out, max_pkts, recv_out);
+#endif
+}

@@ -6,7 +6,9 @@ Names and shapes the three packages meet on. A shape may change when its owner s
 - `bquic.recovery` decides what was acknowledged, what is lost, and how much may leave when. It sees no bytes.
 - `bquic` has the state: handshake, streams, connection ids, paths, timers.
 
-`bquic` depends on the other two. They depend neither on it nor on each other, so a list of acknowledged ranges goes between them as plain numbers.
+`bquic.native` is all the C there is: OpenSSL's libraries, one AES block, and calls to the system. `bquic`'s owner owns it too.
+
+`bquic` depends on the other three. `wire` depends on `native`, for the header's mask. `wire` and `recovery` don't know each other, so a list of acknowledged ranges goes between them as plain numbers.
 
 ## Rules for all three
 
@@ -41,7 +43,9 @@ Types: `TransportConfig`, `ClientConfig`, `ServerConfig`, `RawKeyConfig`, `Error
 
 New, for multipath: `Connection.open_path(local, remote, now) -> u32`, `.close_path(id, code, now)`, `.set_path_status(id, status)`, `.paths()`, and the events `PathOpened`, `PathClosed`, `AddressObserved`. `migrate` stays: with a peer that has multipath it opens a path and moves there, with others it is RFC 9000's migration.
 
-## What bquic needs from bquic.wire
+## What bquic.wire offers
+
+Settled with its owner on 2026-12-25. What touches a header key `needs { bquic.native.Native }`; `open` does not.
 
 ```blood
 pub enum Error { Truncated, Malformed, Unsupported, Crypto }
@@ -60,7 +64,7 @@ pub fn parse_packet_header(packet: [u8], cid_len: u64) -> PacketHeader fails { E
 pub struct PacketHeader { kind, version, fixed_bit, dcid, scid, token_at: u64, token_len: u64, pn_at: u64, end: u64 }
 pub fn put_long_header(mut out: Bytes, kind: PacketKind, dcid: ConnectionId, scid: ConnectionId, token: [u8], pn: u64, pn_len: u64) -> u64
     // gives the place of the length field: two bytes, filled in by `seal`
-pub fn put_short_header(mut out: Bytes, dcid: ConnectionId, pn: u64, pn_len: u64, phase: bool, spin: bool)
+pub fn put_short_header(mut out: Bytes, dcid: ConnectionId, pn: u64, pn_len: u64, phase: bool)
 pub fn pn_len(pn: u64, largest_acked: Option<u64>) -> u64
 
 // Protection. Secrets come from OpenSSL's handshake; everything after them is wire's.
@@ -68,7 +72,7 @@ pub enum Suite { Aes128, Aes256, ChaCha20 }
 pub linear struct Keys                                                   // packet key, iv and header key of one direction
 pub fn Keys.initial(dcid: ConnectionId, of_client: bool) -> Keys
 pub fn Keys.from_secret(suite: Suite, secret: [u8]) -> Keys fails { Error }
-pub fn Keys.next(k: Keys) -> Keys                                        // RFC 9001, 6: a new packet key, the same header key
+pub fn Keys.next(k: Keys) -> Keys                                        // RFC 9001, 6: a new packet key, the same header key, held twice
 pub fn Keys.wipe(move k: Keys)
 pub fn Keys.unmask(k: Keys, packet: [u8], pn_at: u64, largest: Option<u64>, mut head: Bytes) -> Bare fails { Error }
 pub struct Bare { pn: u64, pn_len: u64, first: u8 }                      // `head` gets the header without its mask
@@ -78,6 +82,12 @@ pub fn Keys.seal(k: Keys, path: u32, pn: u64, pn_len: u64, head_at: u64, a: [u8]
 
 `seal` is the one that has to be fast. The header is in `out` from `head_at` on. It appends the sealed `a + b + c` and the tag, fills in a long header's length, and masks the header. `a` is frames and the head of a STREAM frame, `b` is the stream's bytes where the app's data already lies, `c` is what follows. So the app's bytes are read once, by the cipher, and written once, into the burst. `std.crypto`'s `seal_spans` has this shape.
 
+When `a + b + c` is too short for the peer to take its sample, `seal` puts PADDING before `a`, never behind, so a STREAM frame without a length stays right.
+
+`Suite.confidentiality_limit()` and `.integrity_limit()` are the numbers of RFC 9001, 6.6.
+
+`parse_packet_header` gives a Version Negotiation packet's versions at `token_at` and `token_len`. A version it does not know has the kind `.Unknown` and both ids, so that it can be answered. An id longer than 20 bytes fails with `Unsupported`.
+
 `path` goes into the nonce as draft-ietf-quic-multipath says; for path 0 the nonce is RFC 9001's. `open` and `unmask` are two steps because the key phase, which chooses the key, is under the mask.
 
 ```blood
@@ -86,11 +96,16 @@ pub enum Frame { ... }                                                   // Copy
 pub fn next_frame(plain: [u8], mut at: u64) -> Option<Frame> fails { Error }   // None at the end; a run of PADDING is one step
 pub fn take_ack_ranges(plain: [u8], ack: AckFrame, mut ranges: Vec<u64>) fails { Error }
     // high, low, high, low, ... from the largest down, both inclusive
-pub fn put_ack(mut out: Bytes, path: Option<u32>, ranges: [u64], delay: u64, room: u64)   // as many ranges as fit
+pub fn put_ack(mut out: Bytes, path: Option<u32>, ranges: [u64], delay: u64, ecn: Option<Ecn>, room: u64) -> bool
+    // as many ranges as fit; false when not one does. Ecn { ect0, ect1, ce }
+pub fn frame_type(plain: [u8], at: u64) -> u64                           // after next_frame failed: `at` is still at that frame
+pub fn Frame.is_ack_eliciting(f: Frame) -> bool
+pub fn Frame.is_probing(f: Frame) -> bool                                // RFC 9000, 9.1
+pub fn Frame.allowed_in(f: Frame, kind: PacketKind) -> bool              // RFC 9000, table 3; multipath's only in 1-RTT
 pub fn put_stream_head(mut out: Bytes, id: StreamId, offset: u64, len: Option<u64>, fin: bool)
 pub fn stream_head_len(id: StreamId, offset: u64, len: Option<u64>) -> u64
 pub fn put_frame(mut out: Bytes, f: Frame)                               // all without a body of data
-pub fn put_crypto(...), put_datagram(...), put_close(...), put_new_connection_id(...), put_new_token(...)
+pub fn put_crypto(...), put_datagram(...), put_close(...), put_close_by_app(...), put_new_token(...)
 
 // The rest of the handshake's bytes
 pub struct Params { ... }                                                // transport parameters, defaults as in RFC 9000, 18.2
@@ -106,11 +121,13 @@ Beyond the RFCs, as iroh 1.7.0 puts them on the wire (noq-proto 1.7.0):
 | What | Numbers |
 |---|---|
 | Multipath: PATH_ACK, with ECN | `0x3e`, `0x3f` |
-| PATH_ABANDON, PATH_STATUS_BACKUP, PATH_STATUS_AVAILABLE, PATH_NEW_CONNECTION_ID, PATH_RETIRE_CONNECTION_ID, MAX_PATH_ID, PATHS_BLOCKED, PATH_CIDS_BLOCKED | in `0x3e75` to `0x3e7c`; wire takes the order from the draft and checks it against what iroh sends |
+| PATH_ABANDON, PATH_STATUS_BACKUP, PATH_STATUS_AVAILABLE, PATH_NEW_CONNECTION_ID, PATH_RETIRE_CONNECTION_ID, MAX_PATH_ID, PATHS_BLOCKED, PATH_CIDS_BLOCKED | `0x3e75` to `0x3e7c`, in this order |
 | Address discovery: OBSERVED_ADDRESS for IPv4, IPv6 | `0x9f81a6`, `0x9f81a7` |
-| NAT traversal: ADD_ADDRESS, REACH_OUT, REMOVE_ADDRESS | `0x3d7f90` to `0x3d7f94` |
+| NAT traversal: ADD_ADDRESS and REACH_OUT, each for IPv4 and IPv6, REMOVE_ADDRESS | `0x3d7f90` to `0x3d7f94` |
 | ACK_FREQUENCY, IMMEDIATE_ACK | `0xaf`, `0x1f`: never sent, refused when received |
 | Transport parameters: initial_max_path_id, observed address, NAT traversal, min_ack_delay, grease_quic_bit, max_datagram_frame_size | `0x3e`, `0x9f81a176`, `0x3d7f91120401`, `0xff04de1b`, `0x2ab2`, `0x20` |
+
+min_ack_delay is in microseconds. The address discovery role is 0 for sending, 1 for receiving, 2 for both. The NAT traversal parameter is one plain byte, 1 to 255, not a varint.
 
 An unknown transport parameter is skipped. An unknown frame fails with `Malformed`.
 
@@ -136,6 +153,7 @@ pub fn Received.largest(r) -> Option<u64>
 pub fn Received.delay(r, now: u64) -> u64
 pub fn Received.counts(r) -> Option<Counts>
 pub fn Received.on_ack_sent(mut r, now: u64)
+pub fn Received.round_trip(mut r, smoothed: u64)          // when it changed: an ACK goes after an eighth of it at the latest
 pub fn Received.forget(mut r, up_to: u64)                // the peer has our ACK up to there
 
 // Sending
@@ -186,4 +204,4 @@ pub fn ack_delay_ns(raw: u64, exponent: u64) -> u64      // saturates: `raw` is 
 
 ## Settling it
 
-`bquic.recovery`: settled. `bquic.wire`: proposed, open until its owner has answered.
+Both are settled. Whoever needs a change asks its owner and writes it here.

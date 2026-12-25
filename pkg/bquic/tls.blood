@@ -1,0 +1,160 @@
+/// The TLS handshake: OpenSSL's, with bare messages (RFC 9001, section 4).
+namespace bquic
+
+/// Which keys protect a handshake message. 0-RTT is not spoken.
+@derive(Copy, Eq, Show)
+enum Level {
+    Initial,
+    Handshake,
+    App,
+}
+
+/// What one step of the handshake brought forth. `at` and `len` say where in the session's buffer it lies.
+@derive(Copy, Eq, Show)
+enum TlsNews {
+    /// Handshake bytes to send in CRYPTO frames of this level.
+    Message { level: Level, at: u64, len: u64 },
+    /// A secret for packets that come in (`reads`) or go out, and the TLS number of its cipher suite.
+    Secret { level: Level, reads: bool, suite: u16, at: u64, len: u64 },
+    /// The peer's transport parameters. They are proven only when the handshake is complete.
+    Params { at: u64, len: u64 },
+    Alert { code: u8 },
+    Trouble { at: u64, len: u64 },
+}
+
+@derive(Copy, Eq, Show)
+enum TlsState {
+    Going,
+    Done,
+    Failed,
+}
+
+/// One handshake. Linear: release it with `close`.
+linear struct Tls {
+    ptr: std.ffi.MutPtr<u8>,
+    /// What the last step brought forth, for `next`.
+    news: std.bytes.Bytes,
+    at: u64,
+}
+
+fn Tls.new(ctx: std.ffi.MutPtr<u8>, is_server: bool, params: [u8]) -> Tls needs { bquic.native.Native } fails { Error } {
+    let .Some(ptr) = bquic.native.Native.tls_new(ctx, if is_server { 1 } else { 0 }, params) else { fail .TlsError { detail: "no TLS session" } }
+    Tls { ptr, news: std.bytes.Bytes.new(), at: 0 }
+}
+
+fn Tls.close(move t: Tls) needs { bquic.native.Native } {
+    let Tls { ptr, news, .. } = move t
+    news.zeroize()
+    bquic.native.Native.tls_free(ptr)
+}
+
+/// Takes handshake bytes, in order, of the level it reads at. Call `next` until it gives None before the next step.
+fn Tls.step(mut t: Tls, data: [u8]) -> TlsState needs { bquic.native.Native } {
+    let rc = bquic.native.Native.tls_step(t.ptr, data)
+    let len = bquic.native.Native.tls_waiting(t.ptr).to_u64()
+    // There were secrets in it.
+    t.news.zeroize()
+    t.news.clear()
+    t.at = 0
+    if len > 0 {
+        t.news.resize(len, 0)
+        let _ = bquic.native.Native.tls_take(t.ptr, mut t.news.slice_mut(0, len))
+    }
+    if rc < 0 { .Failed } else if rc == 0 { .Going } else { .Done }
+}
+
+fn Tls.next(mut t: Tls) -> Option<TlsNews> {
+    while t.at < t.news.len() {
+        // tls.c wrote this, so its lengths are right.
+        let d = t.news.view_of()
+        let (kind, raw, len, at) = (d[t.at], d[t.at + 1], std.bytes.load_u32_le(d, t.at + 2).to_u64(), t.at + 6)
+        t.at = at + len
+        let level: Level = if raw == 0 { .Initial } else if raw == 2 { .Handshake } else if raw == 3 { .App } else { continue }
+        if kind == 1 { return .Some(.Message { level, at, len }) }
+        if kind == 2 || kind == 3 {
+            return .Some(.Secret { level, reads: kind == 2, suite: d[at].to_u16() * 256 + d[at + 1].to_u16(), at: at + 2, len: len - 2 })
+        }
+        if kind == 4 { return .Some(.Params { at, len }) }
+        if kind == 5 { return .Some(.Alert { code: d[at] }) }
+        return .Some(.Trouble { at, len })
+    }
+    .None
+}
+
+fn Tls.data(t: Tls, at: u64, len: u64) -> [u8] from { t } { t.news.view_of()[at..at + len] }
+
+fn Tls.alpn(t: Tls) -> Option<str> needs { bquic.native.Native } {
+    let name = std.bytes.Bytes.zeroed(255)
+    let n = bquic.native.Native.tls_alpn(t.ptr, mut name.slice_mut(0, 255)).to_u64()
+    if n == 0 { return .None }
+    (try std.bytes.to_str(name.view_of()[0..n])).ok()
+}
+
+/// The key the peer has proven, once the handshake is complete.
+fn Tls.peer_key(t: Tls) -> Option<[u8; 32]> needs { bquic.native.Native } {
+    let key: [u8; 32] = [0; 32]
+    if bquic.native.Native.tls_peer_key(t.ptr, mut key) == 0 { .Some(key) } else { .None }
+}
+
+/// Who we are, by an Ed25519 key instead of a certificate (RFC 7250).
+pub struct RawKeyConfig {
+    /// The private key.
+    pub seed: [u8; 32],
+    pub alpn: Vec<str>,
+    /// OpenSSL's names, such as `"X25519MLKEM768:X25519"`; empty for its own choice.
+    pub groups: str = "",
+}
+
+/// Linear: release it with `close`. Connections made with it may live on.
+pub linear struct ClientTlsCtx {
+    priv ptr: std.ffi.MutPtr<u8>,
+    /// What we offer: OpenSSL does not check that the server chose one of these.
+    priv alpn: Vec<str>,
+}
+
+/// Linear: release it with `close`. Connections made with it may live on.
+pub linear struct ServerTlsCtx {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+/// TLS's form of a list of protocols: each with its length before it.
+priv fn alpn_wire(names: Vec<str>) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for name in names {
+        if name.is_empty() || name.len() > 255 { fail .InvalidConfig { detail: "a protocol name has 1 to 255 bytes" } }
+        out.push_byte(name.len().to_u8())
+        out.push_str(name)
+    }
+    if out.is_empty() || out.len() > 65_535 { fail .InvalidConfig { detail: "no protocol, or too many" } }
+    out
+}
+
+priv fn raw_ctx(config: RawKeyConfig, peer: [u8], is_server: u32) -> std.ffi.MutPtr<u8> needs { bquic.native.Native } fails { Error } {
+    let alpn = alpn_wire(config.alpn)?
+    let groups = std.bytes.of_str(config.groups)
+    if groups.contains(0) { fail .InvalidConfig { detail: "a zero byte in the groups" } }
+    let .Some(ptr) = bquic.native.Native.tls_ctx_raw(is_server, config.seed, peer, alpn.view_of(), groups.view_of()) else {
+        fail .TlsError { detail: "OpenSSL refuses this key or these groups" }
+    }
+    ptr
+}
+
+/// A client that completes a handshake only with the holder of `peer`.
+pub fn ClientTlsCtx.with_raw_key(config: RawKeyConfig, peer: [u8; 32]) -> ClientTlsCtx needs { bquic.native.Native } fails { Error } {
+    ClientTlsCtx { ptr: raw_ctx(config, peer, 0)?, alpn: config.alpn.clone() }
+}
+
+/// A server that takes any client that proves an Ed25519 key.
+pub fn ServerTlsCtx.with_raw_key(config: RawKeyConfig) -> ServerTlsCtx needs { bquic.native.Native } fails { Error } {
+    ServerTlsCtx { ptr: raw_ctx(config, b"", 1)? }
+}
+
+pub fn ClientTlsCtx.close(move c: ClientTlsCtx) needs { bquic.native.Native } {
+    let ClientTlsCtx { ptr, .. } = move c
+    bquic.native.Native.tls_ctx_free(ptr)
+}
+
+pub fn ServerTlsCtx.close(move c: ServerTlsCtx) needs { bquic.native.Native } {
+    let ServerTlsCtx { ptr } = move c
+    bquic.native.Native.tls_ctx_free(ptr)
+}

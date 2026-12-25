@@ -1,0 +1,16 @@
+namespace bquic.native
+
+/// RFC 9001, A.2: the client's Initial.
+pub test "the mask is RFC 9001's" {
+    provide { Native } {
+        let key: [u8; 16] = [0x9f, 0x50, 0x44, 0x9e, 0x04, 0xa0, 0xe8, 0x10, 0x28, 0x3a, 0x1e, 0x99, 0x33, 0xad, 0xed, 0xd2]
+        let sample: [u8; 16] = [0xd1, 0xb1, 0xc9, 0x8d, 0xd7, 0x68, 0x9f, 0xb8, 0xec, 0x11, 0xd2, 0x42, 0xb1, 0x23, 0xdc, 0x9b]
+        let mask: [u8; 16] = [0; 16]
+        let .Some(ctx) = Native.mask_new(key) else { assert(false); return }
+        defer Native.mask_free(ctx)
+        assert(Native.mask(ctx, sample, mut mask) == 0)
+        assert(mask[0] == 0x43 && mask[1] == 0x7b && mask[2] == 0x9a && mask[3] == 0xec && mask[4] == 0x36)
+        assert(Native.mask(ctx, sample[0..15], mut mask) != 0)
+        assert(Native.mask_new(sample[0..15]) is .None)
+    }
+}
