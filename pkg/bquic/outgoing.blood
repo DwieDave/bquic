@@ -42,10 +42,13 @@ priv fn Connection.around(c: Connection, w: u64, l: u64) -> u64 {
 }
 
 /// Whether there is something other than an ACK to send.
-priv fn Connection.has_more(c: Connection, w: u64) -> bool {
+priv fn Connection.has_more(c: Connection, w: u64) -> bool { c.has_little(w) || (c.can_write(APP) && c.streams.has_bulk()) }
+
+/// The same without streams that have much.
+priv fn Connection.has_little(c: Connection, w: u64) -> bool {
     for l in 0..3u64 { if c.crypto[l].out.waiting() > 0 && c.can_write(l) { return true } }
     if !c.can_write(APP) { return false }
-    c.ways[w].answer != .None || !c.owed.is_empty() || !c.streams.owed.is_empty() || !c.datagrams_out.is_empty() || c.streams.has_small() || c.streams.has_bulk()
+    c.ways[w].answer != .None || !c.owed.is_empty() || !c.streams.owed.is_empty() || !c.datagrams_out.is_empty() || c.streams.has_small()
 }
 
 priv fn Connection.can_write(c: Connection, l: u64) -> bool {
@@ -67,6 +70,7 @@ priv fn Connection.write_way(mut c: Connection, w: u64, mut out: std.bytes.Bytes
         let room = bquic.wire.unvalidated_room(c.ways[w].came, c.ways[w].went)
         // Less than a whole packet is not worth it: the client's next one makes room for three.
         if room < size {
+            c.ways[w].stuck = true
             c.ways[w].net.amplification_blocked(true, now)
             return 0
         }
@@ -80,8 +84,9 @@ priv fn Connection.write_way(mut c: Connection, w: u64, mut out: std.bytes.Bytes
         if !may.bulk {
             let u = c.ways[w].net.may_send(size, .Urgent, now)
             may.small = u is .Now
-            // The pacer says when to come back. When the window is full, an ACK does.
-            c.ways[w].pace_at = if v is .At { time } { time } else { NEVER }
+            // The pacer says when to come back, for whoever waits. When the window is full, an ACK does.
+            let (all, little) = (if v is .At { time } { time } else { NEVER }, if u is .At { time } { time } else { NEVER })
+            c.ways[w].pace_at = std.num.min(if c.streams.has_bulk() { all } else { NEVER }, if c.has_little(w) { little } else { NEVER })
         }
     } else if c.confirmed && !probing {
         if c.ways[w].net.packet_probe(now) is .Some(len) && c.ways[w].net.may_send(len, .Bulk, now) is .Now { return c.write_mtu_probe(w, len, mut out, now) }

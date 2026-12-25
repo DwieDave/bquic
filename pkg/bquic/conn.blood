@@ -87,6 +87,8 @@ struct Way {
     /// Bytes, for the limit before that.
     came: u64,
     went: u64,
+    /// That limit is reached.
+    stuck: bool,
     /// The first packet number that came with the present keys.
     phase_from: Option<u64>,
     /// The pacer has something for then.
@@ -164,6 +166,8 @@ pub linear struct Connection {
     /// The last packet that came, and the last that wants an answer sent after it.
     heard_at: u64,
     asked_at: u64,
+    /// When we last kept it alive.
+    kept_at: u64,
     pkt_sent: u64,
     bytes_sent: u64,
     pkt_recv: u64,
@@ -241,7 +245,7 @@ priv fn begin(
     }, now)
     let way = Way {
         id: 0, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [me], mine_next: 1, theirs: [Theirs { seq: 0, cid: dcid, token: .None }], retired_to: 0
-        proven: client, came: 0, went: 0, phase_from: .None, pace_at: NEVER, answer: .None
+        proven: client, came: 0, went: 0, stuck: false, phase_from: .None, pace_at: NEVER, answer: .None
     }
     let (crypto, scraps, notes): (Vec<Crypto>, Vec<std.bytes.Bytes>, Vec<Vec<Item>>) = ([], [], [])
     for _ in 0..3 {
@@ -258,7 +262,7 @@ priv fn begin(
         ways: [move way], first_dcid, met: !client, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
         streams: Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window), owed: []
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false
-        heard_at: now, asked_at: NEVER, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
+        heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
         plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), scraps: move scraps, notes: move notes
         news: bquic.recovery.News {}, items: [], nums: [], ranges: []
     }
@@ -280,18 +284,48 @@ pub fn Connection.client_with_tls(
     c
 }
 
+/// The header of a packet that a client may begin with.
+fn first_packet(pkt: [u8]) -> bquic.wire.PacketHeader fails { Error } {
+    let h = bquic.wire.parse_packet_header(pkt, CID_LEN) catch { _ => fail .ProtocolError { detail: "no QUIC packet" } }
+    if !(h.kind is .Initial) || pkt.len() < bquic.wire.MIN_INITIAL_DATAGRAM || h.dcid.len() < 8 { fail .ProtocolError { detail: "not a client's first packet" } }
+    h
+}
+
+/// `original`: where the client's very first packet went, when this one answers a Retry.
+priv fn serve(
+    tls: ServerTlsCtx, h: bquic.wire.PacketHeader, original: Option<bquic.wire.ConnectionId>, transport: TransportConfig, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
+) -> Connection needs { bquic.native.Native } fails { Error } {
+    check_config(transport)?
+    let me = Mine { seq: 0, cid: random_cid(), token: random16() }
+    let params = std.bytes.Bytes.new()
+    bquic.wire.Params {
+        original_dcid: .Some(original ?? h.dcid), retry_scid: if original is .Some(_) { .Some(h.dcid) } else { .None }, reset_token: .Some(me.token), ..params_of(transport, me.cid)
+    }.encode(mut params)
+    let session = Tls.new(tls.ptr, true, params.view_of())?
+    let c = begin(.Server, move session, [], transport, me, h.scid, h.dcid, local, remote, now)
+    if original is .Some(_) {
+        c.ways[0].proven = true
+        c.ways[0].net.peer_validated()
+    }
+    c
+}
+
 /// Begins the server's side of a connection for a client's first packet, which goes to `read_packet` next.
 pub fn Connection.server_with_tls(
     tls: ServerTlsCtx, initial_pkt: [u8], transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
-    check_config(transport)?
-    let h = bquic.wire.parse_packet_header(initial_pkt, CID_LEN) catch { _ => fail .ProtocolError { detail: "no QUIC packet" } }
-    if !(h.kind is .Initial) || initial_pkt.len() < bquic.wire.MIN_INITIAL_DATAGRAM || h.dcid.len() < 8 { fail .ProtocolError { detail: "not a client's first packet" } }
-    let me = Mine { seq: 0, cid: random_cid(), token: random16() }
-    let params = std.bytes.Bytes.new()
-    bquic.wire.Params { original_dcid: .Some(h.dcid), reset_token: .Some(me.token), ..params_of(transport, me.cid) }.encode(mut params)
-    let session = Tls.new(tls.ptr, true, params.view_of())?
-    begin(.Server, move session, [], transport, me, h.scid, h.dcid, local_addr, remote_addr, now_ns)
+    serve(tls, first_packet(initial_pkt)?, .None, transport, local_addr, remote_addr, now_ns)?
+}
+
+/// The same for a packet that answers a Retry made with `secret`. Fails unless its token was given to `remote_addr` less
+/// than 10 seconds ago.
+pub fn Connection.server_after_retry(
+    secret: [u8; 32], tls: ServerTlsCtx, initial_pkt: [u8], transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
+) -> Connection needs { bquic.native.Native } fails { Error } {
+    let h = first_packet(initial_pkt)?
+    let original = original_of(secret, initial_pkt[h.token_at..h.token_at + h.token_len], remote_addr, now_ns)
+    if original is .None { fail .ProtocolError { detail: "not a token of ours" } }
+    serve(tls, h, original, transport, local_addr, remote_addr, now_ns)?
 }
 
 pub fn Connection.destroy(move c: Connection) needs { bquic.native.Native } {
@@ -462,8 +496,7 @@ priv fn Connection.handshake_until(c: Connection) -> u64 {
 
 priv fn Connection.keep_alive_at(c: Connection) -> u64 {
     if !c.tls_done || c.config.keep_alive_ms == 0 { return NEVER }
-    let from = if c.asked_at == NEVER { c.heard_at } else { std.num.max(c.heard_at, c.asked_at) }
-    std.u64.saturating_add(from, std.u64.saturating_mul(c.config.keep_alive_ms, MS))
+    std.u64.saturating_add(std.num.max(c.heard_at, c.kept_at), std.u64.saturating_mul(c.config.keep_alive_ms, MS))
 }
 
 /// When `handle_expiry` wants to be called.
@@ -471,8 +504,9 @@ pub fn Connection.next_expiry_ns(c: Connection) -> Option<u64> {
     if c.life == .Closed { return .None }
     if c.life != .Open { return .Some(c.until) }
     let at = std.num.min(std.num.min(c.idle_at(), c.handshake_until()), std.num.min(c.keep_alive_at(), c.before_until))
-    for n in c.early { at = std.num.min(at, n.got.ack_at()) }
-    for w in c.ways { at = std.num.min(at, std.num.min(std.num.min(w.net.timer(), w.pace_at), w.nums.got.ack_at())) }
+    // Nothing is due while the peer first has to make room for it.
+    if !c.ways[0].stuck { for n in c.early { at = std.num.min(at, n.got.ack_at()) } }
+    for w in c.ways { at = std.num.min(at, std.num.min(std.num.min(w.net.timer(), w.pace_at), if w.stuck { NEVER } else { w.nums.got.ack_at() })) }
     if at == NEVER { .None } else { .Some(at) }
 }
 
@@ -495,7 +529,10 @@ pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { bquic.na
         c.before_until = NEVER
         set_key(mut c.before, .None)
     }
-    if now >= c.keep_alive_at() { c.owe(.Ping) }
+    if now >= c.keep_alive_at() {
+        c.kept_at = now
+        c.owe(.Ping)
+    }
     for w in 0..c.ways.len() {
         if now >= c.ways[w].pace_at { c.ways[w].pace_at = NEVER }
         if now >= c.ways[w].net.timer() {

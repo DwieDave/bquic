@@ -5,7 +5,7 @@ struct Flying { at: u64, bytes: std.bytes.Bytes }
 
 /// What the line does to datagrams, in percent.
 @derive(Copy)
-struct Line { delay: u64 = 5_000_000, loses: u64 = 0, doubles: u64 = 0, shuffles: u64 = 0 }
+struct Line { delay: u64 = 5_000_000, loses: u64 = 0, doubles: u64 = 0, shuffles: u64 = 0, longest: u64 = 65_535 }
 
 /// Two ends, the client first, and what flies to each.
 linear struct Pair {
@@ -42,7 +42,7 @@ fn Pair.part(move p: Pair) needs { bquic.native.Native } {
 
 fn Pair.put(mut p: Pair, to: u64, bytes: std.bytes.Bytes) {
     p.sent += 1
-    if p.dice.below(100) < p.line.loses { return }
+    if p.dice.below(100) < p.line.loses || bytes.len() > p.line.longest { return }
     let late = if p.dice.below(100) < p.line.shuffles { p.dice.below(p.line.delay) } else { 0 }
     p.ways[to].push(Flying { at: p.now + p.line.delay + late, bytes: bytes.clone() })
     if p.dice.below(100) < p.line.doubles { p.ways[to].push(Flying { at: p.now + p.line.delay + p.dice.below(p.line.delay), bytes: bytes.clone() }) }
@@ -166,5 +166,138 @@ test "without a protocol in common both sides learn why" {
         let .Some(why) = p.ends[0].close_info() else { assert false; return }
         assert why.code == 0x178 && !why.is_application
         assert p.ends[0].is_draining() || p.ends[0].is_closed()
+    }
+}
+
+/// Lets `ms` go by, with whatever happens then.
+fn Pair.run(mut p: Pair, ms: u64) needs { bquic.native.Native } fails { Error } {
+    let until = p.now + ms * 1_000_000
+    // Something always happens: at the latest a PING.
+    while p.now < until { let _ = p.step()? }
+}
+
+test "datagrams arrive whole, and none that is too long goes out" {
+    provide { bquic.native.Native } {
+        let config = TransportConfig { enable_datagrams: true, keep_alive_ms: 10 }
+        let p = pair_up(config, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        let most = p.ends[0].max_datagram_size()
+        assert most > 1_100 && most < 1_200
+        let long = std.bytes.Bytes.zeroed(most + 1)
+        assert (try p.ends[0].send_datagram(long.view_of())).is_err()
+        p.ends[0].send_datagram(long.view_of()[0..most])?
+        p.ends[0].send_datagram(b"")?
+        p.ends[0].send_datagram(b"one")?
+        p.run(20)?
+        let (told, lens, got): (u64, Vec<u64>, std.bytes.Bytes) = (0, [], std.bytes.Bytes.new())
+        while p.ends[1].next_event() is .Some(e) { if e == .DatagramReceived { told += 1 } }
+        while p.ends[1].recv_datagram(mut got)? is .Some(n) { lens.push(n) }
+        assert told == 1 && lens == [most, 0, 3]
+    }
+}
+
+test "both ends change their keys again and again while data goes on" {
+    provide { bquic.native.Native } {
+        let config = TransportConfig { keep_alive_ms: 10 }
+        let p = pair_up(config, Line { loses: 5, shuffles: 20, ..Line {} }, 3, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        let id = p.ends[0].open_bidi_stream()?
+        let (back, turns) = (std.bytes.Bytes.new(), [0u64, 0])
+        for k in 0..400u64 {
+            let _ = p.ends[0].stream_write(id, "0123456789", k == 399)?
+            for i in 0..2u64 { if (try p.ends[i].initiate_key_update(p.now)).is_ok() { turns[i] += 1 } }
+            p.run(10)?
+            p.echo()?
+            let _ = p.ends[0].stream_read(id, mut back, 1_000)?
+        }
+        p.run(2_000)?
+        p.echo()?
+        p.run(2_000)?
+        assert p.ends[0].stream_read(id, mut back, 10_000)?.fin && back.len() == 4_000
+        assert turns[0] > 5 && turns[1] > 5
+        assert p.ends[0].phase == p.ends[1].phase
+    }
+}
+
+test "packets grow to what the line takes" {
+    provide { bquic.native.Native } {
+        for (longest, least) in [(1_500u64, 1_452u64), (1_300, 1_280), (1_200, 1_200), (9_000, 8_940)] {
+            let config = TransportConfig { keep_alive_ms: 10, max_udp_payload_size: 8_940 }
+            let p = pair_up(config, Line { longest, ..Line {} }, 1, "echo", "echo")?
+            defer p.part()
+            p.shake_hands()?
+            p.run(3_000)?
+            let size = p.ends[0].ways[0].net.packet_size()
+            assert size >= least && size <= longest
+        }
+    }
+}
+
+test "an end that has lost the connection says so with its token" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        p.run(50) ?? ()
+        let reset = std.bytes.Bytes.zeroed(24)
+        reset.set(0, 0x41)
+        let forged = reset.clone()
+        forged.push_bytes([7u8; 16])
+        p.ends[0].read_packet(forged.view_of(), end_at(0), end_at(1), p.now)?
+        assert !p.ends[0].is_draining()
+        reset.push_bytes(p.ends[1].ways[0].mine[0].token)
+        p.ends[0].read_packet(reset.view_of(), end_at(0), end_at(1), p.now)?
+        assert p.ends[0].is_draining()
+    }
+}
+
+/// Whether no connection comes of a packet with this token.
+fn refused(ctx: ServerTlsCtx, secret: [u8; 32], packet: std.bytes.Bytes, from: u64, now: u64) -> bool needs { bquic.native.Native } {
+    let made = try Connection.server_after_retry(secret, ctx, packet.view_of(), TransportConfig {}, end_at(1), end_at(from), now)
+    if move made is .Ok(c) {
+        c.destroy()
+        return false
+    }
+    true
+}
+
+test "a client comes back after a Retry, and only from where it was" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let (first, retry, secret): (std.bytes.Bytes, std.bytes.Bytes, [u8; 32]) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), [9; 32])
+        assert p.ends[0].write_packet(mut first, p.now)? >= 1_200
+        assert refused(p.ctx, secret, first, 0, p.now)
+        let n = write_retry(secret, first.view_of(), end_at(0), p.now, mut retry)?
+        assert n == retry.len() && n < first.len()
+        p.ends[0].read_packet(retry.view_of(), end_at(0), end_at(1), p.now)?
+        // A second one is not for us.
+        p.ends[0].read_packet(retry.view_of(), end_at(0), end_at(1), p.now)?
+        first.clear()
+        assert p.ends[0].write_packet(mut first, p.now)? >= 1_200
+        assert refused(p.ctx, secret, first, 5, p.now)
+        assert refused(p.ctx, secret, first, 0, p.now + 11_000_000_000)
+        assert refused(p.ctx, [8; 32], first, 0, p.now)
+        let s = Connection.server_after_retry(secret, p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now)?
+        p.ends.push_linear(move s)
+        p.ends[1].read_packet(first.view_of(), end_at(1), end_at(0), p.now)?
+        p.shake_hands()?
+    }
+}
+
+test "a server without our version ends it, anyone else does not" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let (ours, theirs) = (p.ends[0].ways[0].mine[0].cid.to_bytes(), p.ends[0].first_dcid.to_bytes())
+        let packet = std.bytes.Bytes.new()
+        let _ = write_version_negotiation(ours.view_of(), theirs.view_of(), mut packet)?
+        // It names version 1, so it cannot be an answer to us.
+        p.ends[0].read_packet(packet.view_of(), end_at(0), end_at(1), p.now)?
+        packet.set(packet.len() - 1, 9)
+        let r = try p.ends[0].read_packet(packet.view_of(), end_at(0), end_at(1), p.now)
+        assert r.err() == .Some(Error.VersionNegotiation) && p.ends[0].is_closed()
     }
 }
