@@ -109,66 +109,81 @@ Beyond the RFCs, as iroh 1.7.0 puts them on the wire (noq-proto 1.7.0):
 | PATH_ABANDON, PATH_STATUS_BACKUP, PATH_STATUS_AVAILABLE, PATH_NEW_CONNECTION_ID, PATH_RETIRE_CONNECTION_ID, MAX_PATH_ID, PATHS_BLOCKED, PATH_CIDS_BLOCKED | in `0x3e75` to `0x3e7c`; wire takes the order from the draft and checks it against what iroh sends |
 | Address discovery: OBSERVED_ADDRESS for IPv4, IPv6 | `0x9f81a6`, `0x9f81a7` |
 | NAT traversal: ADD_ADDRESS, REACH_OUT, REMOVE_ADDRESS | `0x3d7f90` to `0x3d7f94` |
-| ACK_FREQUENCY, IMMEDIATE_ACK | `0xaf`, `0x1f` |
+| ACK_FREQUENCY, IMMEDIATE_ACK | `0xaf`, `0x1f`: never sent, refused when received |
 | Transport parameters: initial_max_path_id, observed address, NAT traversal, min_ack_delay, grease_quic_bit, max_datagram_frame_size | `0x3e`, `0x9f81a176`, `0x3d7f91120401`, `0xff04de1b`, `0x2ab2`, `0x20` |
 
 An unknown transport parameter is skipped. An unknown frame fails with `Malformed`.
 
-## What bquic needs from bquic.recovery
+## What bquic.recovery offers
 
-Three things: what a path can carry, what was sent in one number space, what was received in one. Initial and Handshake are number spaces of path 0 and share its `Path`. With multipath each path has a `Path`, a `Sent` and a `Received` of its own.
+Settled with its owner on 2026-12-25. `std.u64.MAX` as a time means never, sizes are bytes.
+
+One `Path` for each path. It holds the packet number spaces, round trip, loss, probe timeout, congestion control, pacer, ECN and the search for the packet length. Paths other than 0 use only `.App`. When path 0 migrates, `moved` says so: packet numbers go on, everything measured starts anew.
 
 ```blood
-pub enum Congestion { Cubic, Bbr }
-pub struct Config { congestion, initial_rtt: u64, max_ack_delay: u64, ack_delay_exponent: u64 }
+pub enum Space { Initial, Handshake, App }
+pub enum Congestion { Bbr, Cubic }
+pub enum Ecn { NotEct, Ect0, Ect1, Ce }
+pub struct Range { first: u64, last: u64 }               // both inclusive
+pub struct Counts { ect0: u64, ect1: u64, ce: u64 }
 
-/// Round trip, congestion window and pacing of one path.
-pub struct Path
-pub fn Path.new(config: Config, mtu: u64, now: u64) -> Path
-pub fn Path.budget(mut p: Path, now: u64) -> u64          // bytes that may leave now, by window and pace; 0: wait
-pub fn Path.send_at(p: Path, now: u64) -> u64             // when `budget` is more than 0 again; MAX when only an ACK can free it
-pub fn Path.app_limited(mut p: Path, now: u64)            // there was room and nothing to send
-pub fn Path.set_mtu(mut p: Path, mtu: u64)
-pub fn Path.pto(p: Path, with_ack_delay: bool) -> u64     // without backoff
-pub fn Path.stats(p: Path) -> Stats                       // the numbers of quic's ConnStats
+// Receiving: one for each space of each path
+pub fn Received.new(max_ack_delay: u64) -> Received
+pub fn Received.on_packet(mut r, pn: u64, eliciting: bool, ecn: Ecn, now: u64) -> bool   // after decryption; false: seen before or too old
+pub fn Received.ack_at(r) -> u64                         // when an ACK is owed
+pub fn Received.ranges(r) -> [Range]                     // largest first, at most 64
+pub fn Received.largest(r) -> Option<u64>
+pub fn Received.delay(r, now: u64) -> u64
+pub fn Received.counts(r) -> Option<Counts>
+pub fn Received.on_ack_sent(mut r, now: u64)
+pub fn Received.forget(mut r, up_to: u64)                // the peer has our ACK up to there
 
-/// What was sent in one number space and is not yet acknowledged. T is what the connection has to know to send it again.
-pub struct Sent<T>
-pub fn Sent.new<T>() -> Sent<T>
-pub fn Sent.next_pn(s: Sent<T>) -> u64
-pub fn Sent.largest_acked(s: Sent<T>) -> Option<u64>
-pub fn Sent.on_sent(mut s: Sent<T>, mut p: Path, size: u64, eliciting: bool, probe: bool, move what: T, now: u64)
-pub fn Sent.on_ack(mut s: Sent<T>, mut p: Path, ranges: [u64], delay: u64, now: u64, mut acked: Vec<T>, mut lost: Vec<T>) fails { Error }
-    // fails when a number is acknowledged that was never sent
-pub fn Sent.timer(s: Sent<T>, p: Path) -> u64             // the earlier of loss time and probe timeout; MAX for none
-pub fn Sent.on_timer(mut s: Sent<T>, mut p: Path, now: u64, mut lost: Vec<T>) -> u64   // how many probes to send now
-pub fn Sent.drop_all(mut s: Sent<T>, mut p: Path, mut left: Vec<T>)     // keys discarded, or path abandoned
-
-/// What was received in one number space.
-pub struct Received
-pub fn Received.on_packet(mut r: Received, pn: u64, eliciting: bool, now: u64) -> bool     // false: seen before
-pub fn Received.ack_at(r: Received) -> u64                // when an ACK has to be sent; MAX for none
-pub fn Received.ranges(r: Received, mut out: Vec<u64>)    // high, low, ... from the largest down
-pub fn Received.delay(r: Received, now: u64) -> u64
-pub fn Received.ack_sent(mut r: Received)
-pub fn Received.forget_below(mut r: Received, pn: u64)    // the peer knows that we have these
+// Sending
+pub struct Config { client: bool, congestion: Congestion, packet: u64, packet_most: u64, seed: u64 }
+pub fn Path.new(config: Config, now: u64) -> Path
+pub enum How { Bulk, Urgent, Probe }
+pub enum Verdict { Now, At(u64), Full }                  // Full: only an ACK helps
+pub fn Path.may_send(p, bytes: u64, how: How, now: u64) -> Verdict
+    // not asked for packets of only ACK, PADDING or CONNECTION_CLOSE
+pub struct Packet { pn: u64, bytes: u64, eliciting: bool, in_flight: bool, mtu_probe: bool }
+pub fn Path.on_sent(mut p, space: Space, packet: Packet, now: u64)
+    // numbers only rise; one left out is remembered, and an ACK for it is a Violation
+pub fn Path.on_ack(mut p, space: Space, ranges: [Range], delay: u64, ecn: Option<Counts>, now: u64, mut news: News) fails { Violation }
+pub fn Path.timer(p) -> u64
+pub fn Path.on_timer(mut p, now: u64, mut news: News)
+pub struct News { space: Space, acked: Vec<u64>, lost: Vec<u64>, probe: Option<Space>, persistent: bool }
+pub fn Path.idle(mut p, now: u64)                        // there was room and nothing to send
+pub fn Path.discard(mut p, space: Space, now: u64)
+pub fn Path.confirmed(mut p)
+pub fn Path.peer_validated(mut p)
+pub fn Path.peer_ack_delay(mut p, max: u64)
+pub fn Path.amplification_blocked(mut p, blocked: bool, now: u64)
+pub fn Path.moved(mut p, now: u64)
+pub fn Path.pto(p) -> u64                                // without backoff
+pub fn Path.packet_size(p) -> u64
+pub fn Path.packet_probe(p, now: u64) -> Option<u64>     // send one this long, padded, `mtu_probe: true`
+pub fn Path.peer_max_payload(mut p, bytes: u64)
+pub fn Path.ecn(p) -> Ecn                                // what to mark packets with
+pub fn Path.stats(p) -> Stats
+pub fn ack_delay_ns(raw: u64, exponent: u64) -> u64      // saturates: `raw` is the peer's
 ```
 
-- `probe` marks a packet that looks for a longer packet length. Its loss is no sign of congestion.
-- `T` is small and Copy in `bquic`: a stream's id, offset, length and FIN, and a mark for control frames.
-- Retransmission is `bquic`'s: `recovery` hands back what was lost, never a packet.
-- Time runs in the connection: it takes the least of all `timer`, `ack_at`, `send_at` and its own (idle, close, path validation, key discard).
+- `bquic` keeps what each packet number carried, clears `News` before each call and sends again what was lost. A number can be in `lost` and in `acked` later: it was only late.
+- `Violation` closes the connection with PROTOCOL_VIOLATION.
+- After `news.probe` one or two eliciting packets go out in that space with `How.Probe`, PING if there is nothing else.
+- **A key beside a stream.** Bulk stops a little before the window and the pacer do; the last piece is for `How.Urgent`. A stream is urgent when all it has waiting fits in one packet and another one has more. When `.Bulk` is not `Now`, a packet holds only urgent streams and is not filled up. `bquic` does the same with the connection's flow control: bulk leaves the last 16 KiB of MAX_DATA to urgent streams.
+- We do not send min_ack_delay, so a peer never sends ACK_FREQUENCY, and nothing here is about it.
 
 ## Who decides what else
 
 | Question | Owner |
 |---|---|
-| Anti-amplification, path validation, packet length search, ECN | `bquic` |
+| Anti-amplification, path validation | `bquic` |
 | Which key phase a packet has, when old keys go | `bquic`; making and using them: `wire` |
 | AEAD limits (RFC 9001, 6.6) | `wire` names the numbers, `bquic` counts |
-| Persistent congestion, spurious loss, pacing, slow start | `recovery` |
-| ACK frequency | `recovery` decides when, `bquic` passes on the peer's wish |
+| Persistent congestion, spurious loss, pacing, slow start, packet length search, ECN validation | `recovery` |
+| Reading and setting the ECN bits of a UDP packet | `bquic` |
 
 ## Settling it
 
-Answer with what you offer, where it differs and why. Until this line is replaced by a date, shapes are proposals; build what does not depend on the open ones first.
+`bquic.recovery`: settled. `bquic.wire`: proposed, open until its owner has answered.
