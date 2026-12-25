@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tests bquic against ngtcp2, or times both: tools/interop/run.sh QUIC [speed [ours|theirs]]
+# Tests bquic against ngtcp2, or times both: tools/interop/run.sh QUIC [speed [ours|theirs [LENGTH]]]
 # QUIC is the folder of blood-iroh's package `quic`, which wraps ngtcp2 and has nearly the same functions. It is not
 # published on its own, so nothing in the workspace may depend on it. This puts one together that does, and removes it.
 set -eu
