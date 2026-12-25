@@ -1,14 +1,21 @@
 /// Packets that come in.
 namespace bquic
 
-/// Takes one UDP datagram. Packets that are not for this connection, or that somebody else made, change nothing. Fails when
-/// the peer broke the protocol: then the next packet we write tells it so.
+/// `read_marked` for a datagram of which nobody knows the ECN mark.
 pub fn Connection.read_packet(mut c: Connection, pkt: [u8], local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64) needs { bquic.native.Native } fails { Error } {
+    c.read_marked(pkt, .NotEct, local_addr, remote_addr, now_ns)?
+}
+
+/// Takes one UDP datagram and the ECN mark it came with, as `Burst.ecn` gives it. Packets that are not for this connection, or
+/// that somebody else made, change nothing. Fails when the peer broke the protocol: then the next packet we write tells it so.
+pub fn Connection.read_marked(mut c: Connection, pkt: [u8], ecn: bquic.recovery.Ecn, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64) needs { bquic.native.Native } fails { Error } {
     let now = std.num.max(c.clock, now_ns)
     c.clock = now
     if c.life == .Closed || c.life == .Draining { return }
     c.pkt_recv += 1
     c.bytes_recv += pkt.len()
+    // note: a packet that waits for its keys gets the mark of the one that brings them. A sender marks all or none.
+    c.mark = ecn
     c.here = local_addr
     c.there = remote_addr
     if c.life == .Closing {
@@ -227,7 +234,7 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
         // Than questions whether we are there.
         if !f.is_probing() { more = true }
     }
-    let fresh = if l == APP { c.ways[w].nums.got.on_packet(pn, eliciting, .NotEct, now) } else { c.early[l].got.on_packet(pn, eliciting, .NotEct, now) }
+    let fresh = if l == APP { c.ways[w].nums.got.on_packet(pn, eliciting, c.mark, now) } else { c.early[l].got.on_packet(pn, eliciting, c.mark, now) }
     if !fresh { return }
     c.heard_at = now
     c.asked_at = NEVER
@@ -302,7 +309,8 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.F
         },
         .NewConnectionId { path, seq, retire_prior_to, cid, reset_token } => if c.named(path)? is .Some(i) { c.take_new_id(i, Theirs { seq, cid, token: .Some(reset_token) }, retire_prior_to)? },
         .RetireConnectionId { path, seq } => if c.named(path)? is .Some(i) { c.take_retired(i, seq, dcid)? },
-        .PathChallenge { data } => if c.there == c.ways[w].remote { c.ways[w].answer = .Some(data) } else { c.on_stray(w, data, whole) },
+        // Answered from where it came to, or whoever asks cannot tell what was reached.
+        .PathChallenge { data } => if c.there == c.ways[w].remote && c.here == c.ways[w].local { c.ways[w].answer = .Some(data) } else { c.on_stray(w, data, whole) },
         .PathResponse { data } => c.on_answer(data, now),
         .PathAbandon { path, code } => c.on_abandon(path, code, now)?,
         .PathStatusBackup { path, seq } => c.on_status(path, true, seq)?,
@@ -435,9 +443,9 @@ priv fn Connection.on_acked(mut c: Connection, l: u64, item: Item) {
 
 fn Connection.on_lost(mut c: Connection, l: u64, item: Item) {
     match item {
-        .Stream { .. } | .Reset { .. } | .StopSending { .. } | .MaxData | .MaxStreamData { .. } | .MaxStreams { .. } => c.streams.on_lost(item),
+        .Stream { .. } | .Reset { .. } | .StopSending { .. } | .MaxData | .MaxStreamData { .. } | .MaxStreams { .. } | .DataBlocked | .StreamDataBlocked { .. } | .StreamsBlocked { .. } => c.streams.on_lost(item),
         .Crypto { at, len } => c.crypto[l].out.on_lost(at, len, false),
-        .NewId { .. } | .RetireId { .. } | .HandshakeDone | .Abandon { .. } | .Status { .. } | .MaxPathId | .Address { .. } | .NoAddress { .. } | .ReachOut { .. } => c.owe(item),
+        .NewId { .. } | .RetireId { .. } | .HandshakeDone | .Abandon { .. } | .Status { .. } | .MaxPathId | .PathsBlocked { .. } | .PathIdsBlocked { .. } | .Address { .. } | .NoAddress { .. } | .ReachOut { .. } => c.owe(item),
         .Observed { path } => if c.at_path(path) is .Some(w) { c.ways[w].tell = c.tells() },
         .Ack { .. } | .Ping => {},
     }

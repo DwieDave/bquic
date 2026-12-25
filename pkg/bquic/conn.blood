@@ -193,6 +193,11 @@ pub linear struct Connection {
     there: std.sys.SocketAddr,
     sent_from: std.sys.SocketAddr,
     sent_to: std.sys.SocketAddr,
+    /// And their ECN marks.
+    mark: bquic.recovery.Ecn,
+    sent_mark: bquic.recovery.Ecn,
+    /// What we said last about the limit that keeps us from opening a path.
+    path_wish: Option<Item>,
     /// The id that the client made up for the server.
     first_dcid: bquic.wire.ConnectionId,
     /// The server named its own.
@@ -305,7 +310,7 @@ priv fn begin(
         handshake: Guard.new(), app: Guard.new(), after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
         crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: []
         ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], strays: std.VecDeque.new(), nat: Nat.new(), observed: 0
-        here: local, there: remote, sent_from: local, sent_to: remote, first_dcid, met: !client, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
+        here: local, there: remote, sent_from: local, sent_to: remote, mark: .NotEct, sent_mark: .NotEct, path_wish: .None, first_dcid, met: !client, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
         streams: Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window), owed: []
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false
         heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0

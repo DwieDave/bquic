@@ -244,3 +244,27 @@ test "both ends find a direct path through their routers" {
         }
     }
 }
+
+test "a client that gets no path says once what keeps it" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        // The server allows two at once, the client itself four.
+        p.config.max_paths = 2
+        p.run(500)?
+        let ids = std.mem.replace(mut p.ends[0].ways[1].theirs, [])
+        let wish: Item = .PathIdsBlocked { path: 1 }
+        assert (try p.ends[0].open_path(end_at(2), end_at(1), false, p.now)).is_err() && p.ends[0].owed == [wish]
+        p.run(100)?
+        assert (try p.ends[0].open_path(end_at(2), end_at(1), false, p.now)).is_err() && p.ends[0].owed.is_empty()
+        p.ends[0].ways[1].theirs = move ids
+        assert p.ends[0].open_path(end_at(2), end_at(1), false, p.now)? == 1
+        p.run(500)?
+        let more: Item = .PathsBlocked { max: 1 }
+        assert (try p.ends[0].open_path(end_at(3), end_at(1), false, p.now)).is_err() && p.ends[0].owed == [more]
+        p.run(100)?
+        assert (try p.ends[0].open_path(end_at(3), end_at(1), false, p.now)).is_err() && p.ends[0].owed.is_empty()
+        // The server takes both frames as nothing to worry about.
+        assert p.talks(1_000)? && p.ends[1].paths().len() == 2
+    }
+}

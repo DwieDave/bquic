@@ -1,11 +1,11 @@
 namespace bquic
 
 /// A datagram on its way.
-struct Flying { at: u64, bytes: std.bytes.Bytes }
+struct Flying { at: u64, bytes: std.bytes.Bytes, mark: bquic.recovery.Ecn }
 
-/// What the line does to datagrams, in percent.
+/// What the line does to datagrams, in percent. `marks`: it leaves ECN marks as they are, and doesn't wipe them.
 @derive(Copy)
-struct Line { delay: u64 = 5_000_000, loses: u64 = 0, doubles: u64 = 0, shuffles: u64 = 0, longest: u64 = 65_535 }
+struct Line { delay: u64 = 5_000_000, loses: u64 = 0, doubles: u64 = 0, shuffles: u64 = 0, longest: u64 = 65_535, marks: bool = false }
 
 /// Two ends, the client first, and what flies to each.
 linear struct Pair {
@@ -17,6 +17,8 @@ linear struct Pair {
     dice: Dice,
     line: Line,
     sent: u64,
+    /// Of the datagram that `land` gave last.
+    mark: bquic.recovery.Ecn,
 }
 
 fn end_at(i: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((i + 1).to_u16()) }
@@ -31,7 +33,7 @@ fn pair_up(config: TransportConfig, line: Line, seed: u64, asks: str, offers: st
     let first = Connection.client_with_tls(client, "", config, end_at(0), end_at(1), 1_000)?
     let ends: Vec<Connection> = Vec.new_linear()
     ends.push_linear(move first)
-    Pair { ends: move ends, ctx: move ctx, config: config.clone(), ways: [[], []], now: 1_000, dice: Dice { state: seed }, line, sent: 0 }
+    Pair { ends: move ends, ctx: move ctx, config: config.clone(), ways: [[], []], now: 1_000, dice: Dice { state: seed }, line, sent: 0, mark: .NotEct }
 }
 
 fn Pair.part(move p: Pair) needs { bquic.native.Native } {
@@ -44,8 +46,9 @@ fn Pair.put(mut p: Pair, to: u64, bytes: std.bytes.Bytes) {
     p.sent += 1
     if p.dice.below(100) < p.line.loses || bytes.len() > p.line.longest { return }
     let late = if p.dice.below(100) < p.line.shuffles { p.dice.below(p.line.delay) } else { 0 }
-    p.ways[to].push(Flying { at: p.now + p.line.delay + late, bytes: bytes.clone() })
-    if p.dice.below(100) < p.line.doubles { p.ways[to].push(Flying { at: p.now + p.line.delay + p.dice.below(p.line.delay), bytes: bytes.clone() }) }
+    let mark = if p.line.marks { p.ends[1 - to].sent_mark } else { bquic.recovery.Ecn.NotEct }
+    p.ways[to].push(Flying { at: p.now + p.line.delay + late, bytes: bytes.clone(), mark })
+    if p.dice.below(100) < p.line.doubles { p.ways[to].push(Flying { at: p.now + p.line.delay + p.dice.below(p.line.delay), bytes: bytes.clone(), mark }) }
 }
 
 /// Takes from what flies to `i` the first that has arrived.
@@ -58,7 +61,8 @@ fn Pair.land(mut p: Pair, i: u64) -> Option<std.bytes.Bytes> {
         }
     }
     if at == std.u64.MAX { return .None }
-    let f = p.ways[i].remove(first) ?? Flying { at: 0, bytes: std.bytes.Bytes.new() }
+    let f = p.ways[i].remove(first) ?? Flying { at: 0, bytes: std.bytes.Bytes.new(), mark: .NotEct }
+    p.mark = f.mark
     .Some(f.bytes.clone())
 }
 
@@ -84,7 +88,7 @@ fn Pair.step(mut p: Pair) -> bool needs { bquic.native.Native } fails { Error } 
                 let .Ok(s) = move made else { continue }
                 p.ends.push_linear(move s)
             }
-            p.ends[i].read_packet(d.view_of(), end_at(i), end_at(1 - i), p.now)?
+            p.ends[i].read_marked(d.view_of(), p.mark, end_at(i), end_at(1 - i), p.now)?
         }
     }
     for i in 0..p.ends.len_linear() { p.ends[i].handle_expiry(p.now)? }
@@ -299,5 +303,26 @@ test "a server without our version ends it, anyone else does not" {
         packet.set(packet.len() - 1, 9)
         let r = try p.ends[0].read_packet(packet.view_of(), end_at(0), end_at(1), p.now)
         assert r.err() == .Some(Error.VersionNegotiation) && p.ends[0].is_closed()
+    }
+}
+
+test "ECN marks are used where the line leaves them, and given up where it wipes them" {
+    provide { bquic.native.Native } {
+        for marks in [true, false] {
+            let p = pair_up(TransportConfig { keep_alive_ms: 200 }, Line { marks }, 1, "echo", "echo")?
+            defer p.part()
+            p.shake_hands()?
+            let id = p.ends[0].open_bidi_stream()?
+            let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(100_000).view_of(), true)?
+            while p.now < 1_000_000_000 {
+                let _ = p.step()?
+                p.echo()?
+            }
+            for i in 0..2u64 {
+                let got = p.ends[i].ways[0].nums.got.counts() ?? bquic.recovery.Counts {}
+                assert got.ce == 0 && got.ect1 == 0 && (got.ect0 > 10) == marks
+                assert p.ends[i].ways[0].net.ecn() == (if marks { bquic.recovery.Ecn.Ect0 } else { bquic.recovery.Ecn.NotEct })
+            }
+        }
     }
 }

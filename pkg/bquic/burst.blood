@@ -11,7 +11,7 @@ priv const SLOT: u64 = 9_216
 /// What a socket's buffers in the system should hold.
 priv const SOCKET_BYTES: u32 = 4_194_304
 
-const NOWHERE: bquic.native.Addr = bquic.native.Addr { ip: [0; 16], scope_id: 0, port: 0, family: 0, pad: 0 }
+const NOWHERE: bquic.native.Addr = bquic.native.Addr { ip: [0; 16], scope_id: 0, port: 0, family: 0, ecn: 0 }
 
 fn addr_of_raw(r: bquic.native.Addr) -> Option<std.sys.SocketAddr> {
     match r.family {
@@ -27,7 +27,7 @@ fn raw_addr_of(addr: std.sys.SocketAddr) -> bquic.native.Addr {
             let o = ip.octets()
             bquic.native.Addr { ip: [o[0], o[1], o[2], o[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port, family: 4, ..NOWHERE }
         },
-        .V6 { ip, port, scope_id } => bquic.native.Addr { ip: ip.octets(), scope_id, port, family: 6, pad: 0 },
+        .V6 { ip, port, scope_id } => bquic.native.Addr { ip: ip.octets(), scope_id, port, family: 6, ecn: 0 },
     }
 }
 
@@ -74,6 +74,26 @@ pub fn Burst.packet(b: Burst, i: u64) -> [u8] from { b } { b.bytes.view_of()[b.s
 /// Where packet `i` comes from or goes to.
 pub fn Burst.addr(b: Burst, i: u64) -> Option<std.sys.SocketAddr> { addr_of_raw(b.addrs[i]) }
 
+/// The ECN mark that packet `i` came with, for `Connection.read_marked`.
+pub fn Burst.ecn(b: Burst, i: u64) -> bquic.recovery.Ecn {
+    match b.addrs[i].ecn {
+        1 => .Ect1,
+        2 => .Ect0,
+        3 => .Ce,
+        _ => .NotEct,
+    }
+}
+
+/// As the system wants it.
+fn ecn_bits(e: bquic.recovery.Ecn) -> u8 {
+    match e {
+        .NotEct => 0,
+        .Ect1 => 1,
+        .Ect0 => 2,
+        .Ce => 3,
+    }
+}
+
 /// How many packets from `i` on go to the same address and could be cut out of one piece again: all as long as
 /// the first, only the last may be shorter.
 pub fn Burst.alike(b: Burst, i: u64) -> u64 {
@@ -90,6 +110,12 @@ pub fn Burst.piece(b: Burst, i: u64, n: u64) -> [u8] from { b } { b.bytes.view_o
 pub fn tune(fd: std.os.Fd) needs { bquic.native.Native } {
     bquic.native.Native.whole_udp_fd(fd.borrow().raw_fd())
     let _ = bquic.native.Native.tune_udp_fd(fd.borrow().raw_fd(), SOCKET_BYTES)
+}
+
+/// Who is at the other end of a TCP connection. `std.sys.Net` does not say.
+pub fn peer_of(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { bquic.native.Native } {
+    let raw = NOWHERE
+    if bquic.native.Native.peer_of_fd(fd.borrow().raw_fd(), mut raw) == 0 { addr_of_raw(raw) } else { .None }
 }
 
 /// Fills `b` with what the UDP socket `fd` has, without waiting. `fd` has to be the system's own:
@@ -134,7 +160,7 @@ pub fn beside(fd: std.os.Fd, to: std.sys.SocketAddr) -> Option<std.os.Fd> needs 
 
 /// Like `send`, over a socket from `beside`. False when that takes no more packets.
 pub fn Burst.send_on(b: Burst, fd: std.os.Fd, i: u64, n: u64) -> bool needs { bquic.native.Native } {
-    let nobody = NOWHERE
+    let nobody = bquic.native.Addr { ecn: b.addrs[i].ecn, ..NOWHERE }
     let (at, end) = (i, i + n)
     while at < end {
         let sent = std.ffi.CSize.from_u64(0)

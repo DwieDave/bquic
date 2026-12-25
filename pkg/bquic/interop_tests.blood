@@ -37,7 +37,7 @@ fn said(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str) -> str
 fn take_from(mut c: Connection, fd: std.os.Fd, mut b: Burst) -> bool needs { bquic.native.Native, std.sys.Clock, std.sys.Net } fails { Error, std.sys.IoError } {
     b.receive(fd)?
     let here = place(fd)?
-    for i in 0..b.len() { if b.addr(i) is .Some(from) { c.read_packet(b.packet(i), here, from, std.sys.Clock.now())? } }
+    for i in 0..b.len() { if b.addr(i) is .Some(from) { c.read_marked(b.packet(i), b.ecn(i), here, from, std.sys.Clock.now())? } }
     b.len() > 0
 }
 
@@ -199,5 +199,111 @@ test "our connection goes on over another path to iroh" {
             while (try c.initiate_key_update(std.sys.Clock.now())).is_err() && std.sys.Clock.now() < until { pump(mut c, fd, other, mut b)? }
             assert std.sys.Clock.now() < until && answers(mut c, fd, other, mut b, "with new keys", mut told)?
         }
+    }
+}
+
+/// Sends what `fd` takes from `far` on to `near`, and the other way: a relay between the two.
+fn pass_on(fd: std.os.Fd, near: std.sys.SocketAddr, far: std.sys.SocketAddr, mut b: Burst) needs { bquic.native.Native, std.sys.Net } fails { Error, std.sys.IoError } {
+    b.receive(fd)?
+    for i in 0..b.len() {
+        if b.addr(i) is .Some(from) { let _ = std.sys.Net.send_to(fd, if from == far { near } else { far }, b.packet(i))? }
+    }
+}
+
+test "from a relay we find the direct path to iroh" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        let child = start(path, ["serve"])?
+        defer child.abort()
+        let seen = std.bytes.Bytes.new()
+        let id: [u8; 32] = [0; 32]
+        let _ = std.enc.hex_decode(said(mut child, mut seen, "id")?, mut id)?
+        let far = std.sys.SocketAddr.parse(said(mut child, mut seen, "addr")?)?
+        let fd = udp()?
+        defer close(move fd)
+        let relay = udp()?
+        defer close(move relay)
+        let (near, between) = (place(fd)?, place(relay)?)
+        let ctx = ClientTlsCtx.with_raw_key(raw_key(1, "interop/1"), id)?
+        defer ctx.close()
+        // All it knows of iroh is the relay.
+        let c = Connection.client_with_tls(ctx, "", TransportConfig { max_paths: 8, max_peer_addresses: 32 }, near, between, std.sys.Clock.now())?
+        defer c.destroy()
+        let (b, told, until) = (Burst.new(), Vec.new<Event>(), std.sys.Clock.now() + 10_000_000_000)
+        while !c.peer_addresses().contains(far) && std.sys.Clock.now() < until {
+            pump(mut c, fd, fd, mut b)?
+            pass_on(relay, near, far, mut b)?
+        }
+        assert c.peer_addresses().contains(far) && c.paths().len() == 1
+        c.add_address(near)?
+        c.reach_out(std.sys.Clock.now())?
+        while !told.contains(.PathOpened { id: 1 }) && std.sys.Clock.now() < until {
+            pump(mut c, fd, fd, mut b)?
+            pass_on(relay, near, far, mut b)?
+            while c.next_event() is .Some(e) { told.push(e) }
+        }
+        assert told.contains(.PathOpened { id: 1 })
+        c.set_path_backup(1, false)?
+        c.close_path(0, PATH_NOT_WANTED, std.sys.Clock.now())?
+        // From here on the relay carries nothing.
+        assert answers(mut c, fd, fd, mut b, "without the relay", mut told)?
+        assert c.paths().len() == 1 && c.paths()[0].remote == far
+    }
+}
+
+test "iroh opens a direct path to us" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        // iroh is told of the first only.
+        let fd = udp()?
+        defer close(move fd)
+        let other = udp()?
+        defer close(move other)
+        let (here, direct) = (place(fd)?, place(other)?)
+        let ctx = ServerTlsCtx.with_raw_key(raw_key(2, "interop/1"))?
+        defer ctx.close()
+        let id = std.enc.hex_str(std.crypto.ed25519_public([2; 32]))
+        let child = start(path, ["connect", move id, "--addr", here.text()])?
+        defer child.abort()
+        let (seen, b, told) = (std.bytes.Bytes.new(), Burst.new(), Vec.new<Event>())
+        let until = std.sys.Clock.now() + 10_000_000_000
+        let lines: Vec<Connection> = Vec.new_linear()
+        defer std.Vec.drain_with(move lines) { move c => c.destroy() }
+        while lines.len_linear() == 0 && std.sys.Clock.now() < until {
+            b.receive(fd)?
+            for i in 0..b.len() {
+                let .Some(from) = b.addr(i) else { continue }
+                if lines.len_linear() == 0 {
+                    let made = Connection.server_with_tls(ctx, b.packet(i), TransportConfig { max_paths: 8, max_peer_addresses: 32 }, here, from, std.sys.Clock.now())?
+                    lines.push_linear(move made)
+                }
+                lines[0].read_packet(b.packet(i), here, from, std.sys.Clock.now())?
+            }
+        }
+        assert lines.len_linear() == 1
+        while !lines[0].is_handshake_completed() && std.sys.Clock.now() < until { pump(mut lines[0], fd, other, mut b)? }
+        lines[0].add_address(direct)?
+        // It gets its echo, after which it goes, only once the path is there.
+        let waiting: Vec<bquic.wire.StreamId> = []
+        while !lines[0].is_draining() && std.sys.Clock.now() < until {
+            pump(mut lines[0], fd, other, mut b)?
+            while lines[0].next_event() is .Some(e) {
+                if e is .StreamReadable { id: stream, .. } { waiting.push(stream) }
+                told.push(e)
+            }
+            if !told.contains(.PathOpened { id: 1 }) { continue }
+            if !waiting.is_empty() { assert [p.local for p in lines[0].paths() if p.id == 1 && p.proven] == [direct] }
+            for stream in std.mem.take(mut waiting) {
+                let got = std.bytes.Bytes.new()
+                let r = lines[0].stream_read(stream, mut got, 1_000)?
+                let _ = lines[0].stream_write(stream, got.view_of(), r.fin)?
+            }
+        }
+        assert told.contains(.PathOpened { id: 1 })
+        assert said(mut child, mut seen, "echo")? == "hello from rust"
     }
 }

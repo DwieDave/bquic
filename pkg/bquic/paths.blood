@@ -459,6 +459,16 @@ pub fn Connection.open_path(mut c: Connection, local: std.sys.SocketAddr, remote
         if backup { c.set_path_backup(id, true)? }
         return id
     }
+    // The peer hears once of each limit, however often the application tries.
+    for w in c.ways {
+        if w.stage != .Spare { continue }
+        let wish: Item = if w.id > c.paths_theirs { .PathsBlocked { max: c.paths_theirs } } else { .PathIdsBlocked { path: w.id } }
+        if c.path_wish != .Some(wish) {
+            c.path_wish = .Some(wish)
+            c.owe(wish)
+        }
+        break
+    }
     fail .WouldBlock
 }
 

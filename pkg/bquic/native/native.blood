@@ -9,7 +9,8 @@ pub struct Addr {
     pub scope_id: u32
     pub port: u16
     pub family: u8
-    pub pad: u8
+    /// The ECN bits of a packet from there, or for it.
+    pub ecn: u8
 }
 
 pub shareable extern service Native {
