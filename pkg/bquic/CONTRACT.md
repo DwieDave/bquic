@@ -54,7 +54,9 @@ New, for address discovery: `send_observed` and `take_observed`, each on its own
 
 New, for ECN: `Burst.ecn(i)` gives the mark a packet came with, and `Connection.read_marked(packet, ecn, local, remote, now)` takes it. `write_burst` marks what goes out and `Burst.send` puts it on the wire. `read_packet` is `read_marked` without a mark: then the peer hears of none and stops marking, and nothing else changes.
 
-New, for a server that has lost its connections: with `TransportConfig.reset_key` set, `write_stateless_reset(key, packet, mut out)` answers a packet that belongs to no connection, and the peer ends its side at once. How many such answers go out is the caller's to limit.
+New, for a server that has lost its connections: with `TransportConfig.reset_key` set, `Resets.new(key, per_second, now)` and `.answer(packet, mut out, now)` answer a packet that belongs to no connection, and the peer ends its side at once. Keep one for each socket: it gives no more than `per_second` answers, whoever asks.
+
+New, for flow control: `max_connection_window` lets the room for all streams together grow from `initial_max_data`, as `max_stream_window` does for one. Off unless set.
 
 `initiate_key_update` fails until the peer has acknowledged something under the present keys and the old ones are gone, three PTOs after a change, also after one of the peer's (RFC 9001, 6.5).
 

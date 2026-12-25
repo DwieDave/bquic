@@ -48,7 +48,7 @@ test "all of a stream arrives over a line that loses, repeats and mixes up" {
             }
         }
         assert got.view_of() == text.view_of() && reached == text.len()
-        assert r.window > 8_000 && r.window <= 32_000
+        assert r.window.size > 8_000 && r.window.size <= 32_000
         assert s.piece(1_000, 1_000) == .None && s.held() == 0
     }
 }
@@ -102,4 +102,11 @@ test "an end without bytes goes out, and again when it is lost" {
     s.on_sent(p)
     s.on_acked(0, 0, true)
     assert s.is_done() && s.piece(0, 0) == .None
+}
+
+test "new room is told after a sixteenth, and in small windows after an eighth" {
+    for (size, step) in [(1_600_000u64, 100_000u64), (40_000, 4_096), (800, 100)] {
+        let w = Window.new(size, 0, 0)
+        assert w.next(step - 1, size, 1, 1) == .None && w.next(step, size, 1, 1) == .Some(size + step)
+    }
 }

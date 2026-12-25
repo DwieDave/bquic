@@ -51,6 +51,8 @@ pub struct TransportConfig {
     /// within two round trips, so only while it is read. What a stream may hold to send grows as far. Up to the start:
     /// never.
     pub max_stream_window: u64 = 0,
+    /// The same for all streams together, which start with `initial_max_data`. This is the most that a peer can make us hold.
+    pub max_connection_window: u64 = 0,
     /// How many paths the connection may have at once (draft-ietf-quic-multipath). Up to 1: no multipath.
     pub max_paths: u64 = 0,
     /// A path on which nothing came for so long is given up, unless it is the last. 0: never.
@@ -64,7 +66,7 @@ pub struct TransportConfig {
     pub send_observed: bool = false,
     /// Wants to know from the peer.
     pub take_observed: bool = false,
-    /// With it `write_stateless_reset` can end this connection at the peer after we have forgotten it. Whoever knows the
+    /// With it `Resets` can end this connection at the peer after we have forgotten it. Whoever knows the
     /// key can end it too, so it is a secret, and one that stays the same over restarts. None: no reset is possible.
     pub reset_key: Option<[u8; 32]> = .None,
 }

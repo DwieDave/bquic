@@ -257,7 +257,7 @@ priv fn check_config(c: TransportConfig) fails { Error } {
     if c.max_udp_payload_size < 1_200 || c.max_udp_payload_size > 65_527 { fail .InvalidConfig { detail: "max_udp_payload_size has to be from 1200 to 65527" } }
     let most = bquic.wire.MAX_VARINT
     if c.initial_max_data > most || c.initial_max_stream_data_bidi_local > most || c.initial_max_stream_data_bidi_remote > most || c.initial_max_stream_data_uni > most
-        || c.max_stream_window > most || c.initial_max_streams_bidi > bquic.wire.MAX_STREAMS || c.initial_max_streams_uni > bquic.wire.MAX_STREAMS
+        || c.max_stream_window > most || c.max_connection_window > most || c.initial_max_streams_bidi > bquic.wire.MAX_STREAMS || c.initial_max_streams_uni > bquic.wire.MAX_STREAMS
         || c.max_idle_timeout_ms > most || c.max_datagram_frame_size > most || c.max_paths > 256 || c.max_peer_addresses > 255 {
         fail .InvalidConfig { detail: "a limit that QUIC cannot say" }
     }
@@ -317,7 +317,7 @@ priv fn begin(
         crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: []
         ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], strays: std.VecDeque.new(), nat: Nat.new(), observed: 0
         here: local, there: remote, sent_from: local, sent_to: remote, mark: .NotEct, sent_mark: .NotEct, path_wish: .None, first_dcid, met: !client, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
-        streams: Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window), owed: []
+        streams: Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window, config.max_connection_window, now), owed: []
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false
         heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
         wide: false, plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), scraps: move scraps, notes: move notes
@@ -691,7 +691,7 @@ pub fn Connection.stream_reset(mut c: Connection, id: bquic.wire.StreamId, app_e
 
 pub fn Connection.stream_stop_sending(mut c: Connection, id: bquic.wire.StreamId, app_error_code: u64) fails { Error } {
     if app_error_code > bquic.wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
-    c.streams.stop(id, app_error_code)?
+    c.streams.stop(id, app_error_code, c.clock)?
 }
 
 pub fn Connection.stream_state(c: Connection, id: bquic.wire.StreamId) -> StreamState fails { Error } { c.streams.state(id)? }

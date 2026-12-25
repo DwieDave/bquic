@@ -1,0 +1,91 @@
+/// What a stream puts on the wire, counted: on a line with a rate and a queue, in simulated time.
+namespace bquic
+
+/// `rate`: bytes in a second. `queue`: how long a packet may wait, in ns; what would wait longer is dropped.
+struct Rated { rate: u64, queue: u64, delay: u64, free_at: [u64; 2], air: [std.VecDeque<Flying>; 2] }
+
+@derive(Copy, Show)
+struct Counted {
+    /// Bytes that the server's app has read, and in how many ns after the first second.
+    read: u64,
+    span: u64,
+    packets: u64,
+    bytes: u64,
+    /// Packets that say that the stream is at its limit, and how many limits it was told.
+    blocked: u64,
+    limits: u64,
+}
+
+fn Counted.rate(c: Counted) -> u64 { c.read * 1_000_000_000 / c.span }
+
+fn Rated.put(mut l: Rated, to: u64, bytes: std.bytes.Bytes, now: u64) {
+    let from = std.num.max(l.free_at[to], now)
+    if from - now > l.queue { return }
+    l.free_at[to] = from + bytes.len() * 1_000_000_000 / l.rate
+    l.air[to].push_back(Flying { at: l.free_at[to] + l.delay, bytes: bytes.clone(), mark: .NotEct })
+}
+
+/// The client sends all it can on one stream, and its app writes whenever there is a little room.
+fn pour(config: TransportConfig, move l: Rated, secs: u64) -> Counted needs { bquic.native.Native } fails { Error } {
+    let p = pair_up(config, Line { delay: l.delay }, 1, "echo", "echo")?
+    defer p.part()
+    p.shake_hands()?
+    p.run(600)?
+    let id = p.ends[0].open_bidi_stream()?
+    let (block, got, out) = (std.bytes.Bytes.zeroed(65_536), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (start, packets, bytes) = (p.now, p.ends[0].pkt_sent, p.ends[0].bytes_sent)
+    let n = Counted { read: 0, span: (secs - 1) * 1_000_000_000, packets: 0, bytes: 0, blocked: 0, limits: 1 }
+    while p.now < start + secs * 1_000_000_000 {
+        while p.ends[0].stream_write(id, block.view_of(), false)? == block.len() {}
+        for i in 0..2u64 {
+            loop {
+                out.clear()
+                if p.ends[i].write_packet(mut out, p.now)? == 0 { break }
+                for item in p.ends[i].notes[APP] {
+                    if item is .StreamDataBlocked { .. } { n.blocked += 1 }
+                    if item is .MaxStreamData { .. } { n.limits += 1 }
+                }
+                l.put(1 - i, out, p.now)
+            }
+        }
+        let next = std.u64.MAX
+        for i in 0..2u64 {
+            if l.air[i].front() is .Some(f) { next = std.num.min(next, f.at) }
+            next = std.num.min(next, p.ends[i].next_expiry_ns() ?? std.u64.MAX)
+        }
+        p.now = std.num.max(p.now + 1, next)
+        for i in 0..2u64 {
+            loop {
+                let due = if l.air[i].front() is .Some(f) { f.at <= p.now } else { false }
+                if !due { break }
+                if move l.air[i].pop_front() is .Some(f) { p.ends[i].read_packet(f.bytes.view_of(), end_at(1 - i), end_at(i), p.now)? }
+            }
+            p.ends[i].handle_expiry(p.now)?
+            while p.ends[i].next_event() is .Some(_) {}
+        }
+        if p.ends[1].streams.by_id.contains(id.raw()) {
+            got.clear()
+            let r = p.ends[1].stream_read(id, mut got, 10_000_000)?
+            if p.now >= start + 1_000_000_000 { n.read += r.bytes_read }
+        }
+    }
+    n.packets = p.ends[0].pkt_sent - packets
+    n.bytes = p.ends[0].bytes_sent - bytes
+    n
+}
+
+fn line_of(rate: u64) -> Rated { Rated { rate, queue: 100_000_000, delay: 50_000_000, free_at: [0, 0], air: [std.VecDeque.new(), std.VecDeque.new()] } }
+
+test "a stream at its limit sends whole packets, and says once for each limit that it waits" {
+    provide { bquic.native.Native } {
+        let t = TransportConfig { keep_alive_ms: 1_000, congestion_control: .Bbr, initial_max_stream_data_bidi_local: 1_250_000, initial_max_stream_data_bidi_remote: 1_250_000 }
+        // The window is what holds the stream back on the second line, and nearly so on the first. On the third packets are lost.
+        for (rate, most, least) in [(11_000_000u64, 0u64, 10_000_000u64), (1_000_000_000, 0, 11_000_000), (11_000_000, 10_000_000, 9_000_000)] {
+            t.max_stream_window = most
+            let n = pour(t, line_of(rate), 4)?
+            // What is lost is said again, so a few more than limits are right there.
+            assert n.bytes / n.packets > 1_400 && n.blocked > 0 && n.blocked <= n.limits + n.limits / 4
+            assert n.rate() > least
+        }
+    }
+}
