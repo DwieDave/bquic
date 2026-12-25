@@ -31,7 +31,7 @@ priv fn End.step(mut e: End, mut c: bquic.Connection, most: u64) needs { bquic.n
     loop {
         e.burst.receive(e.fd)?
         if e.burst.len() == 0 { break }
-        for i in 0..e.burst.len() { if e.burst.addr(i) is .Some(from) { c.read_packet(e.burst.packet(i), e.here, from, std.sys.Clock.now())? } }
+        for i in 0..e.burst.len() { if e.burst.addr(i) is .Some(from) { c.read_marked(e.burst.packet(i), e.burst.ecn(i), e.here, from, std.sys.Clock.now())? } }
     }
     if c.next_expiry_ns() is .Some(at) && at <= std.sys.Clock.now() { c.handle_expiry(std.sys.Clock.now())? }
 }
@@ -114,7 +114,7 @@ priv fn take(at: std.sys.SocketAddr, args: Vec<str>) needs { bquic.native.Native
     let .Some(from) = first else { return }
     let c = bquic.Connection.server_with_tls(ctx, e.burst.packet(0), config(args), at, from, std.sys.Clock.now())?
     defer c.destroy()
-    for i in 0..e.burst.len() { c.read_packet(e.burst.packet(i), at, from, std.sys.Clock.now())? }
+    for i in 0..e.burst.len() { c.read_marked(e.burst.packet(i), e.burst.ecn(i), at, from, std.sys.Clock.now())? }
     let got = std.bytes.Bytes.new()
     let (heard, start, early, since) = (0u64, 0u64, 0u64, 0u64)
     while !c.is_draining() && !c.is_closed() {
