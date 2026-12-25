@@ -1,0 +1,285 @@
+/// Certificates and pipes. The certificates were made for this file with openssl; the keys protect nothing.
+namespace bquic
+
+priv const ROOT: str = """
+-----BEGIN CERTIFICATE-----
+MIIBejCCASCgAwIBAgIUEEmdhAWvfaXDIht0bDTOn/fNP8cwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPYnF1aWMgdGVzdCByb290MCAXDTI2MTIyNTIyMDU0NFoYDzIx
+MjYxMjAxMjIwNTQ0WjAaMRgwFgYDVQQDDA9icXVpYyB0ZXN0IHJvb3QwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAAQ/uheAqH6TJAY4d1bYNd2vpYjorv290NVJYPbs
++oYscLDT6jtTxl4328HyMkRVGRih3grH2/Sj0cssvuL+H330o0IwQDAdBgNVHQ4E
+FgQUS3Y6Ncdkiep/Nx0lCPLWzjNPaXkwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8B
+Af8EBAMCAgQwCgYIKoZIzj0EAwIDSAAwRQIhAPbAfxsCVXcTUuthBGWhR+b9/OME
+OnloSe5j9df6+t1HAiBfup94gAYXfZ7rmR23jVoCddrHS0js+lhLe5WiRBWGEg==
+-----END CERTIFICATE-----
+"""
+
+/// For localhost, *.bquic.test, 127.0.0.1 and ::1, signed by the root.
+priv const CERT: str = """
+-----BEGIN CERTIFICATE-----
+MIIBezCCASKgAwIBAgIUBwDsjfxgR7Z57Afqac4bjU26iX0wCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPYnF1aWMgdGVzdCByb290MCAXDTI2MTIyNTIyMDU0NFoYDzIx
+MjYxMjAxMjIwNTQ0WjAVMRMwEQYDVQQDDApicXVpYyB0ZXN0MFkwEwYHKoZIzj0C
+AQYIKoZIzj0DAQcDQgAECr+/dp+CRzYgd/KPB6oGn9d3ZrQJ+FyXNufFwUblHHR+
+COAwGM5MEtrZwuIcyYIK32h+L+aJ+gpRN3r41zRaaaNJMEcwOgYDVR0RBDMwMYIJ
+bG9jYWxob3N0ggwqLmJxdWljLnRlc3SHBH8AAAGHEAAAAAAAAAAAAAAAAAAAAAEw
+CQYDVR0TBAIwADAKBggqhkjOPQQDAgNHADBEAiBCM5f0pqe/N/8zrkLAagHQtAuQ
+gBjvyMValeAvn5HhYwIgJ8rhYrn26+io9T/PIxx1d5cMg549ZBDcuURbdRyHuj4=
+-----END CERTIFICATE-----
+"""
+
+priv const KEY: str = """
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgY4/WVsb9d8mGPNca
+heeFBAydrNIdOIGN5X1YemeijDGhRANCAAQKv792n4JHNiB38o8Hqgaf13dmtAn4
+XJc258XBRuUcdH4I4DAYzkwS2tnC4hzJggrfaH4v5on6ClE3evjXNFpp
+-----END PRIVATE KEY-----
+"""
+
+/// The same, but only until 2021.
+priv const LATE_CERT: str = """
+-----BEGIN CERTIFICATE-----
+MIIBejCCASCgAwIBAgIUbwxSlOFGhkJsLuy/IsV1EfJsOWgwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPYnF1aWMgdGVzdCByb290MB4XDTIwMDEwMTAwMDAwMFoXDTIx
+MDEwMTAwMDAwMFowFTETMBEGA1UEAwwKYnF1aWMgdGVzdDBZMBMGByqGSM49AgEG
+CCqGSM49AwEHA0IABEINlJPGMaKzFe6EzCc2kK81lzakoDeI+c9tI3YSjy9Gieeh
+MFyco7IDP+izGK1+PTiZE58KaGE1CLj4vqJgXVejSTBHMDoGA1UdEQQzMDGCCWxv
+Y2FsaG9zdIIMKi5icXVpYy50ZXN0hwR/AAABhxAAAAAAAAAAAAAAAAAAAAABMAkG
+A1UdEwQCMAAwCgYIKoZIzj0EAwIDSAAwRQIhAKYtrg95XcNnSFgDXErgYFnHIGxA
+nvBeElEpF4q32pkjAiBsv8ZbP+9aT0Z+eAXARhpIhDQBNAEBPWarjXPEJX0L8w==
+-----END CERTIFICATE-----
+"""
+
+priv const LATE_KEY: str = """
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgKw/tuloKvjcjSX1Z
+8INJX0z1lg4YUVR5ZZ/L2WeD2auhRANCAARCDZSTxjGisxXuhMwnNpCvNZc2pKA3
+iPnPbSN2Eo8vRonnoTBcnKOyAz/osxitfj04mROfCmhhNQi4+L6iYF1X
+-----END PRIVATE KEY-----
+"""
+
+/// SHA-256 of the root in DER, from `openssl x509 -outform der | shasum -a 256`.
+priv const ROOT_HASH: str = "c05a5b9927a475bc24d98f5947942940399c6c6455f673bda891863f86aef713"
+
+fn root_hash() -> [u8; 32] {
+    let hash: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(ROOT_HASH, mut hash) ?? 0
+    hash
+}
+
+fn text(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+@derive(Copy)
+struct Case { late: bool = false, sends_root: bool = false, trusts: bool = false, pin: Option<[u8; 32]> = .None, blind: bool = false }
+
+fn server_for(k: Case) -> ServerTlsCtx needs { bquic.native.Native } fails { Error } {
+    let chain = text(if k.late { LATE_CERT } else { CERT })
+    if k.sends_root { chain.push_str("\n$ROOT") }
+    ServerTlsCtx.new(ServerConfig { cert_pem: move chain, key_pem: text(if k.late { LATE_KEY } else { KEY }), alpn: ["echo"] })?
+}
+
+fn client_for(k: Case) -> ClientTlsCtx needs { bquic.native.Native } fails { Error } {
+    let ctx = ClientTlsCtx.new(ClientConfig { alpn: ["echo"], ca_pem: if k.trusts { .Some(text(ROOT)) } else { .None }, verify: if k.blind { .InsecureSkipVerify } else { .VerifyPeer } })?
+    errdefer ctx.close()
+    if k.pin is .Some(sha256) { ctx.pin_ca(sha256)? }
+    ctx
+}
+
+/// Carries a long text there and back. Gives false when something of it got lost.
+fn talk(mut c: TlsPipe, mut s: TlsPipe) -> bool needs { bquic.native.Native } fails { Error } {
+    let (wire, heard, back) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let said = std.bytes.Bytes.new()
+    for i in 0..70_000u64 { said.push_byte((i * i % 251).to_u8()) }
+    let (at_client, at_server): (u64, u64) = (0, 0)
+    // Nothing may leave before the server has proven itself.
+    if c.seal(said.view_of(), mut wire)? != 0 { return false }
+    for i in 0..40u64 {
+        // In pieces, so that records come in parts.
+        let (step, at): (u64, u64) = (if i % 2 == 0 { 700 } else { 70_000 }, 0)
+        while at < wire.len() {
+            let _ = s.open(wire.view_of()[at..std.num.min(at + step, wire.len())], mut heard)?
+            at += step
+        }
+        wire.clear()
+        at_server += s.seal(heard.view_of()[at_server..heard.len()], mut wire)?
+        let _ = c.open(wire.view_of(), mut back)?
+        wire.clear()
+        if i == 20 { c.rekey()? }
+        at_client += c.seal(said.view_of()[at_client..said.len()], mut wire)?
+    }
+    heard.view_of() == said.view_of() && back.view_of() == said.view_of()
+}
+
+/// Why a client that asks for `name` gets nothing over a pipe; None when it does.
+fn piped(name: str, k: Case) -> Option<str> needs { bquic.native.Native } fails { Error } {
+    let (theirs, ours) = (server_for(k)?, client_for(k)?)
+    defer theirs.close()
+    defer ours.close()
+    let s = TlsPipe.server(theirs)?
+    defer s.close()
+    let c = TlsPipe.client(ours, name)?
+    defer c.close()
+    let went = talk(mut c, mut s) catch { Error.TlsError { detail } => return .Some(detail.clone()), e => fail e }
+    if went { .None } else { .Some("something got lost") }
+}
+
+/// The same over a connection: whether the handshake is completed.
+fn connected(name: str, k: Case) -> bool needs { bquic.native.Native } fails { Error } {
+    let (theirs, ours) = (server_for(k)?, client_for(k)?)
+    defer theirs.close()
+    defer ours.close()
+    let (now, out): (u64, std.bytes.Bytes) = (1_000_000_000, std.bytes.Bytes.new())
+    let c = Connection.client_with_tls(ours, name, TransportConfig {}, end_at(0), end_at(1), now)?
+    defer c.destroy()
+    let _ = c.write_packet(mut out, now)?
+    let s = Connection.server_with_tls(theirs, out.view_of(), TransportConfig {}, end_at(1), end_at(0), now)?
+    defer s.destroy()
+    let _ = try s.read_packet(out.view_of(), end_at(1), end_at(0), now)
+    for _ in 0..200u64 {
+        now += 1 * MS
+        out.clear()
+        if (c.write_packet(mut out, now) ?? 0) > 0 { let _ = try s.read_packet(out.view_of(), end_at(1), end_at(0), now) }
+        out.clear()
+        if (s.write_packet(mut out, now) ?? 0) > 0 { let _ = try c.read_packet(out.view_of(), end_at(0), end_at(1), now) }
+    }
+    // Both or none: a client that refuses says so.
+    assert c.is_handshake_completed() == s.is_handshake_completed()
+    c.is_handshake_completed() && c.negotiated_alpn() == .Some("echo")
+}
+
+fn is_refused(why: Option<str>, word: str) -> bool { if why is .Some(w) { w.contains(word) } else { false } }
+
+test "a certificate that a root or a pin vouches for is taken" {
+    provide { bquic.native.Native } {
+        let pin = root_hash()
+        for name in ["localhost", "LocalHost.", "a.bquic.test", "127.0.0.1", "::1"] {
+            for k in [Case { trusts: true }, Case { pin: .Some(pin), sends_root: true }] {
+                assert piped(name, k)? == .None
+                assert connected(name, k)?
+            }
+        }
+        // Whoever does not look sees nothing wrong.
+        assert piped("", Case { blind: true, late: true })? == .None && connected("elsewhere.test", Case { blind: true, late: true })?
+    }
+}
+
+test "a certificate that is unknown, too old, or somebody else's is refused" {
+    provide { bquic.native.Native } {
+        let pin: Option<[u8; 32]> = .Some(root_hash())
+        let other: Option<[u8; 32]> = .Some([7; 32])
+        for (name, k, word) in [
+            // The system's roots don't know ours.
+            ("localhost", Case { sends_root: true }, "self-signed"),
+            ("localhost", Case {}, "unable to get local issuer"),
+            ("localhost", Case { trusts: true, late: true }, "expired"),
+            ("localhost", Case { pin, sends_root: true, late: true }, "expired"),
+            // The pin is the only root, also when the roots would do.
+            ("localhost", Case { trusts: true, sends_root: true, pin: other }, "not trusted"),
+            // What it is for has to be sent.
+            ("localhost", Case { trusts: true, pin }, "not trusted"),
+            // It does not switch off the name.
+            ("relay.example", Case { pin, sends_root: true }, "hostname mismatch"),
+            ("127.0.0.2", Case { pin, sends_root: true }, "IP address mismatch"),
+            ("elsewhere.test", Case { trusts: true }, "hostname mismatch"),
+            // A star is for one label only.
+            ("a.b.bquic.test", Case { trusts: true }, "hostname mismatch"),
+            ("::2", Case { trusts: true }, "IP address mismatch"),
+        ] {
+            assert is_refused(piped(name, k)?, word)
+            assert !connected(name, k)?
+        }
+    }
+}
+
+test "whoever checks a certificate has to say whose, and in a form that can be right" {
+    provide { bquic.native.Native } {
+        let ctx = client_for(Case { trusts: true })?
+        defer ctx.close()
+        for name in ["", ".", "a..b", "-\n", "a b", "1.2.3", "300.1.1.1", "fe80::1%4", "[::1]", "localhost:443", "ä.test"] {
+            let pipe = try TlsPipe.client(ctx, name)
+            assert pipe.is_err()
+            if move pipe is .Ok(p) { p.close() }
+            let line = try Connection.client_with_tls(ctx, name, TransportConfig {}, end_at(0), end_at(1), 1)
+            assert line.is_err()
+            if move line is .Ok(c) { c.destroy() }
+        }
+    }
+}
+
+test "what is no certificate makes no context" {
+    provide { bquic.native.Native } {
+        let cut = CERT[0..200].clone()
+        for (cert, key) in [("", KEY), (CERT, ""), (CERT, LATE_KEY), (ROOT, KEY), ("nonsense", "nonsense"), (cut.clone(), KEY), ("$CERT\n$cut\n-----END CERTIFICATE-----\n", KEY)] {
+            let made = try ServerTlsCtx.new(ServerConfig { cert_pem: text(cert), key_pem: text(key), alpn: ["echo"] })
+            assert made.is_err()
+            if move made is .Ok(c) { c.close() }
+        }
+        for roots in ["", "nonsense", cut, KEY] {
+            let made = try ClientTlsCtx.new(ClientConfig { alpn: ["echo"], ca_pem: .Some(text(roots)) })
+            assert made.is_err()
+            if move made is .Ok(c) { c.close() }
+        }
+        // There is nothing to pin where nobody looks.
+        let blind = client_for(Case { blind: true })?
+        defer blind.close()
+        assert (try blind.pin_ca(root_hash())).is_err()
+        let raw = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
+        defer raw.close()
+        assert (try raw.pin_ca(root_hash())).is_err()
+    }
+}
+
+/// A pipe between two ends whose handshake is over.
+fn joined(mut c: TlsPipe, mut s: TlsPipe) needs { bquic.native.Native } fails { Error } {
+    let (wire, none) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for _ in 0..4u64 {
+        wire.clear()
+        let _ = c.seal(b"", mut wire)?
+        let _ = s.open(wire.view_of(), mut none)?
+        wire.clear()
+        let _ = s.seal(b"", mut wire)?
+        let _ = c.open(wire.view_of(), mut none)?
+    }
+}
+
+test "a pipe gives up a peer that wants new keys all the time, and one that sends nonsense" {
+    provide { bquic.native.Native } {
+        let dice = std.rand.seeded(17)
+        for round in 0..200u64 {
+            let (theirs, ours) = (server_for(Case {})?, client_for(Case { trusts: true })?)
+            defer theirs.close()
+            defer ours.close()
+            let s = TlsPipe.server(theirs)?
+            defer s.close()
+            let c = TlsPipe.client(ours, "localhost")?
+            defer c.close()
+            assert (try c.rekey()).is_err()
+            joined(mut c, mut s)?
+            let (wire, heard) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            if round == 0 {
+                let times: u64 = 0
+                while times < 20 {
+                    wire.clear()
+                    c.rekey()?
+                    let _ = c.seal(b"x", mut wire)?
+                    if (try s.open(wire.view_of(), mut heard)).is_err() { break }
+                    times += 1
+                }
+                assert times == 4
+                continue
+            }
+            // One byte of a record is wrong, or it is cut and something else follows.
+            let _ = c.seal(b"the truth, the whole truth", mut wire)?
+            let at = dice.below(wire.len())
+            if round % 2 == 0 { wire.set(at, wire.byte(at) ^ (1 + dice.below(255)).to_u8()) } else { wire.truncate(at) }
+            for _ in 0..40u64 { wire.push_byte(dice.below(256).to_u8()) }
+            let _ = try s.open(wire.view_of(), mut heard)
+            let _ = try s.open(wire.view_of(), mut heard)
+            assert heard.is_empty() || heard.view_of() == b"the truth, the whole truth"
+        }
+    }
+}

@@ -62,7 +62,7 @@ priv fn Connection.around(c: Connection, w: u64, l: u64) -> u64 {
 
 /// Whether way `w` has something of its own to send now.
 priv fn Connection.has_due(c: Connection, w: u64, now: u64) -> bool {
-    c.ways[w].stage == .Open && c.can_write(APP) && !c.ways[w].stuck && (c.has_own(w, now) || c.ways[w].nums.probes > 0 || c.ways[w].nums.got.ack_at() <= now)
+    c.ways[w].stage == .Open && !c.ways[w].theirs.is_empty() && c.can_write(APP) && !c.ways[w].stuck && (c.has_own(w, now) || c.ways[w].nums.probes > 0 || c.ways[w].nums.got.ack_at() <= now)
 }
 
 /// The same without what goes whatever the window says.

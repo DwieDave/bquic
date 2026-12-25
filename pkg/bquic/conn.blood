@@ -319,16 +319,16 @@ priv fn begin(
     }
 }
 
-/// Begins a connection to the server that `tls` names. `server_name` is for certificates, which this one has not yet.
+/// Begins a connection to the server that `tls` names. `server_name` is what its certificate has to be for;
+/// with a raw key it may be empty.
 pub fn Connection.client_with_tls(
     tls: ClientTlsCtx, server_name: str, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
-    let _ = server_name
     check_config(transport)?
     let (me, dcid) = (Mine { seq: 0, cid: random_cid(), token: random16() }, random_cid())
     let params = std.bytes.Bytes.new()
     params_of(transport, me.cid).encode(mut params)
-    let session = Tls.new(tls.ptr, false, params.view_of())?
+    let session = Tls.client(tls, server_name, params.view_of())?
     let c = begin(.Client, move session, tls.alpn.clone(), transport, me, dcid, dcid, local_addr, remote_addr, now_ns)
     let state = c.tls.step(b"")
     c.hear(state, now_ns) catch { v => c.fault(v, 0, now_ns) }
@@ -352,7 +352,7 @@ priv fn serve(
     bquic.wire.Params {
         original_dcid: .Some(original ?? h.dcid), retry_scid: if original is .Some(_) { .Some(h.dcid) } else { .None }, reset_token: .Some(me.token), ..params_of(transport, me.cid)
     }.encode(mut params)
-    let session = Tls.new(tls.ptr, true, params.view_of())?
+    let session = Tls.server(tls, params.view_of())?
     let c = begin(.Server, move session, [], transport, me, h.scid, h.dcid, local, remote, now)
     if original is .Some(_) {
         c.ways[0].proven = true

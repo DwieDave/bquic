@@ -1,4 +1,4 @@
-/// Answers to a client's first packet that need no connection.
+/// Answers that need no connection.
 namespace bquic
 
 /// How long a client may take to come back with a token, in ns.
@@ -38,4 +38,40 @@ pub fn write_version_negotiation(client_scid: [u8], client_dcid: [u8], mut out: 
     let start = out.len()
     bquic.wire.put_version_negotiation(mut out, to, from, [VERSION_1], random16()[0])
     out.len() - start
+}
+
+/// The token for a stateless reset of our id `cid` (RFC 9000, section 10.3.2). Whoever has the key finds it again, after a
+/// restart too.
+fn reset_token(key: [u8; 32], cid: bquic.wire.ConnectionId) -> [u8; 16] {
+    let id = std.bytes.Bytes.new()
+    cid.write_to(mut id)
+    let mac = std.crypto.hmac_sha256(key, id.view_of())
+    let token: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut token, mac[0..16])
+    token
+}
+
+/// The least that looks like a packet: five bytes and the token (RFC 9000, section 10.3).
+priv const RESET_LEAST: u64 = 21
+/// A longer one would only cost more.
+priv const RESET_MOST: u64 = 42
+
+/// Appends the stateless reset that answers `packet`, whose connection we no longer know, and gives its length. Without a
+/// connection nothing else tells the peer. `key` is the `TransportConfig.reset_key` with which the connection was made.
+///
+/// 0: `packet` gets no answer, because it is too short or belongs to a handshake. The answer is always shorter than what
+/// came, so two ends that both know nothing do not go on answering each other. How many go out in a second is for the caller
+/// to limit.
+pub fn write_stateless_reset(key: [u8; 32], packet: [u8], mut out: std.bytes.Bytes) -> u64 needs { bquic.native.Native } {
+    if packet.len() <= RESET_LEAST || packet[0] & 0x80 != 0 { return 0 }
+    let .Ok(cid) = try bquic.wire.ConnectionId.from_bytes(packet[1..1 + CID_LEN]) else { return 0 }
+    let len = std.num.min(packet.len() - 1, RESET_MOST)
+    let (start, a, b) = (out.len(), random16(), random16())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.truncate(start + len - 16)
+    // It has to look like any packet with a short header.
+    out.set(start, out.byte(start) & 0x3f | 0x40)
+    out.push_bytes(reset_token(key, cid))
+    len
 }

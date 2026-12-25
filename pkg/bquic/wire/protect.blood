@@ -263,7 +263,13 @@ priv fn Keys.seal_slowly(k: Keys, nonce: [u8; 12], head_at: u64, short: u64, a: 
 priv fn Keys.encrypt(k: Keys, nonce: [u8; 12], head: [u8], a: [u8], b: [u8], c: [u8], mut out: std.bytes.Bytes) {
     // Both fail only for more than 64 GiB.
     if k.suite is .ChaCha20 {
-        try { std.crypto.chacha20_poly1305_seal_spans(k.chacha, nonce, head, a, b, c, mut out)? } catch { _ => assert false }
+        // note: std enciphers and authenticates in one pass only when it gets one span. Joining them costs an allocation and
+        // a copy for each packet, and saves a quarter of the time. Goes when std does it for three.
+        let joined = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+        joined.push_bytes(a)
+        joined.push_bytes(b)
+        joined.push_bytes(c)
+        try { std.crypto.chacha20_poly1305_seal_spans(k.chacha, nonce, head, joined.view_of(), "", "", mut out)? } catch { _ => assert false }
     } else {
         try { k.aes.seal_spans(nonce, head, a, b, c, mut out)? } catch { _ => assert false }
     }
