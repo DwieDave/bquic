@@ -27,6 +27,8 @@ pub shareable extern service Native {
     pub fn tls_alpn(tls: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "bquic_tls_alpn"
     pub fn tls_peer_key(tls: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "bquic_tls_peer_key"
 
+    pub fn random(mut out: [u8]) -> i32 = "bquic_random"
+
     // UDP. 0 when it worked; -1: what was asked for can't be, which says nothing about the socket.
     pub fn whole_udp_fd(fd: i32) = "bquic_whole_udp_fd"
     pub fn tune_udp_fd(fd: i32, buf_bytes: u32) -> i32 = "bquic_tune_udp_fd"
