@@ -342,8 +342,8 @@ priv fn Connection.gather_shared(mut c: Connection, room: u64, may: Leave, last:
     c.put_stream_frames(room)
     while c.datagrams_out.front() is .Some(d) {
         let len = d.len()
-        // One that has become too long, since packets got shorter, is lost.
-        if len + 3 > room { let _ = c.datagrams_out.pop_front(); continue }
+        // One that has become too long, since packets got shorter or the server did not take 0-RTT and wants less now, is lost.
+        if len > c.max_datagram_size() || c.peer.max_datagram_frame_size == 0 { let _ = c.datagrams_out.pop_front(); continue }
         if len + 3 > room - c.scraps[APP].len() { break }
         bquic.wire.put_datagram(mut c.scraps[APP], d.view_of())
         let _ = c.datagrams_out.pop_front()

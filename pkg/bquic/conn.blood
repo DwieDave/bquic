@@ -782,6 +782,8 @@ pub fn Connection.stream_state(c: Connection, id: bquic.wire.StreamId) -> Stream
 pub fn Connection.max_datagram_size(c: Connection) -> u64 {
     // The frame's type and length, the packet's first byte, number and tag.
     let around = 3 + 1 + bquic.wire.MAX_CID_LEN + 4 + bquic.wire.TAG_LEN
+    // In 0-RTT also the version, our id, and three lengths, one of them of two bytes.
+    if c.can_send_early() { around += 4 + CID_LEN + 4 }
     let frame = std.u64.saturating_sub(c.peer.max_datagram_frame_size, 3)
     std.num.min(frame, c.ways[c.chief()].net.packet_size() - around)
 }

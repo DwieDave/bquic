@@ -7,16 +7,20 @@ fn early_config() -> TransportConfig { TransportConfig { early_data: true, keep_
 fn back_again(config: TransportConfig, line: Line, seed: u64) -> Pair needs { bquic.native.Native } fails { Error } {
     let p = pair_up(config, line, seed, "echo", "echo")?
     errdefer p.part()
+    p.come_back()?
+    p
+}
+
+fn Pair.come_back(mut p: Pair) needs { bquic.native.Native } fails { Error } {
     p.shake_hands()?
     p.run(500)?
     let ticket = p.ends[0].next_ticket() ?? std.bytes.Bytes.new()
     let client = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
     defer client.close()
-    let c = Connection.client_with_ticket(client, "", config, end_at(0), end_at(1), p.now, ticket.view_of())?
+    let c = Connection.client_with_ticket(client, "", p.config, end_at(0), end_at(1), p.now, ticket.view_of())?
     std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
     p.ends.push_linear(move c)
     p.ways = [[], []]
-    p
 }
 
 /// Opens a stream with `len` bytes on it and gives how many the server had of it before the handshake was complete, and whether
@@ -99,6 +103,37 @@ test "0-RTT over a line that loses, repeats and mixes up, taken or not" {
             let (_, all) = pour_early(mut p, 30_000)?
             assert all
         }
+    }
+}
+
+test "a server that asks for a second first message gets nothing early, and everything in the end" {
+    provide { bquic.native.Native } {
+        let p = pair_up(early_config(), Line {}, 1, "echo", "echo")?
+        defer p.part()
+        // Our client has no key for this group in its first message.
+        let picky = ServerTlsCtx.with_raw_key(RawKeyConfig { groups: "P-256", ..raw_key(2, "echo") })?
+        std.mem.replace(mut p.ctx, move picky).close()
+        p.come_back()?
+        assert p.ends[0].can_send_early()
+        let (early, all) = pour_early(mut p, 30_000)?
+        assert all && early == 0
+        p.run(300)?
+        assert p.ends[0].early_taken() == .Some(false) && !p.ends[0].is_closing() && !p.ends[1].is_closing()
+    }
+}
+
+test "datagrams that wait are not for a server that takes none any more" {
+    provide { bquic.native.Native } {
+        let p = back_again(TransportConfig { enable_datagrams: true, ..early_config() }, Line {}, 1)?
+        defer p.part()
+        let fresh = ServerTlsCtx.with_raw_key(raw_key(2, "echo"))?
+        std.mem.replace(mut p.ctx, move fresh).close()
+        p.config.enable_datagrams = false
+        let long = std.bytes.Bytes.zeroed(1_000)
+        for i in 0..100u64 { p.ends[0].send_datagram(long.view_of()[0..1_000 * (i % 2)])? }
+        p.shake_hands()?
+        p.run(1_000)?
+        assert !p.ends[0].is_closing() && !p.ends[0].is_closed() && !p.ends[1].is_closing() && !p.ends[1].is_closed()
     }
 }
 
@@ -233,4 +268,16 @@ test "nonsense in 0-RTT does no harm, before, between and after the first messag
         }
     }
     assert soon > 1_000 && early > 200 && late > 200 && ended > 300
+}
+
+test "datagrams go early too, and none is lost on the way out" {
+    provide { bquic.native.Native } {
+        let p = back_again(TransportConfig { enable_datagrams: true, ..early_config() }, Line {}, 1)?
+        defer p.part()
+        let most = p.ends[0].max_datagram_size()
+        for i in 0..100u64 { p.ends[0].send_datagram(std.bytes.Bytes.zeroed(if i % 2 == 0 { most } else { 10 }).view_of())? }
+        p.shake_hands()?
+        p.run(1_000)?
+        assert p.ends[0].early_taken() == .Some(true) && p.ends[1].datagrams_in.len() == 100
+    }
 }
