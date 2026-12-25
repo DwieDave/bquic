@@ -48,7 +48,7 @@ test "all of a stream arrives over a line that loses, repeats and mixes up" {
             }
         }
         assert got.view_of() == text.view_of() && reached == text.len()
-        assert r.window > 8_000 && r.window <= 32_000
+        assert r.window.size > 8_000 && r.window.size <= 32_000
         assert s.piece(1_000, 1_000) == .None && s.held() == 0
     }
 }

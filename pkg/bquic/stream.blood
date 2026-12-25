@@ -126,6 +126,32 @@ fn Sending.give_up(mut s: Sending, code: u64) {
     s.lost = Spans.new()
 }
 
+/// How much the peer may have under way that nobody has read yet. As long as it uses all of that up within two round trips it
+/// is the window that holds it back, and then it doubles.
+@derive(Copy)
+struct Window {
+    size: u64,
+    most: u64,
+    /// When and at which byte the present size began.
+    since: u64,
+    since_at: u64,
+}
+
+fn Window.new(size: u64, most: u64, now: u64) -> Window { Window { size, most: std.num.max(size, most), since: now, since_at: 0 } }
+
+/// `read`: how much was read in all, `told`: how far the peer may go, as it knows it. Gives how far it may go now, when it is
+/// time to say so: after each sixteenth. With an eighth, as is
+/// usual, a stream that the window holds back gets an eighth less than the window allows.
+fn Window.next(mut w: Window, read: u64, told: u64, now: u64, round_trip: u64) -> Option<u64> {
+    if read + w.size < told + w.size / 16 { return .None }
+    if read >= w.since_at + w.size {
+        if now - w.since < 2 * round_trip { w.size = std.num.min(w.size * 2, w.most) }
+        w.since = now
+        w.since_at = read
+    }
+    .Some(read + w.size)
+}
+
 struct Receiving {
     /// From the first byte the app has not taken on.
     ring: Ring,
@@ -136,19 +162,14 @@ struct Receiving {
     size: Option<u64>,
     /// What we have told the peer it may send.
     max: u64,
-    /// How much the app may leave unread. It grows up to `most`.
-    window: u64,
-    most: u64,
-    /// When and at which offset the present window began.
-    since: u64,
-    since_at: u64,
+    window: Window,
     reset: Option<u64>,
     /// We have asked the peer to stop.
     deaf: bool,
 }
 
 fn Receiving.new(window: u64, most: u64, now: u64) -> Receiving {
-    Receiving { ring: Ring.new(), have: Spans.new(), high: 0, size: .None, max: window, window, most: std.num.max(window, most), since: now, since_at: 0, reset: .None, deaf: false }
+    Receiving { ring: Ring.new(), have: Spans.new(), high: 0, size: .None, max: window, window: Window.new(window, most, now), reset: .None, deaf: false }
 }
 
 /// The app has all of it, or wants none.
@@ -216,16 +237,10 @@ fn Receiving.read(mut r: Receiving, mut out: std.bytes.Bytes, max: u64) -> u64 {
     n
 }
 
-/// How far the peer may send, when it is time to say so: after each eighth of the window that was read. The window
-/// doubles when the app has read all of it within two round trips.
+/// How far the peer may send, when it is time to say so.
 fn Receiving.new_max(mut r: Receiving, now: u64, round_trip: u64) -> Option<u64> {
     if r.size != .None || r.deaf || r.reset != .None { return .None }
-    if r.ring.base + r.window < r.max + r.window / 8 { return .None }
-    if r.ring.base >= r.since_at + r.window {
-        if now - r.since < 2 * round_trip { r.window = std.num.min(r.window * 2, r.most) }
-        r.since = now
-        r.since_at = r.ring.base
-    }
-    r.max = r.ring.base + r.window
-    .Some(r.max)
+    let next = r.window.next(r.ring.base, r.max, now, round_trip)
+    if next is .Some(max) { r.max = max }
+    next
 }

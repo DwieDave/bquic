@@ -3,7 +3,7 @@ namespace bquic
 priv fn limits() -> Limits { Limits { data: 60_000, bidi_local: 20_000, bidi_remote: 20_000, uni: 10_000, streams_bidi: 3, streams_uni: 2 } }
 
 priv fn pair() -> (Streams, Streams) {
-    let (a, b) = (Streams.new(0, limits(), 0), Streams.new(1, limits(), 0))
+    let (a, b) = (Streams.new(0, limits(), 0, 0, 0), Streams.new(1, limits(), 0, 0, 0))
     a.set_peer(limits())
     b.set_peer(limits())
     (a, b)
@@ -119,7 +119,7 @@ test "a reset and a stop reach the other side and leave nothing" {
     let _ = a.write(id, "hello", false)?
     let _ = carry(mut a, mut b, mut dice, 0, 0)?
     a.reset(id, 7)?
-    b.stop(id, 8) ?? ()
+    b.stop(id, 8, 0) ?? ()
     let _ = b.write(id, "bye", true)?
     let _ = carry(mut a, mut b, mut dice, 0, 0)?
     let _ = carry(mut b, mut a, mut dice, 0, 0)?
@@ -164,6 +164,13 @@ test "whoever comes to a limit says so once, and only while it is so" {
     let _ = a.write(first, block.view_of(), false)?
     while a.next(1_200, true) is .Some((i, p)) { a.took(i, p) }
     assert owed_by(mut a) == [.StreamDataBlocked { id: first, limit: 20_000 }]
+    // The app goes on, and something is lost and goes again: that is nothing new.
+    for _ in 0..3u64 {
+        assert a.write(first, "more", false)? == 4 && a.next(1_200, true) == .None && owed_by(mut a).is_empty()
+        a.on_lost(.Stream { id: first.raw(), at: 0, len: 500, fin: false })
+        while a.next(1_200, true) is .Some((i, p)) { a.took(i, p) }
+        assert owed_by(mut a).is_empty()
+    }
     a.owe(.StreamDataBlocked { id: first.raw() })
     a.on_max_stream_data(first, 30_000, 0)?
     assert owed_by(mut a).is_empty()
@@ -174,9 +181,14 @@ test "whoever comes to a limit says so once, and only while it is so" {
     while a.next(1_200, true) is .Some((i, p)) { a.took(i, p) }
     let told = owed_by(mut a)
     assert told.contains(.DataBlocked { limit: 60_000 })
+    // One that waits for the connection's limit ends, and another takes its place.
+    let slot = a.by_id.lookup(third.raw()) ?? 99
+    assert a.dry.contains(slot)
+    let _ = a.write(third, "more", false)?
+    assert a.next(1_200, true) == .None && owed_by(mut a).is_empty()
     a.owe(.DataBlocked)
     a.on_max_data(200_000)
-    assert owed_by(mut a).is_empty()
+    assert owed_by(mut a).is_empty() && a.dry.is_empty()
     // There may be three.
     for _ in 0..2u64 { assert (try a.open(false, 0)).is_err() }
     assert owed_by(mut a) == [.StreamsBlocked { dir: .Bidi, limit: 3 }]
@@ -185,4 +197,27 @@ test "whoever comes to a limit says so once, and only while it is so" {
     let _ = a.open(false, 0)?
     assert (try a.open(false, 0)).is_err()
     assert owed_by(mut a) == [.StreamsBlocked { dir: .Bidi, limit: 4 }]
+}
+
+test "the room for all streams grows while it holds the peer back, and only then" {
+    let (wide, block) = (Limits { bidi_local: 1_000_000, bidi_remote: 1_000_000, ..limits() }, std.bytes.Bytes.zeroed(400_000))
+    // One turn takes half a round trip, or one and a half.
+    for (turn, grown) in [(50u64, 200_000u64), (150, 60_000)] {
+        let (a, b) = (Streams.new(0, wide, 0, 0, 0), Streams.new(1, wide, 0, 200_000, 0))
+        a.set_peer(wide)
+        b.set_peer(wide)
+        a.room = 1_000_000
+        let (dice, got, now) = (Dice { state: 1 }, std.bytes.Bytes.new(), 0u64)
+        let id = a.open(false, 0)?
+        for _ in 0..20u64 {
+            now += turn
+            let _ = a.write(id, block.view_of(), false)?
+            let _ = carry(mut a, mut b, mut dice, 0, now)?
+            got.clear()
+            let _ = b.read(id, mut got, 1_000_000, now, 100)?
+            let _ = carry(mut b, mut a, mut dice, 0, now)?
+            assert b.came_max - b.read <= b.whole.size && a.sent_max == b.came_max
+        }
+        assert b.whole.size == grown
+    }
 }
