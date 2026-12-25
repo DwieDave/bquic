@@ -20,9 +20,9 @@ A `Connection` has no socket and no clock. The program gives it the packets that
 
 [`CONTRACT.md`](pkg/bquic/CONTRACT.md) says how they fit together. It is ahead of the code in places.
 
-**There today:** RFC 9000, 9001 and 9002, with Retry, version negotiation, key updates, stateless reset and moving to another address; datagrams (RFC 9221); raw public keys instead of certificates (RFC 7250), which is what iroh uses; several paths in one connection, as iroh speaks draft-ietf-quic-multipath; the search for the longest packet a path takes (RFC 8899); CUBIC (RFC 9438) and BBRv3 (draft-ietf-ccwg-bbr).
+**There today:** RFC 9000, 9001 and 9002, with Retry, version negotiation, key updates and moving to another address; datagrams (RFC 9221); raw public keys instead of certificates (RFC 7250), which is what iroh uses; several paths in one connection, as iroh speaks draft-ietf-quic-multipath; iroh's address discovery and NAT traversal; the search for the longest packet a path takes (RFC 8899); CUBIC (RFC 9438) and BBRv3 (draft-ietf-ccwg-bbr).
 
-**Not there:** certificates, 0-RTT, HyStart++ for CUBIC, sharing one connection's load between equal paths, and iroh's address discovery and NAT traversal, of which only the frames are read and written.
+**Not there:** certificates, TLS over TCP, which blood-iroh's https relay needs, 0-RTT, sending a stateless reset (one that comes is understood), marks of congestion (ECN) on the sockets, the frames that say a sender is blocked, HyStart++ for CUBIC, and sharing one connection's load between equal paths.
 
 BBR differs from its draft in five places. Four are marked "Not in the draft" in [`bbr.blood`](pkg/bquic/recovery/bbr.blood). The fifth is what a mark of congestion (ECN CE) does, which the draft leaves open: here it counts as a loss.
 
@@ -37,7 +37,7 @@ blood check
 blood test
 ```
 
-The tests against iroh need blood-iroh's test program and pass without having tested anything when it is not named:
+The tests against iroh need blood-iroh's test program and pass without having tested anything when it is not named; with `--show-output` they say `SKIPPED`:
 
 ```
 IROH_INTEROP=…/blood-iroh/pkg/iroh/interop/target/release/iroh-interop blood test
@@ -53,16 +53,17 @@ All of it on one Mac with Apple silicon.
 | Bytes from the network fail and never trap | generated input for headers, frames, transport parameters and acknowledgements. `blood test` runs eight cases of each |
 | Streams, datagrams, Retry, key updates and several paths work, over lines that lose, repeat and mix up packets | two connections in one test program, on a line and a clock that are made up |
 | Loss detection, BBR and CUBIC | a simulated line with a delay, a speed, a queue and losses. Also two connections on one line, and a path that becomes longer |
-| It speaks with iroh 1.7.0 | `interop_tests.blood`, over UDP on 127.0.0.1: a handshake and an echo, with either side calling, and a connection that goes on over another path |
+| Address discovery and NAT traversal | two connections in one test program again, behind simulated routers, with no loss and with 20 %. **Not yet tried with iroh** |
+| It speaks with iroh 1.7.0 | `interop_tests.blood`, over UDP on 127.0.0.1: a handshake and an echo, with either side calling, and a connection that goes on over twelve more paths, one after another, while keys change. Five runs of five passed at commit `9e84760` |
 | It carries a stream and key presses together, with bquic at both ends and with iroh at either | `bquic.speed` through blood-iroh's `line.c`, which delays packets between two programs on one Mac. One run of each, so it says that it works and not how well |
 
 ## Not verified
 
 - **Linux:** nothing here has been built or run on it. The [CI](.github/workflows/ci.yml) is written to do that and has not run yet.
 - **Speed:** nobody has measured it under controlled conditions. The tests' numbers come from a simulation.
-- **Real networks:** every packet so far stayed on one machine.
+- **Real networks:** every packet so far stayed on one machine. No real router and no real relay was in between.
 - **Other peers:** it has met iroh 1.7.0 and itself, no other QUIC implementation.
-- **Congestion marks** (ECN) from a real router.
+- **Congestion marks** (ECN): `bquic.recovery` has the rules, tested by themselves, but no packet has carried a mark yet.
 - **The C** has not been run under sanitizers, and **the script** that builds OpenSSL has not been run in this repository's form. The libraries are blood-iroh's, to the byte.
 
 ## Licence
