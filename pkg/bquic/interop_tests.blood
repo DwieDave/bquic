@@ -33,19 +33,27 @@ fn said(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str) -> str
     fail Missing { what: "the peer's '$word'", instead: seen.to_str()? }
 }
 
-/// Sends what there is and takes what comes, for at most 5 ms.
-fn pump(mut c: Connection, fd: std.os.Fd, mut b: Burst, local: std.sys.SocketAddr) needs { bquic.native.Native, std.sys.Clock } fails { Error } {
-    loop {
-        let full = c.write_burst(mut b, std.sys.Clock.now())?
-        if b.len() > 0 { b.send(fd, 0, b.len()) }
-        if !full { break }
+/// Reads what `fd` has. False when that is nothing.
+fn take_from(mut c: Connection, fd: std.os.Fd, mut b: Burst) -> bool needs { bquic.native.Native, std.sys.Clock, std.sys.Net } fails { Error, std.sys.IoError } {
+    b.receive(fd)?
+    let here = place(fd)?
+    for i in 0..b.len() { if b.addr(i) is .Some(from) { c.read_packet(b.packet(i), here, from, std.sys.Clock.now())? } }
+    b.len() > 0
+}
+
+/// Sends what there is and takes what comes, for at most 5 ms. The connection has two addresses with a socket each, or the
+/// same one twice.
+fn pump(mut c: Connection, fd: std.os.Fd, other: std.os.Fd, mut b: Burst) needs { bquic.native.Native, std.sys.Clock, std.sys.Net } fails { Error, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    while c.write_packet(mut out, std.sys.Clock.now())? > 0 {
+        let (from, to) = c.addressed()
+        let _ = if from == place(fd)? { std.sys.Net.send_to(fd, to, out.view_of())? } else { std.sys.Net.send_to(other, to, out.view_of())? }
+        out.clear()
     }
     let until = std.sys.Clock.now() + 5_000_000
     while std.sys.Clock.now() < until {
-        b.receive(fd)?
-        if b.len() == 0 { continue }
-        for i in 0..b.len() { if b.addr(i) is .Some(from) { c.read_packet(b.packet(i), local, from, std.sys.Clock.now())? } }
-        break
+        let some = take_from(mut c, fd, mut b)?
+        if take_from(mut c, other, mut b)? || some { break }
     }
     if c.next_expiry_ns() is .Some(at) && at <= std.sys.Clock.now() { c.handle_expiry(std.sys.Clock.now())? }
 }
@@ -70,12 +78,12 @@ test "iroh takes our connection and echoes" {
         defer c.destroy()
         let (b, back, ended) = (Burst.new(), std.bytes.Bytes.new(), false)
         let until = std.sys.Clock.now() + 5_000_000_000
-        while !c.is_handshake_completed() && std.sys.Clock.now() < until { pump(mut c, fd, mut b, place(fd)?)? }
+        while !c.is_handshake_completed() && std.sys.Clock.now() < until { pump(mut c, fd, fd, mut b)? }
         assert c.is_handshake_completed() && c.peer_raw_key() == .Some(id)
         let stream = c.open_bidi_stream()?
         let _ = c.stream_write(stream, "hello from blood", true)?
         while !ended && std.sys.Clock.now() < until {
-            pump(mut c, fd, mut b, place(fd)?)?
+            pump(mut c, fd, fd, mut b)?
             while c.next_event() is .Some(e) { if e is .StreamReadable { .. } { ended = c.stream_read(stream, mut back, 1_000)?.fin } }
         }
         assert ended && back.view_of() == b"hello from blood"
@@ -111,14 +119,14 @@ test "iroh connects to us and gets its echo" {
             for i in 0..b.len() {
                 let .Some(from) = b.addr(i) else { continue }
                 if lines.len_linear() == 0 {
-                    let made = Connection.server_with_tls(ctx, b.packet(i), TransportConfig {}, here, from, std.sys.Clock.now())?
+                    let made = Connection.server_with_tls(ctx, b.packet(i), TransportConfig { max_paths: 8 }, here, from, std.sys.Clock.now())?
                     lines.push_linear(move made)
                 }
                 lines[0].read_packet(b.packet(i), here, from, std.sys.Clock.now())?
             }
         }
         while !lines[0].is_draining() && std.sys.Clock.now() < until {
-            pump(mut lines[0], fd, mut b, here)?
+            pump(mut lines[0], fd, fd, mut b)?
             while lines[0].next_event() is .Some(e) {
                 let .StreamReadable { id: stream, .. } = e else { continue }
                 let got = std.bytes.Bytes.new()
@@ -128,5 +136,68 @@ test "iroh connects to us and gets its echo" {
         }
         assert said(mut child, mut seen, "echo")? == "hello from rust"
         assert lines[0].close_info() == .Some(CloseInfo { is_application: true, code: 0, frame_type: 0, reason: "done" })
+    }
+}
+
+/// Sends a word on a new stream and says whether it came back within a second.
+fn answers(mut c: Connection, fd: std.os.Fd, other: std.os.Fd, mut b: Burst, word: str, mut told: Vec<Event>) -> bool needs { bquic.native.Native, std.sys.Clock, std.sys.Net } fails { Error, std.sys.IoError } {
+    let (stream, back, until) = (c.open_bidi_stream()?, std.bytes.Bytes.new(), std.sys.Clock.now() + 1_000_000_000)
+    let _ = c.stream_write(stream, word, true)?
+    while std.sys.Clock.now() < until {
+        pump(mut c, fd, other, mut b)?
+        while c.next_event() is .Some(e) {
+            told.push(e)
+            if e is .StreamReadable { .. } && c.stream_read(stream, mut back, 1_000)?.fin { return back.view_of() == std.bytes.of_str(word).view_of() }
+        }
+    }
+    false
+}
+
+test "our connection goes on over another path to iroh" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        let child = start(path, ["serve"])?
+        defer child.abort()
+        let seen = std.bytes.Bytes.new()
+        let id: [u8; 32] = [0; 32]
+        let _ = std.enc.hex_decode(said(mut child, mut seen, "id")?, mut id)?
+        let to = std.sys.SocketAddr.parse(said(mut child, mut seen, "addr")?)?
+        let fd = udp()?
+        defer close(move fd)
+        let other = udp()?
+        defer close(move other)
+        let ctx = ClientTlsCtx.with_raw_key(raw_key(1, "interop/1"), id)?
+        defer ctx.close()
+        let c = Connection.client_with_tls(ctx, "", TransportConfig { max_paths: 8 }, place(fd)?, to, std.sys.Clock.now())?
+        defer c.destroy()
+        let (b, told, until) = (Burst.new(), Vec.new<Event>(), std.sys.Clock.now() + 20_000_000_000)
+        while !c.is_handshake_completed() && std.sys.Clock.now() < until { pump(mut c, fd, other, mut b)? }
+        assert answers(mut c, fd, other, mut b, "on the first", mut told)? && c.is_multipath()
+        // More than the 8 that either side allows at once.
+        for round in 1..13u64 {
+            // By turns over either socket, each time a path with a new number.
+            let from = if round % 2 == 1 { place(other)? } else { place(fd)? }
+            // The peer first forgets an old one.
+            while (try c.open_path(from, to, false, std.sys.Clock.now())).is_err() && std.sys.Clock.now() < until { pump(mut c, fd, other, mut b)? }
+            let next = c.paths()[1].id
+            assert next.to_u64() == round
+            while !told.contains(.PathOpened { id: next }) && std.sys.Clock.now() < until {
+                pump(mut c, fd, other, mut b)?
+                while c.next_event() is .Some(e) { told.push(e) }
+            }
+            assert told.contains(.PathOpened { id: next })
+            let old = c.paths()[0].id
+            c.close_path(old, PATH_NOT_WANTED, std.sys.Clock.now())?
+            assert answers(mut c, fd, other, mut b, "on another", mut told)?
+            assert c.paths().len() == 1 && c.paths()[0].local == from
+        }
+        // New keys on a path whose number is not 0, the second time once the old ones are gone. iroh changes them by itself,
+        // too, after a number of packets that nobody knows.
+        for _ in 0..2u64 {
+            while (try c.initiate_key_update(std.sys.Clock.now())).is_err() && std.sys.Clock.now() < until { pump(mut c, fd, other, mut b)? }
+            assert std.sys.Clock.now() < until && answers(mut c, fd, other, mut b, "with new keys", mut told)?
+        }
     }
 }

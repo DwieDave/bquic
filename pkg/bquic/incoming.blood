@@ -4,30 +4,33 @@ namespace bquic
 /// Takes one UDP datagram. Packets that are not for this connection, or that somebody else made, change nothing. Fails when
 /// the peer broke the protocol: then the next packet we write tells it so.
 pub fn Connection.read_packet(mut c: Connection, pkt: [u8], local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64) needs { bquic.native.Native } fails { Error } {
-    let _ = (local_addr, remote_addr)
     let now = std.num.max(c.clock, now_ns)
     c.clock = now
     if c.life == .Closed || c.life == .Draining { return }
     c.pkt_recv += 1
     c.bytes_recv += pkt.len()
-    c.ways[0].came += pkt.len()
-    if c.ways[0].stuck {
-        c.ways[0].stuck = false
-        c.ways[0].net.amplification_blocked(false, now)
-    }
+    c.here = local_addr
+    c.there = remote_addr
     if c.life == .Closing {
         // Whoever sends on is told again, but ever more rarely.
         c.knocks += 1
         if c.knocks & (c.knocks - 1) == 0 { c.bye_owed = true }
     }
-    c.take_datagram(pkt, now)?
+    c.take_datagram(pkt, true, now)?
     // The handshake may have brought keys for what waits.
     if c.tls_done && !c.held.is_empty() {
-        for p in std.mem.replace(mut c.held, []) { c.take_datagram(p.view_of(), now)? }
+        for p in std.mem.replace(mut c.held, []) { c.take_datagram(p.view_of(), false, now)? }
     }
 }
 
-priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], now: u64) needs { bquic.native.Native } fails { Error } {
+/// The way whose ids `dcid` belongs to.
+priv fn Connection.way_of(c: Connection, dcid: bquic.wire.ConnectionId, long: bool) -> Option<u64> {
+    for w in 0..c.ways.len() { for m in c.ways[w].mine { if m.cid == dcid { return .Some(w) } } }
+    if long && c.role is .Server && dcid == c.first_dcid { c.at_path(0) } else { .None }
+}
+
+/// `fresh`: it has not waited for keys.
+priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now: u64) needs { bquic.native.Native } fails { Error } {
     let at: u64 = 0
     while at < pkt.len() {
         let .Ok(h) = try bquic.wire.parse_packet_header(pkt[at..pkt.len()], CID_LEN) else { return }
@@ -43,9 +46,18 @@ priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], now: u64) needs {
             c.streams.events.push_back(.ConnectionClosed { is_application: false, code: 0 })
             fail .VersionNegotiation
         }
+        let way = c.way_of(h.dcid, !(h.kind is .Short))
+        if at == 0 && fresh {
+            let w = way ?? 0
+            c.ways[w].came += pkt.len()
+            if c.ways[w].stuck {
+                c.ways[w].stuck = false
+                c.ways[w].net.amplification_blocked(false, now)
+            }
+        }
         let frame: u64 = 0
         let end = at + h.end
-        c.take_packet(pkt[at..end], pkt.len(), h, mut frame, now) catch { v => {
+        c.take_packet(way, pkt[at..end], pkt.len(), h, mut frame, now) catch { v => {
             let tls = v.code >= 0x100 && v.code < 0x200
             let why = v.why.clone()
             c.fault(v, frame, now)
@@ -57,7 +69,7 @@ priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], now: u64) needs {
 }
 
 /// `whole`: how long the datagram is. `frame`: the type of the frame at fault.
-priv fn Connection.take_packet(mut c: Connection, pkt: [u8], whole: u64, h: bquic.wire.PacketHeader, mut frame: u64, now: u64) needs { bquic.native.Native } fails { Violation } {
+priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], whole: u64, h: bquic.wire.PacketHeader, mut frame: u64, now: u64) needs { bquic.native.Native } fails { Violation } {
     let l: u64 = match h.kind {
         .Initial => INITIAL,
         .Handshake => HANDSHAKE,
@@ -67,13 +79,14 @@ priv fn Connection.take_packet(mut c: Connection, pkt: [u8], whole: u64, h: bqui
     }
     // RFC 9000, section 14.1.
     if l == INITIAL && c.role is .Server && whole < bquic.wire.MIN_INITIAL_DATAGRAM { return }
-    let ours = c.ways[0].mine.view_of().any { m => m.cid == h.dcid } || (l != APP && c.role is .Server && h.dcid == c.first_dcid)
-    if !ours {
+    let .Some(w) = way else {
         if l == APP && c.is_reset(pkt) { c.drain(CloseInfo { is_application: false, code: 0, frame_type: 0, reason: "the peer has lost the connection" }, now) }
         return
     }
+    // The handshake is path 0's, and only the client opens others.
+    if (l != APP && c.ways[w].id != 0) || (c.ways[w].stage == .Spare && c.role is .Client) { return }
     if l != APP && c.met && h.scid != c.ways[0].theirs[0].cid && !c.tls_done { return }
-    let largest = if l == APP { c.ways[0].nums.got.largest() } else { c.early[l].got.largest() }
+    let largest = if l == APP { c.ways[w].nums.got.largest() } else { c.early[l].got.largest() }
     c.head.clear()
     c.plain.clear()
     let ready = match l {
@@ -91,7 +104,7 @@ priv fn Connection.take_packet(mut c: Connection, pkt: [u8], whole: u64, h: bqui
         }
         return
     }
-    let opened = try c.unseal(l, pkt, h.pn_at, largest, now)
+    let opened = try c.unseal(l, w, pkt, h.pn_at, largest, now)
     let bare = match opened {
         .Ok(b) => b,
         .Err(_) => {
@@ -105,7 +118,7 @@ priv fn Connection.take_packet(mut c: Connection, pkt: [u8], whole: u64, h: bqui
     if c.plain.is_empty() { fail Violation { code: 0x0a, why: "a packet without frames" } }
     // Out of the connection for as long as its frames change that.
     let plain = std.mem.replace(mut c.plain, std.bytes.Bytes.new())
-    let done = try c.take_frames(l, bare.pn, plain.view_of(), h, mut frame, now)
+    let done = try c.take_frames(l, w, bare.pn, plain.view_of(), h, whole, mut frame, now)
     c.plain = move plain
     done?
 }
@@ -117,25 +130,25 @@ priv fn open_early(k: bquic.wire.Keys, pkt: [u8], pn_at: u64, largest: Option<u6
 }
 
 /// Takes the protection off, into `plain`, and notices when the peer changes its keys.
-priv fn Connection.unseal(mut c: Connection, l: u64, pkt: [u8], pn_at: u64, largest: Option<u64>, now: u64) -> bquic.wire.Bare needs { bquic.native.Native } fails { bquic.wire.Error } {
+priv fn Connection.unseal(mut c: Connection, l: u64, w: u64, pkt: [u8], pn_at: u64, largest: Option<u64>, now: u64) -> bquic.wire.Bare needs { bquic.native.Native } fails { bquic.wire.Error } {
     if l != APP {
         if l == INITIAL && c.initial.read is .Some(k) { return open_early(k, pkt, pn_at, largest, mut c.head, mut c.plain)? }
         if l == HANDSHAKE && c.handshake.read is .Some(k) { return open_early(k, pkt, pn_at, largest, mut c.head, mut c.plain)? }
         fail .Crypto
     }
     let .Some(k) = c.app.read else { fail .Crypto }
-    let path = c.ways[0].id
+    let path = c.ways[w].id
     let bare = k.unmask(pkt, pn_at, largest, mut c.head)?
     let sealed = pkt[pn_at + bare.pn_len..pkt.len()]
     if bare.phase() == c.phase {
         k.open(path, bare.pn, c.head.view_of(), sealed, mut c.plain)?
-        if c.ways[0].phase_from == .None {
-            c.ways[0].phase_from = .Some(bare.pn)
-            if c.before is .Some(_) { c.before_until = now + 3 * c.ways[0].net.pto() }
+        if c.ways[w].phase_from == .None {
+            c.ways[w].phase_from = .Some(bare.pn)
+            if c.before is .Some(_) { c.before_until = now + 3 * c.longest_pto() }
         }
         return bare
     }
-    let is_old = if c.ways[0].phase_from is .Some(from) { bare.pn < from } else { true }
+    let is_old = if c.ways[w].phase_from is .Some(from) { bare.pn < from } else { true }
     if is_old && c.before is .Some(b) {
         b.open(path, bare.pn, c.head.view_of(), sealed, mut c.plain)?
         return bare
@@ -143,8 +156,8 @@ priv fn Connection.unseal(mut c: Connection, l: u64, pkt: [u8], pn_at: u64, larg
     let .Some(n) = c.after else { fail .Crypto }
     n.open(path, bare.pn, c.head.view_of(), sealed, mut c.plain)?
     c.turn_keys()
-    c.ways[0].phase_from = .Some(bare.pn)
-    c.before_until = now + 3 * c.ways[0].net.pto()
+    c.ways[w].phase_from = .Some(bare.pn)
+    c.before_until = now + 3 * c.longest_pto()
     bare
 }
 
@@ -165,7 +178,7 @@ fn Connection.turn_keys(mut c: Connection) needs { bquic.native.Native } {
 /// Begins a key update (RFC 9001, section 6).
 pub fn Connection.initiate_key_update(mut c: Connection, now_ns: u64) needs { bquic.native.Native } fails { Error } {
     let _ = now_ns
-    let heard = if c.ways[0].nums.acked is .Some(a) && c.phase_sent is .Some(from) { a >= from } else { false }
+    let heard = if c.phase_sent is .Some((path, from)) && c.at_path(path) is .Some(w) && c.ways[w].nums.acked is .Some(a) { a >= from } else { false }
     if !c.confirmed || !heard || c.before is .Some(_) { fail .InvalidState { detail: "too early for new keys" } }
     c.turn_keys()
 }
@@ -182,7 +195,7 @@ priv fn Connection.drain(mut c: Connection, move why: CloseInfo, now: u64) {
     if c.life == .Open { c.streams.events.push_back(.ConnectionClosed { is_application: why.is_application, code: why.code }) }
     c.ended = .Some(move why)
     c.life = .Draining
-    c.until = now + 3 * c.ways[0].net.pto()
+    c.until = now + 3 * c.longest_pto()
 }
 
 /// The server wants to see that we are where we say (RFC 9000, section 17.2.5).
@@ -206,14 +219,20 @@ fn Connection.resend_crypto(mut c: Connection, l: u64) {
     c.crypto[l].out.on_lost(from, to - from, false)
 }
 
-priv fn Connection.take_frames(mut c: Connection, l: u64, pn: u64, plain: [u8], h: bquic.wire.PacketHeader, mut frame: u64, now: u64) needs { bquic.native.Native } fails { Violation } {
+priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain: [u8], h: bquic.wire.PacketHeader, whole: u64, mut frame: u64, now: u64) needs { bquic.native.Native } fails { Violation } {
     // An ACK is owed if one frame asks for it, which has to be known before the first one counts.
-    let (eliciting, at) = (false, 0u64)
-    while !eliciting && (bquic.wire.next_frame(plain, mut at) ?? .None) is .Some(f) { eliciting = f.is_ack_eliciting() }
-    let fresh = if l == APP { c.ways[0].nums.got.on_packet(pn, eliciting, .NotEct, now) } else { c.early[l].got.on_packet(pn, eliciting, .NotEct, now) }
+    let (eliciting, more, at) = (false, false, 0u64)
+    while !(eliciting && more) && (bquic.wire.next_frame(plain, mut at) ?? .None) is .Some(f) {
+        if f.is_ack_eliciting() { eliciting = true }
+        // Than questions whether we are there.
+        if !f.is_probing() { more = true }
+    }
+    let fresh = if l == APP { c.ways[w].nums.got.on_packet(pn, eliciting, .NotEct, now) } else { c.early[l].got.on_packet(pn, eliciting, .NotEct, now) }
     if !fresh { return }
     c.heard_at = now
     c.asked_at = NEVER
+    c.ways[w].heard_at = now
+    if c.ways[w].stage == .Spare { c.open_way(w, c.here, c.there, now) }
     if !c.met && l == INITIAL {
         // The server's own id, instead of the one we made up.
         c.met = true
@@ -233,8 +252,12 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, pn: u64, plain: [u8], 
         let .Some(f) = next else { break }
         if !f.allowed_in(kind) { fail Violation { code: 0x0a, why: "a frame that does not belong in this packet" } }
         if f is .Crypto { .. } { crypto = true }
-        c.take_frame(l, f, plain, h.dcid, now)?
+        c.take_frame(l, w, f, plain, h.dcid, whole, now)?
         if c.life == .Draining { return }
+    }
+    // Only the client moves (RFC 9000, section 9).
+    if l == APP && more && c.role is .Server && c.ways[w].stage == .Open && c.there != c.ways[w].remote && c.ways[w].nums.got.largest() == .Some(pn) {
+        c.follow(w, c.here, c.there, whole, now)
     }
     frame = 0
     if crypto { c.shake(now)? }
@@ -252,7 +275,7 @@ priv fn Connection.shake(mut c: Connection, now: u64) needs { bquic.native.Nativ
     }
 }
 
-priv fn Connection.take_frame(mut c: Connection, l: u64, f: bquic.wire.Frame, plain: [u8], dcid: bquic.wire.ConnectionId, now: u64) needs { bquic.native.Native } fails { Violation } {
+priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.Frame, plain: [u8], dcid: bquic.wire.ConnectionId, whole: u64, now: u64) needs { bquic.native.Native } fails { Violation } {
     match f {
         .Padding { .. } | .Ping | .DataBlocked { .. } | .StreamDataBlocked { .. } | .StreamsBlocked { .. } => {},
         .Ack(ack) => c.take_ack(l, ack, plain, now)?,
@@ -277,17 +300,21 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, f: bquic.wire.Frame, pl
                 c.streams.events.push_back(.DatagramReceived)
             }
         },
-        .NewConnectionId { path, seq, retire_prior_to, cid, reset_token } => {
-            if path != .None { fail Violation { code: 0x0a, why: "multipath was not agreed on" } }
-            c.take_new_id(0, Theirs { seq, cid, token: .Some(reset_token) }, retire_prior_to)?
-        },
-        .RetireConnectionId { path, seq } => {
-            if path != .None { fail Violation { code: 0x0a, why: "multipath was not agreed on" } }
-            c.take_retired(0, seq, dcid)?
-        },
-        .PathChallenge { data } => c.ways[0].answer = .Some(data),
-        // note: we send no challenge yet, so an answer is a late one at best.
-        .PathResponse { .. } => {},
+        .NewConnectionId { path, seq, retire_prior_to, cid, reset_token } => if c.named(path)? is .Some(i) { c.take_new_id(i, Theirs { seq, cid, token: .Some(reset_token) }, retire_prior_to)? },
+        .RetireConnectionId { path, seq } => if c.named(path)? is .Some(i) { c.take_retired(i, seq, dcid)? },
+        .PathChallenge { data } => if c.there == c.ways[w].remote { c.ways[w].answer = .Some(data) } else { c.on_stray(w, data, whole) },
+        .PathResponse { data } => c.on_answer(data, now),
+        .PathAbandon { path, code } => c.on_abandon(path, code, now)?,
+        .PathStatusBackup { path, seq } => c.on_status(path, true, seq)?,
+        .PathStatusAvailable { path, seq } => c.on_status(path, false, seq)?,
+        .MaxPathId { max } => c.on_max_path(max)?,
+        .AddAddress { seq, addr } => c.on_add_address(seq, addr)?,
+        .RemoveAddress { seq } => c.on_remove_address(seq)?,
+        .ReachOut { round, addr } => c.on_reach_out(round, addr, now)?,
+        .ObservedAddress { seq, addr } => c.on_observed(w, seq, addr)?,
+        // Nothing to do: whatever we allow we have said already.
+        .PathsBlocked { max } => { let _ = c.named(.Some(max))? },
+        .PathCidsBlocked { path, .. } => { let _ = c.named(.Some(path))? },
         .Close { code, frame, at, len } => c.drain(CloseInfo { is_application: false, code, frame_type: frame, reason: text_of(plain[at..at + len]) }, now),
         .CloseByApp { code, at, len } => c.drain(CloseInfo { is_application: true, code, frame_type: 0, reason: text_of(plain[at..at + len]) }, now),
         .HandshakeDone => {
@@ -295,15 +322,14 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, f: bquic.wire.Frame, pl
             c.confirm(now)
         },
         .NewToken { .. } => if c.role is .Server { fail Violation { code: 0x0a, why: "only a server gives tokens" } },
-        // We offered none of the others.
-        _ => fail Violation { code: 0x0a, why: "a frame of an extension that was not agreed on" },
     }
 }
 
 priv fn text_of(b: [u8]) -> str { std.text.from_utf8_slice(b) ?? "" }
 
 priv fn Connection.take_new_id(mut c: Connection, w: u64, id: Theirs, retire_to: u64) fails { Violation } {
-    if c.ways[w].theirs[0].cid.is_empty() { fail Violation { code: 0x0a, why: "a new id from a peer that has none" } }
+    if c.ways[w].stage == .Left { return }
+    if !c.ways[w].theirs.is_empty() && c.ways[w].theirs[0].cid.is_empty() { fail Violation { code: 0x0a, why: "a new id from a peer that has none" } }
     if retire_to > id.seq { fail Violation { code: 0x07, why: "an id that retires itself" } }
     let (known, path) = (false, c.ways[w].id)
     for t in c.ways[w].theirs {
@@ -321,7 +347,9 @@ priv fn Connection.take_new_id(mut c: Connection, w: u64, id: Theirs, retire_to:
         for t in std.mem.replace(mut c.ways[w].theirs, []) { if t.seq < retire_to { c.owe(.RetireId { path, seq: t.seq }) } else { kept.push(t) } }
         c.ways[w].theirs = move kept
     }
-    if c.ways[w].theirs.len() > CIDS || c.owed.len() > 4 * CIDS { fail Violation { code: 0x09, why: "more ids than we keep" } }
+    let back: u64 = 0
+    for x in c.owed { if x is .RetireId { .. } { back += 1 } }
+    if c.ways[w].theirs.len() > CIDS || back > 4 * CIDS * c.ways.len() { fail Violation { code: 0x09, why: "more ids than we keep" } }
 }
 
 priv fn id_none() -> Mine { Mine { seq: 0, cid: bquic.wire.ConnectionId.empty(), token: [0; 16] } }
@@ -342,8 +370,10 @@ priv fn Connection.take_retired(mut c: Connection, w: u64, seq: u64, used: bquic
 // What became of our packets.
 
 priv fn Connection.take_ack(mut c: Connection, l: u64, ack: bquic.wire.AckFrame, plain: [u8], now: u64) fails { Violation } {
-    if ack.path != .None { fail Violation { code: 0x0a, why: "multipath was not agreed on" } }
+    // On which path it comes says nothing: it names its own.
+    let found = c.named(ack.path)?
     bquic.wire.take_ack_ranges(plain, ack, mut c.nums) catch { _ => fail Violation { code: 0x07, why: "an ACK that makes no sense" } }
+    let .Some(w) = found else { return }
     c.ranges.clear()
     let i: u64 = 0
     while i + 1 < c.nums.len() {
@@ -352,11 +382,11 @@ priv fn Connection.take_ack(mut c: Connection, l: u64, ack: bquic.wire.AckFrame,
     }
     let delay = if l == APP { bquic.recovery.ack_delay_ns(ack.delay, c.peer.ack_delay_exponent) } else { 0 }
     let ecn: Option<bquic.recovery.Counts> = if ack.ecn is .Some(e) { .Some(bquic.recovery.Counts { ect0: e.ect0, ect1: e.ect1, ce: e.ce }) } else { .None }
-    c.ways[0].net.on_ack(space_of(l), c.ranges.view_of(), delay, ecn, now, mut c.news) catch { _ => fail Violation { code: 0x0a, why: "an ACK for a packet that was never sent" } }
-    if l == APP { c.ways[0].nums.acked = highest(c.ways[0].nums.acked, ack.largest) } else { c.early[l].acked = highest(c.early[l].acked, ack.largest) }
-    c.digest(0, now)
-    let s = c.ways[0].net.stats()
-    c.ways[0].nums.got.round_trip(s.smoothed_rtt)
+    c.ways[w].net.on_ack(space_of(l), c.ranges.view_of(), delay, ecn, now, mut c.news) catch { _ => fail Violation { code: 0x0a, why: "an ACK for a packet that was never sent" } }
+    if l == APP { c.ways[w].nums.acked = highest(c.ways[w].nums.acked, ack.largest) } else { c.early[l].acked = highest(c.early[l].acked, ack.largest) }
+    c.digest(w, now)
+    let s = c.ways[w].net.stats()
+    c.ways[w].nums.got.round_trip(s.smoothed_rtt)
     // Twice what may be under way, so that as much again is there when that is acknowledged.
     if c.config.max_stream_window > c.streams.room { c.streams.room = std.num.clamp(2 * s.window, c.streams.room, c.config.max_stream_window) }
 }
@@ -374,7 +404,7 @@ fn Connection.digest(mut c: Connection, w: u64, now: u64) {
     for pn in news.acked {
         items.clear()
         let is_new = if l == APP { c.ways[w].nums.log.settle(pn, .Acked, mut items) } else { c.early[l].log.settle(pn, .Acked, mut items) }
-        if is_new { for item in items { c.on_acked(w, l, item) } }
+        if is_new { for item in items { c.on_acked(l, item) } }
     }
     for pn in news.lost {
         items.clear()
@@ -394,20 +424,21 @@ fn Connection.digest(mut c: Connection, w: u64, now: u64) {
     c.news = move news
 }
 
-priv fn Connection.on_acked(mut c: Connection, w: u64, l: u64, item: Item) {
+priv fn Connection.on_acked(mut c: Connection, l: u64, item: Item) {
     match item {
         .Stream { .. } | .Reset { .. } => c.streams.on_acked(item),
         .Crypto { at, len } => c.crypto[l].out.on_acked(at, len, false),
-        .Ack { up_to } => if l == APP { c.ways[w].nums.got.forget(up_to) } else { c.early[l].got.forget(up_to) },
+        .Ack { path, up_to } => if l != APP { c.early[l].got.forget(up_to) } else if c.at_path(path) is .Some(i) { c.ways[i].nums.got.forget(up_to) },
         _ => {},
     }
 }
 
-priv fn Connection.on_lost(mut c: Connection, l: u64, item: Item) {
+fn Connection.on_lost(mut c: Connection, l: u64, item: Item) {
     match item {
         .Stream { .. } | .Reset { .. } | .StopSending { .. } | .MaxData | .MaxStreamData { .. } | .MaxStreams { .. } => c.streams.on_lost(item),
         .Crypto { at, len } => c.crypto[l].out.on_lost(at, len, false),
-        .NewId { .. } | .RetireId { .. } | .HandshakeDone => c.owe(item),
-        .Ack { .. } | .Ping | .Challenge { .. } => {},
+        .NewId { .. } | .RetireId { .. } | .HandshakeDone | .Abandon { .. } | .Status { .. } | .MaxPathId | .Address { .. } | .NoAddress { .. } | .ReachOut { .. } => c.owe(item),
+        .Observed { path } => if c.at_path(path) is .Some(w) { c.ways[w].tell = c.tells() },
+        .Ack { .. } | .Ping => {},
     }
 }
