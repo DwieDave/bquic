@@ -149,3 +149,88 @@ test "0-RTT goes on after a Retry" {
         assert p.ends[0].early_taken() == .Some(true)
     }
 }
+
+/// Whether all these frames can be read and may come in 0-RTT.
+fn may_be_early(frames: std.bytes.Bytes) -> bool {
+    let at: u64 = 0
+    loop {
+        match try bquic.wire.next_frame(frames.view_of(), mut at) {
+            .Ok(.Some(f)) => if !f.allowed_in(.ZeroRtt) { return false },
+            .Ok(.None) => return true,
+            .Err(_) => return false,
+        }
+    }
+}
+
+test "nonsense in 0-RTT does no harm, before, between and after the first message's two packets" {
+    let dice = std.rand.seeded(19)
+    // How many packets came before there were keys, with them, and after the handshake, and how many connections they ended.
+    let (soon, early, late, ended): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    provide { bquic.native.Native } {
+        for round in 0..600u64 {
+            let p = back_again(TransportConfig { enable_datagrams: round % 2 == 0, send_observed: true, take_observed: true, ..early_config() }, Line {}, round + 1)?
+            defer p.part()
+            let hello: Vec<std.bytes.Bytes> = []
+            loop {
+                let d = std.bytes.Bytes.new()
+                if p.ends[0].write_packet(mut d, p.now)? == 0 { break }
+                hello.push(move d)
+            }
+            assert hello.len() == 2
+            // The client loses its keys with the handshake.
+            let vile: Vec<std.bytes.Bytes> = []
+            for k in 0..40u64 {
+                let packet = std.bytes.Bytes.new()
+                let frames = if dice.below(40) == 0 { vile_path_frames(mut dice, true, [0, 1], [1], k) } else { vile_frames(mut dice, 0, 1_000) }
+                // What does not belong there ends the connection at once: few of that, or the rest is never tried.
+                while dice.below(40) > 0 && !may_be_early(frames) { frames = vile_frames(mut dice, 0, 1_000) }
+                while frames.len() < 4 { frames.push_byte(0) }
+                let _ = bquic.wire.put_long_header(mut packet, .ZeroRtt, p.ends[0].ways[0].theirs[0].cid, p.ends[0].ways[0].mine[0].cid, b"", 10 + k, 4)
+                if p.ends[0].zero.write is .Some(keys) { keys.seal(0, 10 + k, 4, 0, frames.view_of(), "", "", mut packet) }
+                vile.push(move packet)
+            }
+            // They swap places from time to time, and one of the nonsense may be the very first.
+            if dice.below(4) == 0 { hello.reverse() }
+            let none = try Connection.server_with_tls(p.ctx, vile[0].view_of(), p.config, end_at(1), end_at(0), p.now)
+            if move none is .Ok(c) {
+                c.destroy()
+                assert false
+            }
+            let made = Connection.server_with_tls(p.ctx, hello[0].view_of(), p.config, end_at(1), end_at(0), p.now)?
+            p.ends.push_linear(move made)
+            let (next, lives) = (0u64, true)
+            let gap = dice.below(4)
+            for i in 0..2u64 {
+                for _ in 0..if i == 0 { dice.below(3) } else { gap } {
+                    soon += 1
+                    lives = lives && p.survives(1, vile[next].view_of())
+                    next += 1
+                }
+                lives = lives && p.survives(1, hello[i].view_of())
+            }
+            for _ in 0..dice.below(5) {
+                if !lives { break }
+                if p.ends[1].zero.read is .Some(_) { early += 1 }
+                lives = p.survives(1, vile[next].view_of())
+                next += 1
+            }
+            // What the server wrote so far is lost; its timers bring it again.
+            let until = p.now + 5_000 * MS
+            while lives && p.now < until && !p.ends[1].is_handshake_completed() { if (try p.step()) is .Err(_) { break } }
+            while lives && next < vile.len() {
+                if p.ends[1].zero.read is .Some(_) { late += 1 }
+                lives = p.survives(1, vile[next].view_of())
+                next += 1
+            }
+            if !lives { ended += 1 }
+            for _ in 0..400u64 {
+                let .Some(at) = p.ends[1].next_expiry_ns() else { break }
+                p.now = std.num.max(p.now, at)
+                let _ = try p.ends[1].handle_expiry(p.now)
+                let _ = p.survives(1, "")
+            }
+            assert p.ends[1].is_closed()
+        }
+    }
+    assert soon > 1_000 && early > 200 && late > 200 && ended > 300
+}
