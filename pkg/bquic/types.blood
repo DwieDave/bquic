@@ -21,3 +21,111 @@ pub enum Error {
     OutOfMemory,
     InternalError { detail: str },
 }
+
+/// Congestion control algorithm: RFC 9438's, or BBRv3.
+@derive(Copy, Eq, Hash, Show)
+pub enum CongestionControl {
+    Cubic,
+    Bbr,
+}
+
+/// What we tell the peer it may do, and how we send.
+pub struct TransportConfig {
+    pub max_idle_timeout_ms: u64 = 30_000,
+    pub initial_max_data: u64 = 16_777_216,
+    pub initial_max_stream_data_bidi_local: u64 = 4_194_304,
+    pub initial_max_stream_data_bidi_remote: u64 = 4_194_304,
+    pub initial_max_stream_data_uni: u64 = 1_048_576,
+    pub initial_max_streams_bidi: u64 = 128,
+    pub initial_max_streams_uni: u64 = 128,
+    pub max_udp_payload_size: u64 = 1_452,
+    pub enable_datagrams: bool = false,
+    pub max_datagram_frame_size: u64 = 65_536,
+    pub keep_alive_ms: u64 = 0,
+    pub handshake_timeout_ms: u64 = 10_000,
+    pub congestion_control: CongestionControl = .Cubic,
+    pub grease_quic_bit: bool = true,
+    /// Server: lets the client move the connection to another path (`Connection.migrate`).
+    pub allow_migration: bool = false,
+    /// How far a stream's room to receive may grow from what it starts with. It doubles as long as the peer uses it up
+    /// within two round trips, so only while it is read. What a stream may hold to send grows as far. Up to the start:
+    /// never.
+    pub max_stream_window: u64 = 0,
+}
+
+/// How a connection ended: by QUIC itself or by the application.
+@derive(Eq, Show)
+pub struct CloseInfo {
+    pub is_application: bool,
+    pub code: u64,
+    pub frame_type: u64,
+    pub reason: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamRead {
+    pub bytes_read: u64,
+    pub fin: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamState {
+    pub readable_bytes: u64,
+    pub tx_queued_bytes: u64,
+    pub tx_writable_bytes: u64,
+    pub rx_fin: bool,
+    pub tx_fin_queued: bool,
+    pub tx_fin_sent: bool,
+    pub peer_reset: Option<u64>,
+    pub peer_stop_sending: Option<u64>,
+    pub closed: bool,
+}
+
+@derive(Eq, Show)
+pub struct ConnStats {
+    pub latest_rtt_ns: u64,
+    pub min_rtt_ns: u64,
+    pub smoothed_rtt_ns: u64,
+    pub rttvar_ns: u64,
+    pub cwnd: u64,
+    pub bytes_in_flight: u64,
+    pub pkt_sent: u64,
+    pub bytes_sent: u64,
+    pub pkt_recv: u64,
+    pub bytes_recv: u64,
+    pub pkt_lost: u64,
+    pub bytes_lost: u64,
+}
+
+/// What the peer said it takes.
+@derive(Eq, Show)
+pub struct RemoteParams {
+    pub max_idle_timeout_ns: u64,
+    pub initial_max_data: u64,
+    pub initial_max_stream_data_bidi_local: u64,
+    pub initial_max_stream_data_bidi_remote: u64,
+    pub initial_max_stream_data_uni: u64,
+    pub initial_max_streams_bidi: u64,
+    pub initial_max_streams_uni: u64,
+    pub max_udp_payload_size: u64,
+    pub max_datagram_frame_size: u64,
+    pub active_connection_id_limit: u64,
+}
+
+/// What `Connection.next_event` tells.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    HandshakeCompleted,
+    StreamOpened { id: bquic.wire.StreamId },
+    /// There is something to read, or the end. Told once until `stream_read` has taken all there is.
+    StreamReadable { id: bquic.wire.StreamId, fin: bool },
+    /// A write that was cut short can go on.
+    StreamWritable { id: bquic.wire.StreamId },
+    StreamReset { id: bquic.wire.StreamId, error_code: u64 },
+    StreamStopSending { id: bquic.wire.StreamId, error_code: u64 },
+    /// Both sides are finished. What was received can still be read.
+    StreamClosed { id: bquic.wire.StreamId, error_code: u64 },
+    DatagramReceived,
+    ConnectionClosed { is_application: bool, code: u64 },
+    ScidsChanged,
+}
