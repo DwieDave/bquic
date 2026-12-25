@@ -1,0 +1,234 @@
+namespace bquic.wire
+
+priv fn join(parts: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for part in parts { out.push_bytes(hex(part).view_of()) }
+    out
+}
+
+test "the client's Initial of RFC 9001, A.2, to the byte" {
+    let hello = join([
+        "060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c000004130113",
+        "02010000c000000010000e00000b6578616d706c652e636f6dff01000100000a00080006001d00170018001000070005",
+        "04616c706e000500050100000000003300260024001d00209370b2c9caa47fbabaf4559fedba753de171fa71f50f1ce1",
+        "5d43e994ec74d748002b0003020304000d0010000e0403050306030203080408050806002d00020101001c0002400100",
+        "3900320408ffffffffffffffff05048000ffff07048000ffff0801100104800075300901100f088394c8f03e51570806",
+        "048000ffff",
+    ])
+    let sealed = join([
+        "c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11d242b123dc9bd8bab936b47d92ec356c",
+        "0bab7df5976d27cd449f63300099f3991c260ec4c60d17b31f8429157bb35a1282a643a8d2262cad67500cadb8e7378c",
+        "8eb7539ec4d4905fed1bee1fc8aafba17c750e2c7ace01e6005f80fcb7df621230c83711b39343fa028cea7f7fb5ff89",
+        "eac2308249a02252155e2347b63d58c5457afd84d05dfffdb20392844ae812154682e9cf012f9021a6f0be17ddd0c208",
+        "4dce25ff9b06cde535d0f920a2db1bf362c23e596d11a4f5a6cf3948838a3aec4e15daf8500a6ef69ec4e3feb6b1d98e",
+        "610ac8b7ec3faf6ad760b7bad1db4ba3485e8a94dc250ae3fdb41ed15fb6a8e5eba0fc3dd60bc8e30c5c4287e53805db",
+        "059ae0648db2f64264ed5e39be2e20d82df566da8dd5998ccabdae053060ae6c7b4378e846d29f37ed7b4ea9ec5d82e7",
+        "961b7f25a9323851f681d582363aa5f89937f5a67258bf63ad6f1a0b1d96dbd4faddfcefc5266ba6611722395c906556",
+        "be52afe3f565636ad1b17d508b73d8743eeb524be22b3dcbc2c7468d54119c7468449a13d8e3b95811a198f3491de3e7",
+        "fe942b330407abf82a4ed7c1b311663ac69890f4157015853d91e923037c227a33cdd5ec281ca3f79c44546b9d90ca00",
+        "f064c99e3dd97911d39fe9c5d0b23a229a234cb36186c4819e8b9c5927726632291d6a418211cc2962e20fe47feb3edf",
+        "330f2c603a9d48c0fcb5699dbfe5896425c5bac4aee82e57a85aaf4e2513e4f05796b07ba2ee47d80506f8d2c25e50fd",
+        "14de71e6c418559302f939b0e1abd576f279c4b2e0feb85c1f28ff18f58891ffef132eef2fa09346aee33c28eb130ff2",
+        "8f5b766953334113211996d20011a198e3fc433f9f2541010ae17c1bf202580f6047472fb36857fe843b19f5984009dd",
+        "c324044e847a4f4a0ab34f719595de37252d6235365e9b84392b061085349d73203a4a13e96f5432ec0fd4a1ee65accd",
+        "d5e3904df54c1da510b0ff20dcc0c77fcb2c0e0eb605cb0504db87632cf3d8b4dae6e705769d1de354270123cb11450e",
+        "fc60ac47683d7b8d0f811365565fd98c4c8eb936bcab8d069fc33bd801b03adea2e1fbc5aa463d08ca19896d2bf59a07",
+        "1b851e6c239052172f296bfb5e72404790a2181014f3b94a4e97d117b438130368cc39dbb2d198065ae3986547926cd2",
+        "162f40a29f0c3c8745c0f50fba3852e566d44575c29d39a03f0cda721984b6f440591f355e12d439ff150aab7613499d",
+        "bd49adabc8676eef023b15b65bfc5ca06948109f23f350db82123535eb8a7433bdabcb909271a6ecbcb58b936a88cd4e",
+        "8f2e6ff5800175f113253d8fa9ca8885c2f552e657dc603f252e1a8e308f76f0be79e2fb8f5d5fbbe2e30ecadd220723",
+        "c8c0aea8078cdfcb3868263ff8f0940054da48781893a7e49ad5aff4af300cd804a6b6279ab3ff3afb64491c85194aab",
+        "760d58a606654f9f4400e8b38591356fbf6425aca26dc85244259ff2b19c41b9f96f3ca9ec1dde434da7d2d392b905dd",
+        "f3d1f9af93d1af5950bd493f5aa731b4056df31bd267b6b90a079831aaf579be0a39013137aac6d404f518cfd4684064",
+        "7e78bfe706ca4cf5e9c5453e9f7cfd2b8b4c8d169a44e55c88d4a9a7f9474241e221af44860018ab0856972e194cd934",
+    ])
+    provide { bquic.native.Native } {
+        let to = cid("8394c8f03e515708")
+        let keys = Keys.initial(to, true)
+        defer keys.wipe()
+        let padding = std.bytes.Bytes.zeroed(1_162 - hello.len())
+        let out = std.bytes.Bytes.new()
+        let _ = put_long_header(mut out, .Initial, to, ConnectionId.empty(), "", 2, 4)
+        keys.seal(0, 2, 4, 0, hello.view_of(), padding.view_of(), "", mut out)
+        assert out.view_of() == sealed.view_of()
+
+        let h = parse_packet_header(sealed.view_of(), 0)?
+        assert h.kind is .Initial && h.dcid == to && h.end == 1_200
+        let (head, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let bare = keys.unmask(sealed.view_of(), h.pn_at, .None, mut head)?
+        assert bare.pn == 2 && bare.pn_len == 4 && bare.is_proper()
+        assert head.view_of() == hex("c300000001088394c8f03e5157080000449e00000002").view_of()
+        keys.open(0, bare.pn, head.view_of(), sealed.view_range(head.len(), h.end), mut plain)?
+        assert plain.len() == 1_162 && plain.view_range(0, hello.len()) == hello.view_of()
+    }
+}
+
+test "the server's Initial of RFC 9001, A.3, to the byte" {
+    let payload = join([
+        "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a045a1200",
+        "130100002e00330024001d00209d3c940d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00",
+        "020304",
+    ])
+    let sealed = join([
+        "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a5816b6394100f37a1c69797554780bb3",
+        "8cc5a99f5ede4cf73c3ec2493a1839b3dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84",
+        "022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc42158407dd074ee",
+    ])
+    provide { bquic.native.Native } {
+        let keys = Keys.initial(cid("8394c8f03e515708"), false)
+        defer keys.wipe()
+        // Behind other bytes, as in a burst.
+        let out = std.bytes.Bytes.new()
+        out.push_bytes("before")
+        let _ = put_long_header(mut out, .Initial, ConnectionId.empty(), cid("f067a5502a4262b5"), "", 1, 2)
+        keys.seal(0, 1, 2, 6, payload.view_range(0, 5), payload.view_range(5, 50), payload.view_range(50, payload.len()), mut out)
+        assert out.view_range(6, out.len()) == sealed.view_of()
+    }
+}
+
+test "the Retry of RFC 9001, A.4, to the byte" {
+    let first = cid("8394c8f03e515708")
+    let packet = hex("ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba")
+    assert retry_is_genuine(packet.view_of(), first)
+    assert !retry_is_genuine(packet.view_of(), cid("8394c8f03e515709"))
+    let h = parse_packet_header(packet.view_of(), 0)?
+    assert h.kind is .Retry && packet.view_range(h.token_at, h.token_at + h.token_len) == b"token"
+    // Ours differs in the four bits that mean nothing, and so in the tag.
+    let out = std.bytes.Bytes.new()
+    put_retry(mut out, first, ConnectionId.empty(), cid("f067a5502a4262b5"), "token")
+    assert out.len() == packet.len() && retry_is_genuine(out.view_of(), first)
+    out.set(16, out.byte(16) ^ 1)
+    assert !retry_is_genuine(out.view_of(), first)
+    assert !retry_is_genuine(b"\xf0", first)
+}
+
+test "the ChaCha20 packet of RFC 9001, A.5, to the byte, and its key update" {
+    let secret = hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
+    provide { bquic.native.Native } {
+        let keys = Keys.from_secret(.ChaCha20, secret.view_of())?
+        defer keys.wipe()
+        let out = std.bytes.Bytes.new()
+        put_short_header(mut out, ConnectionId.empty(), 654_360_564, 3, false, false)
+        keys.seal(0, 654_360_564, 3, 0, b"\x01", "", "", mut out)
+        assert out.view_of() == hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb").view_of()
+        let (head, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let bare = keys.unmask(out.view_of(), 1, .Some(654_360_000), mut head)?
+        assert bare.pn == 654_360_564
+        keys.open(0, bare.pn, head.view_of(), out.view_range(4, out.len()), mut plain)?
+        assert plain.view_of() == b"\x01"
+
+        let next = keys.next()
+        defer next.wipe()
+        assert next.secret[0..32] == hex("1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9").view_of()
+        assert next.hp == keys.hp && next.chacha != keys.chacha && next.iv != keys.iv
+        assert (try next.open(0, bare.pn, head.view_of(), out.view_range(4, out.len()), mut plain)) is .Err(Error.Crypto)
+        assert plain.len() == 1
+    }
+}
+
+test "the keys of RFC 9001, A.1" {
+    provide { bquic.native.Native } {
+        let (client, server) = (Keys.initial(cid("8394c8f03e515708"), true), Keys.initial(cid("8394c8f03e515708"), false))
+        defer client.wipe()
+        defer server.wipe()
+        assert client.secret[0..32] == hex("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea").view_of()
+        assert client.iv == hex("fa044b2f42a3fd3b46fb255c").view_of()
+        assert client.hp[0..16] == hex("9f50449e04a0e810283a1e9933adedd2").view_of()
+        assert server.secret[0..32] == hex("3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b").view_of()
+        assert server.hp[0..16] == hex("c206b8d9b9f0f37644430b490eeaa314").view_of()
+    }
+}
+
+test "the nonce of a path, as in draft-ietf-quic-multipath-21, section 2.4" {
+    let iv: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut iv, hex("6b26114b9cba2b63a9e8dd4f").view_of())
+    assert packet_nonce(iv, 3, 54_321) == hex("6b2611489cba2b63a9e8097e").view_of()
+}
+
+test "every suite opens what it sealed, on its path only, and nothing that was touched" {
+    let suites: [Suite; 3] = [.Aes128, .Aes256, .ChaCha20]
+    let sizes: [u64; 9] = [0, 1, 2, 3, 4, 63, 1_200, 8_900, 16_000]
+    provide { bquic.native.Native } {
+        for suite in suites {
+            let secret = std.bytes.Bytes.zeroed(suite.secret_len())
+            secret.set(3, 9)
+            let keys = Keys.from_secret(suite, secret.view_of())?
+            defer keys.wipe()
+            let out = std.bytes.Bytes.new()
+            let (head, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            for size in sizes {
+                let data = std.bytes.Bytes.new()
+                data.resize(size, 0xa5)
+                out.clear()
+                put_short_header(mut out, cid("8394c8f03e515708"), 77, 1, true, false)
+                keys.seal(5, 77, 1, 0, data.view_range(0, size / 3), data.view_range(size / 3, size / 2), data.view_range(size / 2, size), mut out)
+                let bare = keys.unmask(out.view_of(), 9, .Some(76), mut head)?
+                assert bare.pn == 77 && bare.phase() && bare.is_proper()
+                plain.clear()
+                keys.open(5, 77, head.view_of(), out.view_range(10, out.len()), mut plain)?
+                // Short ones have PADDING in front.
+                let pad: u64 = if size < 3 { 3 - size } else { 0 }
+                assert plain.len() == pad + size && plain.view_range(pad, plain.len()) == data.view_of()
+                assert (try keys.open(4, 77, head.view_of(), out.view_range(10, out.len()), mut plain)) is .Err(Error.Crypto)
+                out.set(out.len() - 1, out.byte(out.len() - 1) ^ 1)
+                assert (try keys.open(5, 77, head.view_of(), out.view_range(10, out.len()), mut plain)) is .Err(Error.Crypto)
+                assert plain.len() == pad + size
+            }
+        }
+        assert (try { Keys.from_secret(.Aes256, [0u8; 32])?.wipe() }) is .Err(Error.Malformed)
+    }
+}
+
+test "an Initial with a long token" {
+    provide { bquic.native.Native } {
+        let to = cid("8394c8f03e515708")
+        let keys = Keys.initial(to, true)
+        defer keys.wipe()
+        let token = std.bytes.Bytes.zeroed(300)
+        let out = std.bytes.Bytes.new()
+        let _ = put_long_header(mut out, .Initial, to, to, token.view_of(), 0, 1)
+        keys.seal(0, 0, 1, 0, b"\x01", "", "", mut out)
+        let h = parse_packet_header(out.view_of(), 8)?
+        assert h.token_len == 300 && h.end == out.len()
+        let (head, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let bare = keys.unmask(out.view_of(), h.pn_at, .None, mut head)?
+        keys.open(0, bare.pn, head.view_of(), out.view_range(head.len(), h.end), mut plain)?
+        assert plain.view_of() == b"\x00\x00\x01"
+    }
+}
+
+test "packets of noise are unmasked and refused, or fail" {
+    let rng = std.rand.seeded(1)
+    provide { bquic.native.Native } {
+        let suites: [Suite; 3] = [.Aes128, .Aes256, .ChaCha20]
+        for suite in suites {
+            let secret = std.bytes.Bytes.zeroed(suite.secret_len())
+            let keys = Keys.from_secret(suite, secret.view_of())?
+            defer keys.wipe()
+            let (packet, head, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            for _ in 0..2_000 {
+                packet.clear()
+                for _ in 0..rng.below(80) { packet.push_byte(rng.below(256).to_u8()) }
+                if (try keys.unmask(packet.view_of(), rng.below(90), .Some(rng.next() & MAX_VARINT), mut head)) is .Ok(bare) {
+                    assert (try keys.open(0, bare.pn, head.view_of(), packet.view_range(head.len(), packet.len()), mut plain)) is .Err(Error.Crypto)
+                }
+                assert plain.len() == 0
+            }
+        }
+    }
+}
+
+/// The fuzzer's machine calls no C, so the mask is drawn too.
+test "fuzz: a header under any mask" (seed: u64, mut t: std.Tape) {
+    let bytes = any_header(mut t)
+    bytes.resize(bytes.len() + 24, 0x5a)
+    let packet = bytes.view_of()
+    let pn_at = 1 + t.pick(packet.len() - 20)
+    let mask: [u8; 16] = [0; 16]
+    for i in 0..5 { mask[i] = t.pick(256).to_u8() }
+    let largest: Option<u64> = if t.bool() { .Some(t.pick_any() & MAX_VARINT) } else { .None }
+    let head = std.bytes.Bytes.new()
+    let bare = uncover(packet, pn_at, mask, largest, mut head)
+    assert bare.pn <= MAX_VARINT && head.len() == pn_at + bare.pn_len
+    assert !retry_is_genuine(packet, ConnectionId.empty())
+}

@@ -2,4 +2,5 @@
 Package {
     name: "bquic.wire"
     version: "0.0.1"
+    deps: [Dep { name: "bquic.native", caps: [], allow_ffi: true }]
 }
