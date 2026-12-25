@@ -308,6 +308,10 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.F
         .PathStatusBackup { path, seq } => c.on_status(path, true, seq)?,
         .PathStatusAvailable { path, seq } => c.on_status(path, false, seq)?,
         .MaxPathId { max } => c.on_max_path(max)?,
+        .AddAddress { seq, addr } => c.on_add_address(seq, addr)?,
+        .RemoveAddress { seq } => c.on_remove_address(seq)?,
+        .ReachOut { round, addr } => c.on_reach_out(round, addr, now)?,
+        .ObservedAddress { seq, addr } => c.on_observed(w, seq, addr)?,
         // Nothing to do: whatever we allow we have said already.
         .PathsBlocked { max } => { let _ = c.named(.Some(max))? },
         .PathCidsBlocked { path, .. } => { let _ = c.named(.Some(path))? },
@@ -318,8 +322,6 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.F
             c.confirm(now)
         },
         .NewToken { .. } => if c.role is .Server { fail Violation { code: 0x0a, why: "only a server gives tokens" } },
-        // We offered none of the others.
-        _ => fail Violation { code: 0x0a, why: "a frame of an extension that was not agreed on" },
     }
 }
 
@@ -435,7 +437,8 @@ fn Connection.on_lost(mut c: Connection, l: u64, item: Item) {
     match item {
         .Stream { .. } | .Reset { .. } | .StopSending { .. } | .MaxData | .MaxStreamData { .. } | .MaxStreams { .. } => c.streams.on_lost(item),
         .Crypto { at, len } => c.crypto[l].out.on_lost(at, len, false),
-        .NewId { .. } | .RetireId { .. } | .HandshakeDone | .Abandon { .. } | .Status { .. } | .MaxPathId => c.owe(item),
+        .NewId { .. } | .RetireId { .. } | .HandshakeDone | .Abandon { .. } | .Status { .. } | .MaxPathId | .Address { .. } | .NoAddress { .. } | .ReachOut { .. } => c.owe(item),
+        .Observed { path } => if c.at_path(path) is .Some(w) { c.ways[w].tell = c.tells() },
         .Ack { .. } | .Ping => {},
     }
 }

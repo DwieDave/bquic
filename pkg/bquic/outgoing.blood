@@ -13,6 +13,7 @@ pub fn Connection.write_packet(mut c: Connection, mut out: std.bytes.Bytes, now_
         return c.write_bye(mut out, now)
     }
     if c.life != .Open { return 0 }
+    if !c.nat.found.is_empty() { c.open_found(now) }
     let aside = c.write_aside(mut out, now)
     if aside > 0 { return aside }
     let main = c.main()
@@ -64,7 +65,7 @@ priv fn Connection.has_due(c: Connection, w: u64, now: u64) -> bool {
 }
 
 /// The same without what goes whatever the window says.
-priv fn Connection.has_own(c: Connection, w: u64, now: u64) -> bool { c.ways[w].answer != .None || c.ways[w].ping || c.ways[w].ask_at <= now }
+priv fn Connection.has_own(c: Connection, w: u64, now: u64) -> bool { c.ways[w].answer != .None || c.ways[w].ping || c.ways[w].tell || c.ways[w].ask_at <= now }
 
 /// Whether there is something other than an ACK to send, apart from streams that have much. `main`: for what belongs to
 /// no path, too.
@@ -223,6 +224,16 @@ priv fn Connection.frame(c: Connection, item: Item) -> Option<bquic.wire.Frame> 
         .HandshakeDone => .Some(.HandshakeDone),
         .Ping => .Some(.Ping),
         .MaxPathId => .Some(.MaxPathId { max: c.paths_ours }),
+        .NoAddress { seq } => .Some(.RemoveAddress { seq }),
+        .Address { seq } => {
+            for o in c.nat.own { if o.seq == seq { return .Some(.AddAddress { seq, addr: o.addr }) } }
+            .None
+        },
+        .ReachOut { round, seq } => {
+            if round != c.nat.round { return .None }
+            for o in c.nat.own { if o.seq == seq { return .Some(.ReachOut { round, addr: o.addr }) } }
+            .None
+        },
         .Abandon { path, code } => .Some(.PathAbandon { path, code }),
         .RetireId { path, seq } => {
             let .Some(w) = c.at_path(path) else { return .None }
@@ -285,6 +296,11 @@ priv fn Connection.gather_app(mut c: Connection, w: u64, main: bool, room: u64, 
         c.ways[w].asks += 1
         c.wide = true
         c.notes[APP].push(.Ping)
+    }
+    if c.ways[w].tell && put_within(mut c.scraps[APP], .ObservedAddress { seq: c.observed, addr: c.ways[w].remote }, room) {
+        c.ways[w].tell = false
+        c.observed += 1
+        c.notes[APP].push(.Observed { path: c.ways[w].id })
     }
     if c.ways[w].ping && room > c.scraps[APP].len() {
         c.ways[w].ping = false

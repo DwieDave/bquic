@@ -41,7 +41,13 @@ Types: `TransportConfig`, `ClientConfig`, `ServerConfig`, `RawKeyConfig`, `Error
 
 `ConnectionId`, `StreamId`, `PacketHeader` and `parse_packet_header` are `bquic.wire`'s, because `wire` cannot depend on `bquic`. A caller names them there.
 
-New, for multipath: `Connection.open_path(local, remote, now) -> u32`, `.close_path(id, code, now)`, `.set_path_status(id, status)`, `.paths()`, and the events `PathOpened`, `PathClosed`, `AddressObserved`. `migrate` stays: with a peer that has multipath it opens a path and moves there, with others it is RFC 9000's migration.
+New, for multipath (`TransportConfig.max_paths` above 1, and the peer wants it too): `Connection.is_multipath`, `.open_path(local, remote, backup, now) -> u32` (client only), `.close_path(id, code, now)`, `.set_path_backup(id, backup)`, `.paths()`, `.addressed()` (from and to of the packet written last), and the events `PathOpened`, `PathClosed`, `PathStatus`. `migrate` stays: with a peer that has multipath it opens a path and moves there, with others it is RFC 9000's migration.
+
+New, for direct paths (`max_peer_addresses` above 0 on both sides, needs multipath): `Connection.add_address(addr)`, `.remove_address(addr)`, `.peer_addresses()`, `.reach_out(now)`, and the events `AddressAdded`, `AddressRemoved`. The server's `add_address` tells the client at once. Only the client begins a round, with `reach_out`, and it needs an address of its own first. A path that is found comes as `PathOpened` and is a backup until `set_path_backup(id, false)`. When to begin the next round is the application's to decide.
+
+New, for address discovery: `send_observed` and `take_observed`, each on its own, and the event `ObservedAddress { path, addr }`: where the peer sees us.
+
+`initiate_key_update` fails until the peer has acknowledged something under the present keys and the old ones are gone, three PTOs after a change, also after one of the peer's (RFC 9001, 6.5).
 
 ## What bquic.wire offers
 

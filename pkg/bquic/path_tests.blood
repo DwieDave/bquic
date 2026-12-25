@@ -17,11 +17,14 @@ linear struct Web {
     told: Vec<Event>,
     loses: u64,
     dice: Dice,
+    /// Between `end_at(2)` of the client and `end_at(40)` of the server there is a direct line, but what comes in there only
+    /// passes once something went out to where it is from: these did.
+    passed: Vec<(std.sys.SocketAddr, std.sys.SocketAddr)>,
 }
 
 fn web(config: TransportConfig) -> Web needs { bquic.native.Native } fails { Error } {
     let Pair { ends, ctx, config: same, .. } = pair_up(config, Line {}, 1, "echo", "echo")?
-    Web { ends: move ends, ctx: move ctx, config: move same, air: [], now: 1_000, cut: [], shown: .None, told: [], loses: 0, dice: Dice { state: 7 } }
+    Web { ends: move ends, ctx: move ctx, config: move same, air: [], now: 1_000, cut: [], shown: .None, told: [], loses: 0, dice: Dice { state: 7 }, passed: [] }
 }
 
 fn Web.part(move p: Web) needs { bquic.native.Native } {
@@ -33,6 +36,12 @@ fn Web.part(move p: Web) needs { bquic.native.Native } {
 /// The client's first line takes 20 ms, the others 5.
 fn Web.fly(mut p: Web, i: u64, bytes: std.bytes.Bytes) {
     let (from, to) = p.ends[i].addressed()
+    if to == end_at(40) || (i == 1 && to == end_at(2) && p.config.max_peer_addresses > 0) {
+        from = if i == 0 { end_at(2) } else { end_at(40) }
+        let open = p.passed.contains((to, from))
+        if !p.passed.contains((from, to)) { p.passed.push((from, to)) }
+        if !open { return }
+    }
     let line = if i == 0 { from } else { to }
     if p.shown is .Some(s) {
         if i == 0 && from == end_at(0) { from = s }
@@ -63,7 +72,7 @@ fn Web.step(mut p: Web) needs { bquic.native.Native } fails { Error } {
             later.push(Parcel { at: f.at, from: f.from, to: f.to, bytes: f.bytes.clone() })
             continue
         }
-        let i: u64 = if f.to == end_at(1) { 1 } else { 0 }
+        let i: u64 = if f.to == end_at(1) || f.to == end_at(40) { 1 } else { 0 }
         if i == p.ends.len_linear() {
             let made = Connection.server_with_tls(p.ctx, f.bytes.view_of(), p.config, f.to, f.from, p.now)?
             p.ends.push_linear(move made)
@@ -142,7 +151,7 @@ test "more paths come and go than there can be at once" {
         for i in 1..20u64 {
             let id = p.ends[0].open_path(end_at(1 + i), end_at(1), false, p.now)?
             // The first question may get lost, and nothing is known yet about how long an answer takes.
-            p.run(3_000)?
+            for _ in 0..20u64 { if !p.told.contains(.PathOpened { id }) { p.run(1_000)? } }
             assert p.told.contains(.PathOpened { id })
             p.ends[0].close_path(last, PATH_NOT_WANTED, p.now)?
             p.run(1_500)?
@@ -206,5 +215,32 @@ test "a client moves its path, if the server lets it" {
         defer q.part()
         q.run(200)?
         assert (try q.ends[0].migrate(end_at(2), end_at(1), q.now)).is_err()
+    }
+}
+
+test "both ends find a direct path through their routers" {
+    provide { bquic.native.Native } {
+        for loses in [0u64, 20] {
+            let p = web(TransportConfig { max_peer_addresses: 8, send_observed: true, take_observed: true, ..several() })?
+            defer p.part()
+            p.loses = loses
+            p.run(1_000)?
+            assert p.told.contains(.ObservedAddress { path: 0, addr: end_at(0) })
+            p.ends[1].add_address(end_at(40))?
+            p.ends[1].add_address(end_at(9))?
+            p.ends[1].remove_address(end_at(9))
+            p.run(2_000)?
+            assert p.ends[0].peer_addresses() == [end_at(40)] && p.told.contains(.AddressAdded { addr: end_at(40) })
+            p.ends[0].add_address(end_at(2))?
+            p.ends[0].reach_out(p.now)?
+            p.run(3_000)?
+            assert p.told.contains(.PathOpened { id: 1 }) && p.told.contains(.ObservedAddress { path: 1, addr: end_at(2) })
+            assert p.line_of(0) == .Some(end_at(0))
+            p.ends[0].set_path_backup(1, false)?
+            p.ends[0].set_path_backup(0, true)?
+            p.run(2_000)?
+            assert p.line_of(0) == .Some(end_at(2)) && p.line_of(1) == .Some(end_at(2)) && p.talks(3_000)?
+            assert p.ends[0].stats().smoothed_rtt_ns < 15_000_000
+        }
     }
 }
