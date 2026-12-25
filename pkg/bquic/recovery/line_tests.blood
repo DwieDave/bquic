@@ -339,6 +339,12 @@ test "a line shared with CUBIC: BBR takes more where the queue is short, about h
     assert deep[0] >= 40 && deep[1] >= 35 && deep[0] + deep[1] >= 95
 }
 
+test "a CUBIC that comes to a line with a BBR on it is not starved" {
+    // The start at which it was, 98 to 1, while one short round trip was enough to leave out ProbeRTT.
+    let one = share([.Bbr, .Cubic], 20 * MS, 12_500_000, 2_500_000, 937 * MS, 80)?
+    assert one[1] >= 25
+}
+
 test "a line shared by two BBRs: the later one gets its part, and the queue stays a part of the round trip" {
     let deep = shares(.Bbr, .Bbr, 2_500_000)?
     assert deep[1] >= 37 && deep[0] + deep[1] >= 95 && deep[2] <= 50
