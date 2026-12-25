@@ -11,7 +11,10 @@ pub fn Connection.read_packet(mut c: Connection, pkt: [u8], local_addr: std.sys.
     c.pkt_recv += 1
     c.bytes_recv += pkt.len()
     c.ways[0].came += pkt.len()
-    if !c.ways[0].proven { c.ways[0].net.amplification_blocked(false, now) }
+    if c.ways[0].stuck {
+        c.ways[0].stuck = false
+        c.ways[0].net.amplification_blocked(false, now)
+    }
     if c.life == .Closing {
         // Whoever sends on is told again, but ever more rarely.
         c.knocks += 1
@@ -28,6 +31,18 @@ priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], now: u64) needs {
     let at: u64 = 0
     while at < pkt.len() {
         let .Ok(h) = try bquic.wire.parse_packet_header(pkt[at..pkt.len()], CID_LEN) else { return }
+        if h.kind is .VersionNegotiation {
+            // Only an answer to our very first packets counts (RFC 9000, section 6.2).
+            if c.role is .Server || c.met || c.retry_scid != .None || h.dcid != c.ways[0].mine[0].cid || h.scid != c.first_dcid { return }
+            let i = h.token_at
+            while i < h.token_at + h.token_len {
+                if std.bytes.load_u32_be(pkt[at..pkt.len()], i) == VERSION_1 { return }
+                i += 4
+            }
+            c.life = .Closed
+            c.streams.events.push_back(.ConnectionClosed { is_application: false, code: 0 })
+            fail .VersionNegotiation
+        }
         let frame: u64 = 0
         let end = at + h.end
         c.take_packet(pkt[at..end], pkt.len(), h, mut frame, now) catch { v => {

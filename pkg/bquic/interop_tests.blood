@@ -1,0 +1,132 @@
+/// Against iroh 1.7.0 itself, on 127.0.0.1 only: blood-iroh's `iroh-interop`, whose path is in `IROH_INTEROP`. Without
+/// it these tests pass without having tested anything, and say so with `--show-output`.
+namespace bquic
+
+/// None: no peer was named. One that was named has to be there.
+fn peer_path() -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    let path = std.sys.Env.var("IROH_INTEROP")
+    if path is .None { std.sys.Stdio.eprintln("SKIPPED a test against iroh: no IROH_INTEROP") }
+    path
+}
+
+fn is_there(path: Option<str>) -> bool needs { std.sys.Fs } { if path is .Some(p) { std.sys.Fs.exists(p) ?? false } else { true } }
+
+fn start(path: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(path)
+    cmd.args = args.clone()
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// What a test waited for in vain, and what there was instead.
+@derive(Show)
+struct Missing { what: str, instead: str }
+
+/// The rest of the first line that begins with `word`, if the peer has printed it within `wait` ns.
+fn heard(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str, wait: u64) -> Option<str> fails { std.sys.IoError, std.Malformed } {
+    let _ = child.read_stdout_within(mut seen, wait) catch { std.sys.IoError { kind: .TimedOut, .. } => 0, e => fail e }
+    for line in seen.to_str()?.lines() { if line.starts_with("$word ") { return .Some(line[word.len() + 1..line.len()].clone()) } }
+    .None
+}
+
+fn said(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str) -> str fails { std.sys.IoError, std.Malformed, Missing } {
+    for _ in 0..50 { if heard(mut child, mut seen, word, 200_000_000)? is .Some(text) { return text } }
+    fail Missing { what: "the peer's '$word'", instead: seen.to_str()? }
+}
+
+/// Sends what there is and takes what comes, for at most 5 ms.
+fn pump(mut c: Connection, fd: std.os.Fd, mut b: Burst, local: std.sys.SocketAddr) needs { bquic.native.Native, std.sys.Clock } fails { Error } {
+    loop {
+        let full = c.write_burst(mut b, std.sys.Clock.now())?
+        if b.len() > 0 { b.send(fd, 0, b.len()) }
+        if !full { break }
+    }
+    let until = std.sys.Clock.now() + 5_000_000
+    while std.sys.Clock.now() < until {
+        b.receive(fd)?
+        if b.len() == 0 { continue }
+        for i in 0..b.len() { if b.addr(i) is .Some(from) { c.read_packet(b.packet(i), local, from, std.sys.Clock.now())? } }
+        break
+    }
+    if c.next_expiry_ns() is .Some(at) && at <= std.sys.Clock.now() { c.handle_expiry(std.sys.Clock.now())? }
+}
+
+test "iroh takes our connection and echoes" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        let child = start(path, ["serve"])?
+        defer child.abort()
+        let seen = std.bytes.Bytes.new()
+        let id: [u8; 32] = [0; 32]
+        let _ = std.enc.hex_decode(said(mut child, mut seen, "id")?, mut id)?
+        let to = std.sys.SocketAddr.parse(said(mut child, mut seen, "addr")?)?
+        let fd = udp()?
+        defer close(move fd)
+        tune(fd)
+        let ctx = ClientTlsCtx.with_raw_key(RawKeyConfig { groups: "X25519MLKEM768", ..raw_key(1, "interop/1") }, id)?
+        defer ctx.close()
+        let c = Connection.client_with_tls(ctx, "", TransportConfig {}, place(fd)?, to, std.sys.Clock.now())?
+        defer c.destroy()
+        let (b, back, ended) = (Burst.new(), std.bytes.Bytes.new(), false)
+        let until = std.sys.Clock.now() + 5_000_000_000
+        while !c.is_handshake_completed() && std.sys.Clock.now() < until { pump(mut c, fd, mut b, place(fd)?)? }
+        assert c.is_handshake_completed() && c.peer_raw_key() == .Some(id)
+        let stream = c.open_bidi_stream()?
+        let _ = c.stream_write(stream, "hello from blood", true)?
+        while !ended && std.sys.Clock.now() < until {
+            pump(mut c, fd, mut b, place(fd)?)?
+            while c.next_event() is .Some(e) { if e is .StreamReadable { .. } { ended = c.stream_read(stream, mut back, 1_000)?.fin } }
+        }
+        assert ended && back.view_of() == b"hello from blood"
+        let bye = std.bytes.Bytes.new()
+        assert c.close(7, "done", mut bye, std.sys.Clock.now())? > 0
+        let _ = std.sys.Net.send_to(fd, to, bye.view_of())?
+        let why = said(mut child, mut seen, "closed")?
+        assert why == "closed by peer: done (code 7)"
+    }
+}
+
+test "iroh connects to us and gets its echo" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        let fd = udp()?
+        defer close(move fd)
+        tune(fd)
+        let here = place(fd)?
+        let ctx = ServerTlsCtx.with_raw_key(raw_key(2, "interop/1"))?
+        defer ctx.close()
+        // iroh wants the id in hex.
+        let id = std.enc.hex_str(std.crypto.ed25519_public([2; 32]))
+        let child = start(path, ["connect", move id, "--addr", here.text()])?
+        defer child.abort()
+        let (seen, b) = (std.bytes.Bytes.new(), Burst.new())
+        let until = std.sys.Clock.now() + 5_000_000_000
+        let lines: Vec<Connection> = Vec.new_linear()
+        defer std.Vec.drain_with(move lines) { move c => c.destroy() }
+        while lines.len_linear() == 0 && std.sys.Clock.now() < until {
+            b.receive(fd)?
+            for i in 0..b.len() {
+                let .Some(from) = b.addr(i) else { continue }
+                if lines.len_linear() == 0 {
+                    let made = Connection.server_with_tls(ctx, b.packet(i), TransportConfig {}, here, from, std.sys.Clock.now())?
+                    lines.push_linear(move made)
+                }
+                lines[0].read_packet(b.packet(i), here, from, std.sys.Clock.now())?
+            }
+        }
+        while !lines[0].is_draining() && std.sys.Clock.now() < until {
+            pump(mut lines[0], fd, mut b, here)?
+            while lines[0].next_event() is .Some(e) {
+                let .StreamReadable { id: stream, .. } = e else { continue }
+                let got = std.bytes.Bytes.new()
+                let r = lines[0].stream_read(stream, mut got, 1_000)?
+                let _ = lines[0].stream_write(stream, got.view_of(), r.fin)?
+            }
+        }
+        assert said(mut child, mut seen, "echo")? == "hello from rust"
+        assert lines[0].close_info() == .Some(CloseInfo { is_application: true, code: 0, frame_type: 0, reason: "done" })
+    }
+}
