@@ -1,0 +1,131 @@
+/// Many packets with one call to the system. From blood-iroh, where it stands beside Blood's package `quic`.
+namespace bquic
+
+/// How many packets a `Burst` holds.
+pub const BURST: u64 = 64
+/// The longest packet that a connection sends, where a path carries more than Ethernet's 1,452 bytes. It finds out
+/// which do, for which its socket needs `tune`.
+pub const JUMBO: u64 = 8_940
+/// The room one packet that comes in gets. What is longer is cut, and no such packet is ours.
+priv const SLOT: u64 = 9_216
+/// What a socket's buffers in the system should hold.
+priv const SOCKET_BYTES: u32 = 4_194_304
+
+const NOWHERE: bquic.native.Addr = bquic.native.Addr { ip: [0; 16], scope_id: 0, port: 0, family: 0, pad: 0 }
+
+fn addr_of_raw(r: bquic.native.Addr) -> Option<std.sys.SocketAddr> {
+    match r.family {
+        4 => .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([r.ip[0], r.ip[1], r.ip[2], r.ip[3]]), r.port)),
+        6 => .Some(std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(r.ip), r.port, r.scope_id)),
+        _ => .None,
+    }
+}
+
+fn raw_addr_of(addr: std.sys.SocketAddr) -> bquic.native.Addr {
+    match addr {
+        .V4 { ip, port } => {
+            let o = ip.octets()
+            bquic.native.Addr { ip: [o[0], o[1], o[2], o[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port, family: 4, ..NOWHERE }
+        },
+        .V6 { ip, port, scope_id } => bquic.native.Addr { ip: ip.octets(), scope_id, port, family: 6, pad: 0 },
+    }
+}
+
+/// Packets on their way in or out, and where each comes from or goes. It takes `BURST` times 9 KiB, so keep one
+/// for as long as there is much to do, and use it again.
+pub struct Burst {
+    bytes: std.bytes.Bytes,
+    sizes: Vec<u32>,
+    addrs: Vec<bquic.native.Addr>,
+    /// Where each packet begins.
+    starts: Vec<u64>,
+    len: u64,
+}
+
+pub fn Burst.new() -> Burst {
+    let (sizes, addrs, starts): (Vec<u32>, Vec<bquic.native.Addr>, Vec<u64>) = ([], [], [])
+    for _ in 0..BURST {
+        sizes.push(0)
+        addrs.push(NOWHERE)
+        starts.push(0)
+    }
+    Burst { bytes: std.bytes.Bytes.zeroed(BURST * SLOT), sizes, addrs, starts, len: 0 }
+}
+
+pub fn Burst.len(b: Burst) -> u64 { b.len }
+
+pub fn Burst.packet(b: Burst, i: u64) -> [u8] from { b } { b.bytes.view_of()[b.starts[i]..b.starts[i] + b.sizes[i].to_u64()] }
+
+/// Where packet `i` comes from or goes to.
+pub fn Burst.addr(b: Burst, i: u64) -> Option<std.sys.SocketAddr> { addr_of_raw(b.addrs[i]) }
+
+/// How many packets from `i` on go to the same address and could be cut out of one piece again: all as long as
+/// the first, only the last may be shorter.
+pub fn Burst.alike(b: Burst, i: u64) -> u64 {
+    let n: u64 = 1
+    while i + n < b.len && b.addrs[i + n] == b.addrs[i] && b.sizes[i + n] <= b.sizes[i] && b.sizes[i + n - 1] == b.sizes[i] { n += 1 }
+    n
+}
+
+/// Packets `i` to `i + n` in one piece.
+pub fn Burst.piece(b: Burst, i: u64, n: u64) -> [u8] from { b } { b.bytes.view_of()[b.starts[i]..b.starts[i + n - 1] + b.sizes[i + n - 1].to_u64()] }
+
+/// Makes `fd`, the system's own as for `receive`, fit for a connection: it sends every packet whole or not at all,
+/// as RFC 9000, section 14 asks, and has room for all that streams may have under way.
+pub fn tune(fd: std.os.Fd) needs { bquic.native.Native } {
+    bquic.native.Native.whole_udp_fd(fd.borrow().raw_fd())
+    let _ = bquic.native.Native.tune_udp_fd(fd.borrow().raw_fd(), SOCKET_BYTES)
+}
+
+/// Fills `b` with what the UDP socket `fd` has, without waiting. `fd` has to be the system's own:
+/// `std.sys.Net.native_fd` says so.
+pub fn Burst.receive(mut b: Burst, fd: std.os.Fd) needs { bquic.native.Native } fails { Error } {
+    b.len = 0
+    let got = std.ffi.CSize.from_u64(0)
+    let rc = bquic.native.Native.udp_recv_batch(
+        fd.borrow().raw_fd(), mut b.bytes.slice_mut(0, BURST * SLOT), std.ffi.CSize.from_u64(SLOT), mut b.sizes.slice_mut(0, BURST), mut b.addrs.slice_mut(0, BURST),
+        std.ffi.CSize.from_u64(BURST), mut got,
+    )
+    if rc != 0 { fail Error.IoError { detail: "UDP batch recv failed" } }
+    b.len = got.to_u64()
+    for i in 0..b.len {
+        b.starts[i] = i * SLOT
+        b.sizes[i] = std.num.min(b.sizes[i], SLOT.to_u32())
+    }
+}
+
+/// Sends packets `i` to `i + n`, which all go to the address of the first, over `fd` as for `receive`. One that
+/// can't go, being too long or without room, is lost, and those after it still have their turn.
+pub fn Burst.send(b: Burst, fd: std.os.Fd, i: u64, n: u64) needs { bquic.native.Native } {
+    let to = b.addrs[i]
+    let (at, end) = (i, i + n)
+    while at < end {
+        let sent = std.ffi.CSize.from_u64(0)
+        let _ = bquic.native.Native.udp_send_batch(fd.borrow().raw_fd(), mut to, b.piece(at, end - at), b.sizes.view_of()[at..end], std.ffi.CSize.from_u64(end - at), mut sent)
+        at += std.num.max(sent.to_u64(), 1)
+    }
+}
+
+/// A socket on the port of `fd` that only talks with `to`, ready for `send_on` and `receive`: sending one packet costs
+/// half as much there. None where the system can't, and on Linux; then `fd` serves for `to` as for all others.
+pub fn beside(fd: std.os.Fd, to: std.sys.SocketAddr) -> Option<std.os.Fd> needs { bquic.native.Native } {
+    let raw = raw_addr_of(to)
+    let made = bquic.native.Native.udp_beside(fd.borrow().raw_fd(), mut raw)
+    if made < 0 { return .None }
+    let own = std.os.from_raw(made)
+    tune(own)
+    .Some(move own)
+}
+
+/// Like `send`, over a socket from `beside`. False when that takes no more packets.
+pub fn Burst.send_on(b: Burst, fd: std.os.Fd, i: u64, n: u64) -> bool needs { bquic.native.Native } {
+    let nobody = NOWHERE
+    let (at, end) = (i, i + n)
+    while at < end {
+        let sent = std.ffi.CSize.from_u64(0)
+        let rc = bquic.native.Native.udp_send_batch(fd.borrow().raw_fd(), mut nobody, b.piece(at, end - at), b.sizes.view_of()[at..end], std.ffi.CSize.from_u64(end - at), mut sent)
+        if rc != 0 && rc != -1 { return false }
+        at += std.num.max(sent.to_u64(), 1)
+    }
+    true
+}

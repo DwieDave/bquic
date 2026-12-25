@@ -17,9 +17,17 @@ Package {
             "bquic_tls_take",
             "bquic_tls_alpn",
             "bquic_tls_peer_key",
+            "bquic_whole_udp_fd",
+            "bquic_tune_udp_fd",
+            "bquic_udp_beside",
+            "bquic_peer_of_fd",
+            "bquic_udp_send_batch",
+            "bquic_udp_recv_batch",
+            "bquic_udp_send_each",
+            "bquic_udp_recv_each",
         ]
         common: Link {
-            c_sources: ["mask.c", "tls.c"]
+            c_sources: ["mask.c", "tls.c", "udp.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
             libs: ["ssl", "crypto"]
         }
