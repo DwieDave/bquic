@@ -18,11 +18,11 @@ A `Connection` has no socket and no clock. The program gives it the packets that
 | `bquic.native` | `pkg/bquic/native` | OpenSSL's TLS 1.3 handshake, one AES block for header protection, UDP in bursts | all of it: three files, and OpenSSL 3.5.10 |
 | `bquic.speed` | `pkg/bquic/speed` | a program that times key presses beside a stream | none |
 
-[`CONTRACT.md`](pkg/bquic/CONTRACT.md) says how they fit together. It is ahead of the code in places.
+[`CONTRACT.md`](pkg/bquic/CONTRACT.md) says how they fit together. It also lists what is not there yet.
 
-**There today:** RFC 9000, 9001 and 9002, with Retry, version negotiation, key updates and moving to another address; datagrams (RFC 9221); raw public keys instead of certificates (RFC 7250), which is what iroh uses; several paths in one connection, as iroh speaks draft-ietf-quic-multipath; iroh's address discovery and NAT traversal; the search for the longest packet a path takes (RFC 8899); CUBIC (RFC 9438) and BBRv3 (draft-ietf-ccwg-bbr).
+**There today:** RFC 9000, 9001 and 9002, with Retry, version negotiation, key updates and moving to another address; datagrams (RFC 9221); certificates, and raw public keys instead of them (RFC 7250), which is what iroh uses; TLS over any byte stream, which blood-iroh's https relay needs; stateless resets; several paths in one connection, as iroh speaks draft-ietf-quic-multipath; iroh's address discovery and NAT traversal; marks of congestion (ECN), sent and counted; the search for the longest packet a path takes (RFC 8899); CUBIC (RFC 9438) and BBRv3 (draft-ietf-ccwg-bbr).
 
-**Not there:** certificates, TLS over TCP, which blood-iroh's https relay needs, 0-RTT, sending a stateless reset (one that comes is understood), marks of congestion (ECN) on the sockets, the frames that say a sender is blocked, HyStart++ for CUBIC, and sharing one connection's load between equal paths.
+**Not there:** 0-RTT, HyStart++ for CUBIC, and sharing one connection's load between equal paths.
 
 BBR differs from its draft in five places. Four are marked "Not in the draft" in [`bbr.blood`](pkg/bquic/recovery/bbr.blood). The fifth is what a mark of congestion (ECN CE) does, which the draft leaves open: here it counts as a loss.
 
@@ -53,8 +53,8 @@ All of it on one Mac with Apple silicon.
 | Bytes from the network fail and never trap | generated input for headers, frames, transport parameters and acknowledgements. `blood test` runs eight cases of each |
 | Streams, datagrams, Retry, key updates and several paths work, over lines that lose, repeat and mix up packets | two connections in one test program, on a line and a clock that are made up |
 | Loss detection, BBR and CUBIC | a simulated line with a delay, a speed, a queue and losses. Also two connections on one line, and a path that becomes longer |
-| Address discovery and NAT traversal | two connections in one test program again, behind simulated routers, with no loss and with 20 %. **Not yet tried with iroh** |
-| It speaks with iroh 1.7.0 | `interop_tests.blood`, over UDP on 127.0.0.1: a handshake and an echo, with either side calling, and a connection that goes on over twelve more paths, one after another, while keys change. Five runs of five passed at commit `9e84760` |
+| Address discovery and NAT traversal | two connections in one test program again, behind simulated routers, with no loss and with 20 %. NAT traversal with iroh too, see the next row; **address discovery not yet** |
+| It speaks with iroh 1.7.0 | `interop_tests.blood`, over UDP on 127.0.0.1: a handshake and an echo, with either side calling, and a connection that goes on over twelve more paths, one after another, while keys change. Five runs of five passed at commit `9e84760`. NAT traversal, ten runs of ten: we start behind a socket that passes packets on, find the way to iroh without it and go on there; and iroh, which was told one address of ours, opens a path to the other |
 | It carries a stream and key presses together, with bquic at both ends and with iroh at either | `bquic.speed` through blood-iroh's `line.c`, which delays packets between two programs on one Mac. One run of each, so it says that it works and not how well |
 
 ## Not verified
@@ -63,7 +63,7 @@ All of it on one Mac with Apple silicon.
 - **Speed:** nobody has measured it under controlled conditions. The tests' numbers come from a simulation.
 - **Real networks:** every packet so far stayed on one machine. No real router and no real relay was in between.
 - **Other peers:** it has met iroh 1.7.0 and itself, no other QUIC implementation.
-- **Congestion marks** (ECN): `bquic.recovery` has the rules, tested by themselves, but no packet has carried a mark yet.
+- **Congestion marks** (ECN): `bquic.recovery` has the rules, tested by themselves, and between two sockets on one Mac each packet kept its mark. No router has set one, and none has gone to iroh.
 - **The C** has not been run under sanitizers, and **the script** that builds OpenSSL has not been run in this repository's form. The libraries are blood-iroh's, to the byte.
 
 ## Licence

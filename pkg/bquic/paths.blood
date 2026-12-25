@@ -104,7 +104,7 @@ fn Connection.give_ids(mut c: Connection, w: u64) needs { bquic.native.Native } 
     let most = std.num.min(if id == 0 { CIDS } else { SPARE_CIDS }, c.peer.active_connection_id_limit)
     while c.ways[w].mine.len() < most {
         let seq = c.ways[w].mine_next
-        c.ways[w].mine.push(Mine { seq, cid: random_cid(), token: random16() })
+        c.ways[w].mine.push(new_mine(c.config.reset_key, seq))
         c.ways[w].mine_next += 1
         c.owed.push(.NewId { path: id, seq })
         c.streams.events.push_back(.ScidsChanged)
@@ -458,6 +458,16 @@ pub fn Connection.open_path(mut c: Connection, local: std.sys.SocketAddr, remote
         let id = c.ways[w].id
         if backup { c.set_path_backup(id, true)? }
         return id
+    }
+    // The peer hears once of each limit, however often the application tries.
+    for w in c.ways {
+        if w.stage != .Spare { continue }
+        let wish: Item = if w.id > c.paths_theirs { .PathsBlocked { max: c.paths_theirs } } else { .PathIdsBlocked { path: w.id } }
+        if c.path_wish != .Some(wish) {
+            c.path_wish = .Some(wish)
+            c.owe(wish)
+        }
+        break
     }
     fail .WouldBlock
 }

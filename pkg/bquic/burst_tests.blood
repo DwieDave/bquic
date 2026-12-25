@@ -158,6 +158,7 @@ test "a socket beside another gets the packets of its one peer, the other those 
         let (here, there) = (place(shared)?, place(p)?)
         assert arrivals(own, 1) { mut b => (try b.receive(own)).is_ok() }? == [Came { len: 6, first: 'f', from: .Some(there) }]
         assert arrivals(shared, 1) { mut b => (try b.receive(shared)).is_ok() }? == [Came { len: 6, first: 'f', from: .Some(place(q)?) }]
+        assert peer_of(own) == .Some(there) && peer_of(shared) == .None
         assert packets([5, 3], there).send_on(own, 0, 2)
         assert arrivals(p, 2) { mut b => (try b.receive(p)).is_ok() }? == [Came { len: 5, first: 0, from: .Some(here) }, Came { len: 3, first: 1, from: .Some(here) }]
         // Nobody can take the port that did not get it from us.
@@ -178,5 +179,36 @@ test "without a way to the peer there is no socket beside another" {
         let made = beside(shared, std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0u8; 16]), 9))
         assert made.is_none()
         if move made is .Some(fd) { close(move fd) }
+    }
+}
+
+test "packets keep their ECN marks, and those with different marks go apart" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for six in [false, true] {
+            let any = if six { std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), 0) } else { std.sys.SocketAddr.localhost(0) }
+            let from = std.sys.bind_udp(any)?
+            defer close(move from)
+            let to = std.sys.bind_udp(any)?
+            defer close(move to)
+            std.sys.Net.set_nonblocking(to, true)?
+            tune(from)
+            tune(to)
+            let out = packets([1_200, 1_200, 1_200, 1_200, 1_200], any.with_port(std.sys.Net.local_port(to)?))
+            let marks: [u8; 5] = [2, 2, 0, 3, 1]
+            for i in 0..5u64 { out.addrs[i].ecn = marks[i] }
+            assert out.alike(0) == 2 && out.alike(2) == 1 && out.alike(3) == 1
+            let at: u64 = 0
+            while at < out.len() {
+                let n = out.alike(at)
+                out.send(from, at, n)
+                at += n
+            }
+            let (seen, b, until): (Vec<bquic.recovery.Ecn>, Burst, u64) = ([], Burst.new(), std.sys.Clock.now() + 1_000_000_000)
+            while seen.len() < 5 && std.sys.Clock.now() < until {
+                b.receive(to)?
+                for i in 0..b.len() { seen.push(b.ecn(i)) }
+            }
+            assert seen == [.Ect0, .Ect0, .NotEct, .Ce, .Ect1]
+        }
     }
 }

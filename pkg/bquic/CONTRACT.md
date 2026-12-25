@@ -44,10 +44,7 @@ Types: `TransportConfig`, `RawKeyConfig`, `Error`, `Event`, `CloseInfo`, `ConnSt
 
 | What | State |
 |---|---|
-| `ClientTlsCtx.new` with `ClientConfig`, `ServerTlsCtx.new` with `ServerConfig` (certificates, own roots), `ClientTlsCtx.pin_ca`, `TlsPipe.client`, `.server`, `.open`, `.seal`, `.rekey`, `.close` | not begun; as in blood-iroh's `quic` |
-| `peer_of`, `Connection.read_marked` and `Burst.ecn` | written, come with the next commit |
-| Sending a stateless reset | written, not yet merged |
-| 0-RTT | not planned |
+| 0-RTT | planned, not begun |
 
 New, for multipath (`TransportConfig.max_paths` above 1, and the peer wants it too): `Connection.is_multipath`, `.open_path(local, remote, backup, now) -> u32` (client only), `.close_path(id, code, now)`, `.set_path_backup(id, backup)`, `.paths()`, `.addressed()` (from and to of the packet written last), and the events `PathOpened`, `PathClosed`, `PathStatus`. `migrate` stays: with a peer that has multipath it opens a path and moves there, with others it is RFC 9000's migration.
 
@@ -56,6 +53,8 @@ New, for direct paths (`max_peer_addresses` above 0 on both sides, needs multipa
 New, for address discovery: `send_observed` and `take_observed`, each on its own, and the event `ObservedAddress { path, addr }`: where the peer sees us.
 
 New, for ECN: `Burst.ecn(i)` gives the mark a packet came with, and `Connection.read_marked(packet, ecn, local, remote, now)` takes it. `write_burst` marks what goes out and `Burst.send` puts it on the wire. `read_packet` is `read_marked` without a mark: then the peer hears of none and stops marking, and nothing else changes.
+
+New, for a server that has lost its connections: with `TransportConfig.reset_key` set, `write_stateless_reset(key, packet, mut out)` answers a packet that belongs to no connection, and the peer ends its side at once. How many such answers go out is the caller's to limit.
 
 `initiate_key_update` fails until the peer has acknowledged something under the present keys and the old ones are gone, three PTOs after a change, also after one of the peer's (RFC 9001, 6.5).
 

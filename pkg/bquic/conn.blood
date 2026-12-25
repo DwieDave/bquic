@@ -193,6 +193,11 @@ pub linear struct Connection {
     there: std.sys.SocketAddr,
     sent_from: std.sys.SocketAddr,
     sent_to: std.sys.SocketAddr,
+    /// And their ECN marks.
+    mark: bquic.recovery.Ecn,
+    sent_mark: bquic.recovery.Ecn,
+    /// What we said last about the limit that keeps us from opening a path.
+    path_wish: Option<Item>,
     /// The id that the client made up for the server.
     first_dcid: bquic.wire.ConnectionId,
     /// The server named its own.
@@ -238,6 +243,12 @@ fn random16() -> [u8; 16] needs { bquic.native.Native } {
     // OpenSSL fails here only where the system has no random numbers: then there is no safe connection either.
     assert bquic.native.Native.random(mut b) == 0
     b
+}
+
+/// Another id of ours. With `key` its token can be made again when the connection is forgotten.
+fn new_mine(key: Option<[u8; 32]>, seq: u64) -> Mine needs { bquic.native.Native } {
+    let cid = random_cid()
+    Mine { seq, cid, token: if key is .Some(k) { reset_token(k, cid) } else { random16() } }
 }
 
 fn random_cid() -> bquic.wire.ConnectionId needs { bquic.native.Native } { bquic.wire.ConnectionId.from_bytes(random16()) ?? bquic.wire.ConnectionId.empty() }
@@ -305,7 +316,7 @@ priv fn begin(
         handshake: Guard.new(), app: Guard.new(), after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
         crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: []
         ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], strays: std.VecDeque.new(), nat: Nat.new(), observed: 0
-        here: local, there: remote, sent_from: local, sent_to: remote, first_dcid, met: !client, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
+        here: local, there: remote, sent_from: local, sent_to: remote, mark: .NotEct, sent_mark: .NotEct, path_wish: .None, first_dcid, met: !client, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
         streams: Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window), owed: []
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false
         heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
@@ -320,7 +331,7 @@ pub fn Connection.client_with_tls(
     tls: ClientTlsCtx, server_name: str, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
     check_config(transport)?
-    let (me, dcid) = (Mine { seq: 0, cid: random_cid(), token: random16() }, random_cid())
+    let (me, dcid) = (new_mine(transport.reset_key, 0), random_cid())
     let params = std.bytes.Bytes.new()
     params_of(transport, me.cid).encode(mut params)
     let session = Tls.client(tls, server_name, params.view_of())?
@@ -342,7 +353,7 @@ priv fn serve(
     tls: ServerTlsCtx, h: bquic.wire.PacketHeader, original: Option<bquic.wire.ConnectionId>, transport: TransportConfig, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
     check_config(transport)?
-    let me = Mine { seq: 0, cid: random_cid(), token: random16() }
+    let me = new_mine(transport.reset_key, 0)
     let params = std.bytes.Bytes.new()
     bquic.wire.Params {
         original_dcid: .Some(original ?? h.dcid), retry_scid: if original is .Some(_) { .Some(h.dcid) } else { .None }, reset_token: .Some(me.token), ..params_of(transport, me.cid)

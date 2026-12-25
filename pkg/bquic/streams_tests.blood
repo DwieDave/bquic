@@ -25,6 +25,7 @@ priv fn carry(mut a: Streams, mut b: Streams, mut dice: Dice, lose: u64, now: u6
                 .MaxStreams { dir, max } => b.on_max_streams(dir is .Uni, max),
                 .ResetStream { id, code, final_size } => b.on_reset(id, code, final_size, now)?,
                 .StopSending { id, code } => b.on_stop(id, code, now)?,
+                .DataBlocked { .. } | .StreamDataBlocked { .. } | .StreamsBlocked { .. } => {},
                 _ => assert false,
             }
         }
@@ -147,4 +148,41 @@ test "a small stream goes before a big one, and has the last of the connection's
     let _ = a.write(key, "k", false)?
     let .Some((i, p)) = a.next(1_200, false) else { assert false; return }
     assert a.slots[i].id == key && p.len == 1
+}
+
+/// What `s` owes, as frames, and it owes it no longer.
+priv fn owed_by(mut s: Streams) -> Vec<bquic.wire.Frame> {
+    let all: Vec<bquic.wire.Frame> = []
+    for item in std.mem.replace(mut s.owed, []) { if s.frame(item) is .Some(f) { all.push(f) } }
+    all
+}
+
+test "whoever comes to a limit says so once, and only while it is so" {
+    let (a, _) = pair()
+    let block = std.bytes.Bytes.zeroed(30_000)
+    let first = a.open(false, 0)?
+    let _ = a.write(first, block.view_of(), false)?
+    while a.next(1_200, true) is .Some((i, p)) { a.took(i, p) }
+    assert owed_by(mut a) == [.StreamDataBlocked { id: first, limit: 20_000 }]
+    a.owe(.StreamDataBlocked { id: first.raw() })
+    a.on_max_stream_data(first, 30_000, 0)?
+    assert owed_by(mut a).is_empty()
+    // The other two take the connection's 60,000, but for what is left for small streams.
+    let (second, third) = (a.open(false, 0)?, a.open(false, 0)?)
+    let _ = a.write(second, block.view_of(), false)?
+    let _ = a.write(third, block.view_of(), false)?
+    while a.next(1_200, true) is .Some((i, p)) { a.took(i, p) }
+    let told = owed_by(mut a)
+    assert told.contains(.DataBlocked { limit: 60_000 })
+    a.owe(.DataBlocked)
+    a.on_max_data(200_000)
+    assert owed_by(mut a).is_empty()
+    // There may be three.
+    for _ in 0..2u64 { assert (try a.open(false, 0)).is_err() }
+    assert owed_by(mut a) == [.StreamsBlocked { dir: .Bidi, limit: 3 }]
+    assert (try a.open(false, 0)).is_err() && owed_by(mut a).is_empty()
+    a.on_max_streams(false, 4)
+    let _ = a.open(false, 0)?
+    assert (try a.open(false, 0)).is_err()
+    assert owed_by(mut a) == [.StreamsBlocked { dir: .Bidi, limit: 4 }]
 }

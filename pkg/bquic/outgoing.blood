@@ -43,6 +43,7 @@ pub fn Connection.write_burst(mut c: Connection, mut b: Burst, now_ns: u64) -> b
             last = c.sent_to
             to = raw_addr_of(last)
         }
+        to.ecn = ecn_bits(c.sent_mark)
         b.starts[b.len] = at
         b.sizes[b.len] = n.to_u32()
         b.addrs[b.len] = to
@@ -95,6 +96,7 @@ struct Leave { small: bool, bulk: bool }
 priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std.bytes.Bytes, now: u64) -> u64 needs { bquic.native.Native } {
     c.sent_from = c.ways[w].local
     c.sent_to = c.ways[w].remote
+    c.sent_mark = c.ways[w].net.ecn()
     let size = c.ways[w].net.packet_size()
     if !c.ways[w].proven && c.role is .Server {
         let room = bquic.wire.unvalidated_room(c.ways[w].came, c.ways[w].went)
@@ -224,6 +226,11 @@ priv fn Connection.frame(c: Connection, item: Item) -> Option<bquic.wire.Frame> 
         .HandshakeDone => .Some(.HandshakeDone),
         .Ping => .Some(.Ping),
         .MaxPathId => .Some(.MaxPathId { max: c.paths_ours }),
+        .PathsBlocked { max } => if max == c.paths_theirs { .Some(.PathsBlocked { max }) } else { .None },
+        .PathIdsBlocked { path } => {
+            let .Some(w) = c.at_path(path) else { return .None }
+            if c.ways[w].stage == .Spare && c.ways[w].theirs.is_empty() { .Some(.PathCidsBlocked { path, next_seq: 0 }) } else { .None }
+        },
         .NoAddress { seq } => .Some(.RemoveAddress { seq }),
         .Address { seq } => {
             for o in c.nat.own { if o.seq == seq { return .Some(.AddAddress { seq, addr: o.addr }) } }
@@ -331,12 +338,7 @@ priv fn Connection.gather_shared(mut c: Connection, room: u64, may: Leave, last:
             if put_within(mut c.scraps[APP], f, room) { c.notes[APP].push(item) } else { c.owed.push(item) }
         }
     }
-    if !c.streams.owed.is_empty() {
-        for item in std.mem.replace(mut c.streams.owed, []) {
-            let .Some(f) = c.streams.frame(item) else { continue }
-            if put_within(mut c.scraps[APP], f, room) { c.notes[APP].push(item) } else { c.streams.owed.push(item) }
-        }
-    }
+    c.put_stream_frames(room)
     while c.datagrams_out.front() is .Some(d) {
         let len = d.len()
         // One that has become too long, since packets got shorter, is lost.
@@ -362,7 +364,18 @@ priv fn Connection.gather_shared(mut c: Connection, room: u64, may: Leave, last:
         c.scraps[APP].push_bytes(c.streams.slots[i].out.ring.first(p.at, p.len))
         c.scraps[APP].push_bytes(c.streams.slots[i].out.ring.rest(p.at, p.len))
     }
+    // A stream may just have come to a limit.
+    c.put_stream_frames(room)
     .None
+}
+
+/// What is owed about streams, as much as fits.
+priv fn Connection.put_stream_frames(mut c: Connection, room: u64) {
+    if c.streams.owed.is_empty() { return }
+    for item in std.mem.replace(mut c.streams.owed, []) {
+        let .Some(f) = c.streams.frame(item) else { continue }
+        if put_within(mut c.scraps[APP], f, room) { c.notes[APP].push(item) } else { c.streams.owed.push(item) }
+    }
 }
 
 priv fn Connection.end_probe(mut c: Connection, w: u64) { if c.ways[w].nums.probes > 0 { c.ways[w].nums.probes -= 1 } }
@@ -417,6 +430,7 @@ priv fn Connection.seal_app(mut c: Connection, w: u64, tail: Option<(u64, Piece)
 /// peer's id `cid`. It says nothing about the path, so nothing is measured by it.
 fn Connection.seal_aside(mut c: Connection, w: u64, cid: u64, len: u64, mut out: std.bytes.Bytes, now: u64) -> u64 needs { bquic.native.Native } {
     let (pn, start) = (c.ways[w].nums.log.next(), out.len())
+    c.sent_mark = c.ways[w].net.ecn()
     let n = bquic.wire.pn_len(pn, c.ways[w].nums.acked)
     c.scraps[APP].resize(std.num.max(c.scraps[APP].len(), std.u64.saturating_sub(len, 1 + c.ways[w].theirs[cid].cid.len() + n + bquic.wire.TAG_LEN)), 0)
     bquic.wire.put_short_header(mut out, c.ways[w].theirs[cid].cid, pn, n, c.phase)
@@ -459,6 +473,7 @@ fn Connection.write_bye(mut c: Connection, mut out: std.bytes.Bytes, now: u64) -
     let .Some(w) = c.main() else { return 0 }
     c.sent_from = c.ways[w].local
     c.sent_to = c.ways[w].remote
+    c.sent_mark = c.ways[w].net.ecn()
     let room = if c.ways[w].proven || c.role is .Client { c.ways[w].net.packet_size() } else { bquic.wire.unvalidated_room(c.ways[w].came, c.ways[w].went) }
     if room < 200 { return 0 }
     let text = std.bytes.of_str(why.reason)

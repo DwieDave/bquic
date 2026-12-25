@@ -48,6 +48,8 @@ struct Streams {
     /// How many were opened, and how many may be, by direction.
     ours: [u64; 2],
     ours_max: [u64; 2],
+    /// The limits that we told the peer we came to.
+    full: [Option<u64>; 2],
     theirs: [u64; 2],
     theirs_max: [u64; 2],
     /// Closed ones that the app may still ask about, oldest first.
@@ -83,7 +85,7 @@ priv const TOMBS: u64 = 64
 fn Streams.new(own: u64, mine: Limits, most_window: u64) -> Streams {
     Streams {
         own, slots: [], free: [], by_id: Map.new()
-        ours: [0, 0], ours_max: [0, 0], theirs: [0, 0], theirs_max: [mine.streams_bidi, mine.streams_uni]
+        ours: [0, 0], ours_max: [0, 0], full: [.None, .None], theirs: [0, 0], theirs_max: [mine.streams_bidi, mine.streams_uni]
         tombs: std.VecDeque.new(), mine, peer: Limits {}, most_window
         room: std.num.max(mine.bidi_local, 65_536)
         sent: 0, sent_max: 0, came: 0, came_max: mine.data, read: 0
@@ -128,7 +130,14 @@ priv fn Streams.drop(mut s: Streams, i: u64) {
 
 fn Streams.open(mut s: Streams, uni: bool, now: u64) -> bquic.wire.StreamId fails { Error } {
     let d = if uni { UNI } else { BIDI }
-    if s.ours[d] >= s.ours_max[d] { fail .StreamLimit }
+    if s.ours[d] >= s.ours_max[d] {
+        // Once for each limit, however often the app tries.
+        if s.full[d] != .Some(s.ours_max[d]) {
+            s.full[d] = .Some(s.ours_max[d])
+            s.owe(.StreamsBlocked { uni })
+        }
+        fail .StreamLimit
+    }
     let id = bquic.wire.StreamId.from_raw(s.ours[d] * 4 + d * 2 + s.own) catch { _ => fail .StreamLimit }
     s.ours[d] += 1
     let _ = s.add(id, now)
@@ -281,7 +290,7 @@ fn Streams.on_lost(mut s: Streams, item: Item) {
             s.slots[i].blocked = false
             s.wake(i)
         },
-        .Reset { id } | .StopSending { id } | .MaxStreamData { id } => {
+        .Reset { id } | .StopSending { id } | .MaxStreamData { id } | .StreamDataBlocked { id } => {
             if s.by_id.contains(id) { s.owe(item) }
         },
         _ => s.owe(item),
@@ -421,7 +430,13 @@ fn Streams.next(mut s: Streams, room: u64, bulk: bool) -> Option<(u64, Piece)> {
         if s.slots[i].closed {
             if !s.by_id.contains(s.slots[i].id.raw()) { s.free.push(i) }
         } else if more > 0 && s.slots[i].out.reset == .None {
-            if s.slots[i].out.max == s.slots[i].out.next { s.slots[i].blocked = true } else { s.dry.push(i) }
+            if s.slots[i].out.max == s.slots[i].out.next {
+                s.slots[i].blocked = true
+                s.owe(.StreamDataBlocked { id: s.slots[i].id.raw() })
+            } else {
+                s.dry.push(i)
+                s.owe(.DataBlocked)
+            }
         }
     }
 }
@@ -448,6 +463,16 @@ fn Streams.frame(s: Streams, item: Item) -> Option<bquic.wire.Frame> {
         .Reset { id } => {
             let .Some(i) = s.by_id.lookup(id) else { return .None }
             .Some(.ResetStream { id: s.slots[i].id, code: s.slots[i].out.reset ?? 0, final_size: s.slots[i].out.next })
+        },
+        // Only while it is so.
+        .DataBlocked => if s.dry.is_empty() { .None } else { .Some(.DataBlocked { limit: s.sent_max }) },
+        .StreamDataBlocked { id } => {
+            let .Some(i) = s.by_id.lookup(id) else { return .None }
+            if s.slots[i].blocked { .Some(.StreamDataBlocked { id: s.slots[i].id, limit: s.slots[i].out.max }) } else { .None }
+        },
+        .StreamsBlocked { uni } => {
+            let d = if uni { UNI } else { BIDI }
+            if s.ours[d] < s.ours_max[d] { .None } else { .Some(.StreamsBlocked { dir: if uni { .Uni } else { .Bidi }, limit: s.ours_max[d] }) }
         },
         .StopSending { id } => {
             let .Some(i) = s.by_id.lookup(id) else { return .None }
