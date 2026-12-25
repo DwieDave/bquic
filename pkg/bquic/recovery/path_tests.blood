@@ -182,3 +182,20 @@ test "whatever a peer acknowledges fails or counts, and never traps" (seed: u64)
         assert !honest || p.stats().in_flight == 0
     }
 }
+
+test "once bulk has filled the first window there is room for a small packet, though not for a whole one" {
+    let (p, now, pn) = (Path.new(Config { client: false, packet: 1_452, seed: 3 }, 0), 1u64, 0u64)
+    while !(p.may_send(1_452, .Bulk, now) is .Full) {
+        if p.may_send(1_452, .Bulk, now) is .At { time } { now = time }
+        p.on_sent(.App, Packet { pn, bytes: 1_452, eliciting: true, in_flight: true }, now)
+        pn += 1
+    }
+    // Nine of the ten packets are bulk. A first key takes a little of the tenth, and the next one needs no whole packet.
+    assert pn == 9 && p.urgent_room() == 1_452
+    p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true }, now + MS)
+    let room = p.urgent_room()
+    assert room == 1_412 && p.may_send(1_452, .Urgent, now + 2 * MS) is .Full
+    assert p.may_send(room, .Urgent, now + 2 * MS) is .Now
+    p.on_sent(.App, Packet { pn: pn + 1, bytes: room, eliciting: true, in_flight: true }, now + 2 * MS)
+    assert p.urgent_room() == 0
+}
