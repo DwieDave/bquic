@@ -1,0 +1,184 @@
+namespace bquic.recovery
+
+priv fn data(pn: u64) -> Packet { Packet { pn, bytes: 1_200, eliciting: true, in_flight: true } }
+
+/// A path past its handshake, with a round trip of `rtt` measured.
+priv fn ready(congestion: Congestion, rtt: u64) -> Path fails { Violation } {
+    let (p, news) = (Path.new(Config { client: true, congestion, seed: 7 }, 0), News {})
+    p.on_sent(.Initial, data(0), 0)
+    p.on_ack(.Initial, [Range { first: 0, last: 0 }], 0, .None, rtt, mut news)?
+    p.discard(.Initial, rtt)
+    p.confirmed()
+    p
+}
+
+test "an ACK for what was never sent is a violation" {
+    let (p, news) = (ready(.Bbr, 10 * MS)?, News {})
+    for pn in [0u64, 1, 3] { p.on_sent(.App, data(pn), 10 * MS) }
+    assert (try p.on_ack(.App, [Range { first: 4, last: 4 }], 0, .None, 20 * MS, mut news)) is .Err(_)
+    assert (try p.on_ack(.App, [Range { first: 0, last: 3 }], 0, .None, 20 * MS, mut news)) is .Err(_)
+    assert (try p.on_ack(.App, [], 0, .None, 20 * MS, mut news)) is .Err(_)
+}
+
+test "three packets later or 9/8 of a round trip later is lost" {
+    let (p, news) = (ready(.Bbr, 10 * MS)?, News {})
+    for pn in 0..5u64 { p.on_sent(.App, data(pn), 10 * MS) }
+    p.on_ack(.App, [Range { first: 3, last: 3 }], 0, .None, 20 * MS, mut news)?
+    assert news.acked.len() == 1 && news.lost.len() == 1 && news.lost[0] == 0
+    // 1 and 2 have until 9/8 of 10 ms after they were sent.
+    assert p.timer() == 10 * MS + 11_250_000
+    p.on_timer(p.timer(), mut news)
+    assert news.lost.len() == 2 && news.probe is .None
+    p.on_ack(.App, [Range { first: 0, last: 4 }], 0, .None, 22 * MS, mut news)?
+    assert news.acked.len() == 4
+    assert p.stats().in_flight == 0 && p.timer() == NEVER
+}
+
+test "the probe timeout doubles, and an answer ends that" {
+    let (p, news) = (ready(.Cubic, 10 * MS)?, News {})
+    p.peer_ack_delay(25 * MS)
+    p.on_sent(.App, data(0), 10 * MS)
+    // 10 + 4 * 5 + 25
+    assert p.pto() == 55 * MS && p.timer() == 65 * MS
+    p.on_timer(65 * MS, mut news)
+    assert news.probe is .Some(.App) && news.lost.is_empty()
+    assert p.may_send(1_200, .Probe, 65 * MS) is .Now
+    p.on_sent(.App, data(1), 65 * MS)
+    assert p.timer() == 65 * MS + 110 * MS
+    p.on_ack(.App, [Range { first: 1, last: 1 }], 0, .None, 75 * MS, mut news)?
+    p.on_sent(.App, data(2), 75 * MS)
+    // 0 is lost by time at once.
+    assert news.lost.len() == 1 && p.timer() == 75 * MS + p.pto()
+}
+
+test "a client whose packets are all answered still asks, until the server has its address" {
+    let (p, news) = (Path.new(Config { client: true, seed: 1 }, 0), News {})
+    p.on_sent(.Initial, data(0), 0)
+    p.on_ack(.Initial, [Range { first: 0, last: 0 }], 0, .None, 10 * MS, mut news)?
+    assert p.timer() == 40 * MS
+    p.on_timer(40 * MS, mut news)
+    assert news.probe is .Some(.Initial)
+    p.on_sent(.Handshake, data(0), 41 * MS)
+    p.on_ack(.Handshake, [Range { first: 0, last: 0 }], 0, .None, 51 * MS, mut news)?
+    assert p.timer() == NEVER
+    let s = Path.new(Config { client: false, seed: 1 }, 0)
+    s.on_sent(.Initial, data(0), 0)
+    s.amplification_blocked(true, 0)
+    assert s.timer() == NEVER
+    s.amplification_blocked(false, 0)
+    assert s.timer() == INITIAL_RTT + 4 * (INITIAL_RTT / 2)
+}
+
+test "one loss takes CUBIC to 0.7 once in a round trip, and a loss that was none gives it back" {
+    let (p, news) = (ready(.Cubic, 10 * MS)?, News {})
+    let before = p.stats().window
+    for pn in 0..8u64 { p.on_sent(.App, data(pn), 10 * MS) }
+    p.on_ack(.App, [Range { first: 4, last: 4 }], 0, .None, 20 * MS, mut news)?
+    assert news.lost.len() == 2
+    assert p.stats().window == before * 7 / 10
+    p.on_ack(.App, [Range { first: 4, last: 5 }], 0, .None, 20 * MS, mut news)?
+    assert news.lost.len() == 1 && p.stats().window == before * 7 / 10
+    p.on_ack(.App, [Range { first: 0, last: 5 }], 0, .None, 20 * MS, mut news)?
+    assert news.acked.len() == 4 && p.stats().window >= before
+}
+
+test "nothing for three timeouts and then an answer is persistent congestion" {
+    for how in [Congestion.Bbr, Congestion.Cubic] {
+        let (p, news) = (ready(how, 10 * MS)?, News {})
+        for pn in 0..9u64 { p.on_sent(.App, data(pn), 11 * MS + pn * 40 * MS) }
+        p.on_ack(.App, [Range { first: 8, last: 8 }], 0, .None, 341 * MS, mut news)?
+        assert news.lost.len() == 8 && news.persistent
+        assert p.stats().window <= 5 * 1_200
+    }
+}
+
+test "marks: used while the peer counts them, given up when it does not" {
+    let (p, news) = (ready(.Cubic, 10 * MS)?, News {})
+    // The answer to the first packet named no marks.
+    assert p.ecn() is .NotEct
+    let q = Path.new(Config { client: false, congestion: .Cubic, seed: 1 }, 0)
+    q.confirmed()
+    for pn in 0..6u64 { q.on_sent(.App, data(pn), pn) }
+    assert q.ecn() is .Ect0
+    q.on_ack(.App, [Range { first: 0, last: 1 }], 0, .Some(Counts { ect0: 2 }), 10 * MS, mut news)?
+    assert q.ecn() is .Ect0
+    let before = q.stats().window
+    q.on_ack(.App, [Range { first: 0, last: 3 }], 0, .Some(Counts { ect0: 3, ce: 1 }), 11 * MS, mut news)?
+    assert q.ecn() is .Ect0 && q.stats().window < before && q.stats().congestion_events == 1
+    q.on_ack(.App, [Range { first: 0, last: 5 }], 0, .Some(Counts { ect0: 3, ce: 1 }), 12 * MS, mut news)?
+    assert q.ecn() is .NotEct
+}
+
+/// Searches with a line that carries `carries`; gives the size found and the probes it took.
+priv fn search(carries: u64, most: u64) -> (u64, u64) fails { Violation } {
+    let (p, news) = (Path.new(Config { client: false, packet_most: most, seed: 1 }, 0), News {})
+    p.confirmed()
+    let (now, pn, probes) = (0u64, 0u64, 0u64)
+    while p.packet_probe(now) is .Some(bytes) {
+        probes += 1
+        p.on_sent(.App, Packet { pn, bytes, eliciting: true, in_flight: true, mtu_probe: true }, now)
+        for k in 1..4u64 { p.on_sent(.App, data(pn + k), now) }
+        now += 10 * MS
+        let first = if bytes <= carries { pn } else { pn + 1 }
+        p.on_ack(.App, [Range { first, last: pn + 3 }], 0, .None, now, mut news)?
+        pn += 4
+    }
+    assert p.stats().lost_packets == 0 && p.stats().congestion_events == 0
+    (p.packet_size(), probes)
+}
+
+test "the search finds what a path carries, and its losses are no congestion" {
+    assert search(1_452, 1_452)? == (1_452u64, 1u64)
+    assert search(9_000, 8_940)? == (8_940u64, 1u64)
+    let (size, probes) = search(1_452, 8_940)?
+    assert size == 1_452 && probes <= 40
+    let (narrow, _) = search(1_380, 1_452)?
+    assert narrow > 1_360 && narrow <= 1_380
+}
+
+test "when long packets stop arriving, short ones are sent" {
+    let (p, news) = (Path.new(Config { client: false, packet: 1_452, seed: 1 }, 0), News {})
+    p.confirmed()
+    p.on_sent(.App, Packet { pn: 0, bytes: 1_452, eliciting: true, in_flight: true }, 0)
+    for _ in 0..3u64 { p.on_timer(p.timer(), mut news) }
+    assert p.packet_size() == LEAST_PACKET
+}
+
+test "whatever a peer acknowledges fails or counts, and never traps" (seed: u64) {
+    // Even seeds: a peer that names only what was sent, so every byte has to be accounted for at the end.
+    let honest = seed % 2 == 0
+    for how in [Congestion.Bbr, Congestion.Cubic] {
+        let (p, news, x) = (ready(how, 10 * MS)?, News {}, seed * 7_919 + 3)
+        let (now, pn, violations) = (10 * MS, 0u64, 0u64)
+        for _ in 0..3_000u64 {
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+            now += x % (3 * MS)
+            if x % 3 > 0 {
+                if x % 17 == 0 && !honest { pn += 1 }
+                p.on_sent(.App, Packet { pn, bytes: 40 + x % 1_400, eliciting: x % 5 > 0, in_flight: x % 7 > 0, mtu_probe: x % 31 == 7 }, now)
+                pn += 1
+            } else if pn > 0 {
+                // Mostly likely ranges, sometimes any at all.
+                let ranges: Vec<Range> = []
+                let last = if x % 101 == 0 && !honest { x } else { std.u64.saturating_sub(pn, 1 + (x >> 9) % 4) }
+                for k in 0..1 + (x >> 20) % 4 {
+                    let first = std.u64.saturating_sub(last, (x >> (24 + k)) % 9)
+                    ranges.push(Range { first, last })
+                    last = std.u64.saturating_sub(first, 2 + (x >> (30 + k)) % 5)
+                }
+                let ecn: Option<Counts> = if x % 11 == 0 { .Some(Counts { ect0: x >> 7, ect1: 0, ce: x >> 11 }) } else { .None }
+                if (try p.on_ack(.App, ranges, x >> (x % 64), ecn, now, mut news)) is .Err(_) { violations += 1 }
+            }
+            if p.timer() <= now { p.on_timer(now, mut news) }
+            let _ = p.may_send(1_200, .Bulk, now)
+            let _ = p.packet_probe(now)
+        }
+        assert (violations == 0) == honest
+        assert p.stats().window >= 2 * LEAST_PACKET
+        p.discard(.App, now)
+        // A violation ends the connection in the middle of an ACK, so only then nothing has to add up.
+        assert !honest || p.stats().in_flight == 0
+    }
+}

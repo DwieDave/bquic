@@ -1,0 +1,69 @@
+namespace bquic.recovery
+
+/// Every path has to carry this much (RFC 9000, section 14).
+pub const LEAST_PACKET: u64 = 1_200
+/// What Ethernet carries, less IP and UDP headers: a good second guess where more did not fit.
+const ETHERNET: u64 = 1_452
+const MTU_TRIES: u64 = 3
+const MTU_CLOSE_ENOUGH: u64 = 20
+const MTU_AGAIN: u64 = 600_000_000_000
+const MTU_SUSPECTS: u64 = 3
+
+/// The search for the longest packet a path carries (RFC 8899), by the caller's probes.
+@derive(Copy)
+struct Mtu {
+    size: u64
+    /// The longest worth trying. Lowered while longer ones fail.
+    high: u64
+    most: u64
+    /// Of the probe under way, or 0.
+    trying: u64 = 0
+    tries: u64 = 0
+    again_at: u64 = NEVER
+    /// How many times in a row only long packets were lost.
+    suspect: u64 = 0
+}
+
+fn Mtu.new(size: u64, most: u64) -> Mtu { Mtu { size, high: std.num.max(size, most), most: std.num.max(size, most) } }
+
+fn Mtu.next(m: Mtu, now: u64) -> Option<u64> {
+    if m.trying > 0 { return .None }
+    let high = if now >= m.again_at { m.most } else { m.high }
+    if high <= m.size || (high - m.size < MTU_CLOSE_ENOUGH && high != m.most) { return .None }
+    if high == m.most { return .Some(high) }
+    if m.size < ETHERNET && ETHERNET < high { return .Some(ETHERNET) }
+    .Some(m.size + (high - m.size) / 2)
+}
+
+fn Mtu.on_sent(mut m: Mtu, bytes: u64, now: u64) {
+    if now >= m.again_at {
+        m.high = m.most
+        m.again_at = NEVER
+    }
+    m.trying = bytes
+}
+
+fn Mtu.on_probe_acked(mut m: Mtu, bytes: u64) {
+    m.trying = 0
+    m.tries = 0
+    m.size = std.num.min(std.num.max(m.size, bytes), m.most)
+}
+
+fn Mtu.on_probe_lost(mut m: Mtu, bytes: u64, now: u64) {
+    m.trying = 0
+    m.tries += 1
+    if m.tries < MTU_TRIES { return }
+    m.tries = 0
+    m.high = std.num.max(m.size, bytes - 1)
+    m.again_at = now + MTU_AGAIN
+}
+
+/// Back to what every path carries: long packets have stopped arriving.
+fn Mtu.on_black_hole(mut m: Mtu, now: u64) {
+    m.size = std.num.min(m.size, LEAST_PACKET)
+    m.high = m.size
+    m.trying = 0
+    m.tries = 0
+    m.suspect = 0
+    m.again_at = now + MTU_AGAIN
+}
