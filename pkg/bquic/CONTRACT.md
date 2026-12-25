@@ -1,0 +1,174 @@
+# The contract between bquic, bquic.wire and bquic.recovery
+
+Names and shapes the three packages meet on. A shape may change when its owner says so to the other two and changes it here. Everything not listed is private to its package.
+
+- `bquic.wire` turns bytes into values and back. It keeps no state of a connection.
+- `bquic.recovery` decides what was acknowledged, what is lost, and how much may leave when. It sees no bytes.
+- `bquic` has the state: handshake, streams, connection ids, paths, timers.
+
+`bquic` depends on the other two. They depend neither on it nor on each other, so a list of acknowledged ranges goes between them as plain numbers.
+
+## Rules for all three
+
+- Time is `now: u64`, nanoseconds of a clock that only goes forward. The caller brings it. Nobody reads a clock.
+- No sockets and no randomness in `wire` and `recovery`: random bytes come in as an argument.
+- Whatever reads bytes from the network **fails, it never traps**. Lengths are compared before they are added (`len > src.len() - at`, not `at + len > src.len()`). Each such function has a fuzz test.
+- On the path of every packet nothing is allocated once buffers have grown: output goes to a `mut` argument that the caller keeps and uses again.
+- No views in fields. A frame that carries data says where it lies in the packet, `at` and `len`.
+- A path is known by its number, `u32`. Path 0 is the one the handshake ran on. Without multipath it is the only one, and everything about it is as in RFC 9000.
+
+## What bquic offers: the functions iroh.live knows today
+
+The same names, arguments and meaning as `quic` in blood-iroh 0.1.1, so that `iroh.live` can take either. `needs { Native }` stays where TLS is touched.
+
+| Group | Functions |
+|---|---|
+| Contexts | `ClientTlsCtx.new`, `.with_raw_key`, `.pin_ca`, `.close`; `ServerTlsCtx.new`, `.with_raw_key`, `.close` |
+| Making one | `Connection.client_with_tls`, `.server_with_tls`, `.server_after_retry`, `.destroy`; `write_retry`, `write_version_negotiation` |
+| Packets | `Connection.read_packet`, `.write_packet`, `.write_packets_batch`, `.write_burst` |
+| Time | `Connection.next_expiry_ns`, `.handle_expiry` |
+| State | `Connection.role`, `.is_handshake_completed`, `.is_closing`, `.is_draining`, `.is_closed`, `.close_info`, `.negotiated_alpn`, `.peer_raw_key`, `.remote_params`, `.stats` |
+| Streams | `Connection.open_bidi_stream`, `.open_uni_stream`, `.stream_write`, `.stream_finish`, `.stream_read`, `.stream_reset`, `.stream_stop_sending`, `.stream_state`, `.streams_bidi_left`, `.streams_uni_left`, `.max_data_left` |
+| Datagrams | `Connection.send_datagram`, `.recv_datagram`, `.max_datagram_size` |
+| Paths | `Connection.migrate`, `.remote_addr`, `.local_scids`, `.initiate_key_update` |
+| Events and ending | `Connection.next_event`, `.close` |
+| Sockets | `Burst.new`, `.len`, `.packet`, `.addr`, `.alike`, `.piece`, `.receive`, `.send`, `.send_on`; `tune`, `beside`, `peer_of` |
+| TLS over TCP | `TlsPipe.client`, `.server`, `.open`, `.seal`, `.rekey`, `.close` |
+
+Types: `TransportConfig`, `ClientConfig`, `ServerConfig`, `RawKeyConfig`, `Error`, `Event`, `CloseInfo`, `ConnStats`, `RemoteParams`, `StreamState`, `StreamRead`, `PacketBatch`, `Role`.
+
+`ConnectionId`, `StreamId`, `PacketHeader` and `parse_packet_header` are `bquic.wire`'s, because `wire` cannot depend on `bquic`. A caller names them there.
+
+New, for multipath: `Connection.open_path(local, remote, now) -> u32`, `.close_path(id, code, now)`, `.set_path_status(id, status)`, `.paths()`, and the events `PathOpened`, `PathClosed`, `AddressObserved`. `migrate` stays: with a peer that has multipath it opens a path and moves there, with others it is RFC 9000's migration.
+
+## What bquic needs from bquic.wire
+
+```blood
+pub enum Error { Truncated, Malformed, Unsupported, Crypto }
+
+// Numbers
+pub fn varint_len(x: u64) -> u64
+pub fn put_varint(mut out: std.bytes.Bytes, x: u64)
+pub fn take_varint(src: [u8], mut at: u64) -> u64 fails { Error }
+
+// Ids. Copy, no heap.
+pub struct ConnectionId   // .from_bytes([u8]) fails, .len(), .to_bytes(), .write_to(mut Bytes), .byte(i); Eq, Hash
+pub struct StreamId       // as in quic: .from_raw, .raw, .initiator, .direction, ...
+
+// Headers. One datagram may hold several packets: `end` says where this one stops.
+pub fn parse_packet_header(packet: [u8], cid_len: u64) -> PacketHeader fails { Error }
+pub struct PacketHeader { kind, version, fixed_bit, dcid, scid, token_at: u64, token_len: u64, pn_at: u64, end: u64 }
+pub fn put_long_header(mut out: Bytes, kind: PacketKind, dcid: ConnectionId, scid: ConnectionId, token: [u8], pn: u64, pn_len: u64) -> u64
+    // gives the place of the length field: two bytes, filled in by `seal`
+pub fn put_short_header(mut out: Bytes, dcid: ConnectionId, pn: u64, pn_len: u64, phase: bool, spin: bool)
+pub fn pn_len(pn: u64, largest_acked: Option<u64>) -> u64
+
+// Protection. Secrets come from OpenSSL's handshake; everything after them is wire's.
+pub enum Suite { Aes128, Aes256, ChaCha20 }
+pub linear struct Keys                                                   // packet key, iv and header key of one direction
+pub fn Keys.initial(dcid: ConnectionId, of_client: bool) -> Keys
+pub fn Keys.from_secret(suite: Suite, secret: [u8]) -> Keys fails { Error }
+pub fn Keys.next(k: Keys) -> Keys                                        // RFC 9001, 6: a new packet key, the same header key
+pub fn Keys.wipe(move k: Keys)
+pub fn Keys.unmask(k: Keys, packet: [u8], pn_at: u64, largest: Option<u64>, mut head: Bytes) -> Bare fails { Error }
+pub struct Bare { pn: u64, pn_len: u64, first: u8 }                      // `head` gets the header without its mask
+pub fn Keys.open(k: Keys, path: u32, pn: u64, head: [u8], sealed: [u8], mut plain: Bytes) fails { Error }
+pub fn Keys.seal(k: Keys, path: u32, pn: u64, pn_len: u64, head_at: u64, a: [u8], b: [u8], c: [u8], mut out: Bytes)
+```
+
+`seal` is the one that has to be fast. The header is in `out` from `head_at` on. It appends the sealed `a + b + c` and the tag, fills in a long header's length, and masks the header. `a` is frames and the head of a STREAM frame, `b` is the stream's bytes where the app's data already lies, `c` is what follows. So the app's bytes are read once, by the cipher, and written once, into the burst. `std.crypto`'s `seal_spans` has this shape.
+
+`path` goes into the nonce as draft-ietf-quic-multipath says; for path 0 the nonce is RFC 9001's. `open` and `unmask` are two steps because the key phase, which chooses the key, is under the mask.
+
+```blood
+// Frames
+pub enum Frame { ... }                                                   // Copy; all of RFC 9000 and 9221, and those below
+pub fn next_frame(plain: [u8], mut at: u64) -> Option<Frame> fails { Error }   // None at the end; a run of PADDING is one step
+pub fn take_ack_ranges(plain: [u8], ack: AckFrame, mut ranges: Vec<u64>) fails { Error }
+    // high, low, high, low, ... from the largest down, both inclusive
+pub fn put_ack(mut out: Bytes, path: Option<u32>, ranges: [u64], delay: u64, room: u64)   // as many ranges as fit
+pub fn put_stream_head(mut out: Bytes, id: StreamId, offset: u64, len: Option<u64>, fin: bool)
+pub fn stream_head_len(id: StreamId, offset: u64, len: Option<u64>) -> u64
+pub fn put_frame(mut out: Bytes, f: Frame)                               // all without a body of data
+pub fn put_crypto(...), put_datagram(...), put_close(...), put_new_connection_id(...), put_new_token(...)
+
+// The rest of the handshake's bytes
+pub struct Params { ... }                                                // transport parameters, defaults as in RFC 9000, 18.2
+pub fn Params.decode(src: [u8], from_server: bool) -> Params fails { Error }
+pub fn Params.encode(p: Params, mut out: Bytes)
+pub fn put_retry(mut out: Bytes, original_dcid, dcid, scid, token: [u8])
+pub fn retry_is_genuine(packet: [u8], original_dcid: ConnectionId) -> bool
+pub fn put_version_negotiation(mut out: Bytes, dcid: ConnectionId, scid: ConnectionId, versions: [u32], random: u8)
+```
+
+Beyond the RFCs, as iroh 1.7.0 puts them on the wire (noq-proto 1.7.0):
+
+| What | Numbers |
+|---|---|
+| Multipath: PATH_ACK, with ECN | `0x3e`, `0x3f` |
+| PATH_ABANDON, PATH_STATUS_BACKUP, PATH_STATUS_AVAILABLE, PATH_NEW_CONNECTION_ID, PATH_RETIRE_CONNECTION_ID, MAX_PATH_ID, PATHS_BLOCKED, PATH_CIDS_BLOCKED | in `0x3e75` to `0x3e7c`; wire takes the order from the draft and checks it against what iroh sends |
+| Address discovery: OBSERVED_ADDRESS for IPv4, IPv6 | `0x9f81a6`, `0x9f81a7` |
+| NAT traversal: ADD_ADDRESS, REACH_OUT, REMOVE_ADDRESS | `0x3d7f90` to `0x3d7f94` |
+| ACK_FREQUENCY, IMMEDIATE_ACK | `0xaf`, `0x1f` |
+| Transport parameters: initial_max_path_id, observed address, NAT traversal, min_ack_delay, grease_quic_bit, max_datagram_frame_size | `0x3e`, `0x9f81a176`, `0x3d7f91120401`, `0xff04de1b`, `0x2ab2`, `0x20` |
+
+An unknown transport parameter is skipped. An unknown frame fails with `Malformed`.
+
+## What bquic needs from bquic.recovery
+
+Three things: what a path can carry, what was sent in one number space, what was received in one. Initial and Handshake are number spaces of path 0 and share its `Path`. With multipath each path has a `Path`, a `Sent` and a `Received` of its own.
+
+```blood
+pub enum Congestion { Cubic, Bbr }
+pub struct Config { congestion, initial_rtt: u64, max_ack_delay: u64, ack_delay_exponent: u64 }
+
+/// Round trip, congestion window and pacing of one path.
+pub struct Path
+pub fn Path.new(config: Config, mtu: u64, now: u64) -> Path
+pub fn Path.budget(mut p: Path, now: u64) -> u64          // bytes that may leave now, by window and pace; 0: wait
+pub fn Path.send_at(p: Path, now: u64) -> u64             // when `budget` is more than 0 again; MAX when only an ACK can free it
+pub fn Path.app_limited(mut p: Path, now: u64)            // there was room and nothing to send
+pub fn Path.set_mtu(mut p: Path, mtu: u64)
+pub fn Path.pto(p: Path, with_ack_delay: bool) -> u64     // without backoff
+pub fn Path.stats(p: Path) -> Stats                       // the numbers of quic's ConnStats
+
+/// What was sent in one number space and is not yet acknowledged. T is what the connection has to know to send it again.
+pub struct Sent<T>
+pub fn Sent.new<T>() -> Sent<T>
+pub fn Sent.next_pn(s: Sent<T>) -> u64
+pub fn Sent.largest_acked(s: Sent<T>) -> Option<u64>
+pub fn Sent.on_sent(mut s: Sent<T>, mut p: Path, size: u64, eliciting: bool, probe: bool, move what: T, now: u64)
+pub fn Sent.on_ack(mut s: Sent<T>, mut p: Path, ranges: [u64], delay: u64, now: u64, mut acked: Vec<T>, mut lost: Vec<T>) fails { Error }
+    // fails when a number is acknowledged that was never sent
+pub fn Sent.timer(s: Sent<T>, p: Path) -> u64             // the earlier of loss time and probe timeout; MAX for none
+pub fn Sent.on_timer(mut s: Sent<T>, mut p: Path, now: u64, mut lost: Vec<T>) -> u64   // how many probes to send now
+pub fn Sent.drop_all(mut s: Sent<T>, mut p: Path, mut left: Vec<T>)     // keys discarded, or path abandoned
+
+/// What was received in one number space.
+pub struct Received
+pub fn Received.on_packet(mut r: Received, pn: u64, eliciting: bool, now: u64) -> bool     // false: seen before
+pub fn Received.ack_at(r: Received) -> u64                // when an ACK has to be sent; MAX for none
+pub fn Received.ranges(r: Received, mut out: Vec<u64>)    // high, low, ... from the largest down
+pub fn Received.delay(r: Received, now: u64) -> u64
+pub fn Received.ack_sent(mut r: Received)
+pub fn Received.forget_below(mut r: Received, pn: u64)    // the peer knows that we have these
+```
+
+- `probe` marks a packet that looks for a longer packet length. Its loss is no sign of congestion.
+- `T` is small and Copy in `bquic`: a stream's id, offset, length and FIN, and a mark for control frames.
+- Retransmission is `bquic`'s: `recovery` hands back what was lost, never a packet.
+- Time runs in the connection: it takes the least of all `timer`, `ack_at`, `send_at` and its own (idle, close, path validation, key discard).
+
+## Who decides what else
+
+| Question | Owner |
+|---|---|
+| Anti-amplification, path validation, packet length search, ECN | `bquic` |
+| Which key phase a packet has, when old keys go | `bquic`; making and using them: `wire` |
+| AEAD limits (RFC 9001, 6.6) | `wire` names the numbers, `bquic` counts |
+| Persistent congestion, spurious loss, pacing, slow start | `recovery` |
+| ACK frequency | `recovery` decides when, `bquic` passes on the peer's wish |
+
+## Settling it
+
+Answer with what you offer, where it differs and why. Until this line is replaced by a date, shapes are proposals; build what does not depend on the open ones first.
