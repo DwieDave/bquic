@@ -31,7 +31,7 @@ priv fn End.step(mut e: End, mut c: bquic.Connection, most: u64) needs { bquic.n
     loop {
         e.burst.receive(e.fd)?
         if e.burst.len() == 0 { break }
-        for i in 0..e.burst.len() { if e.burst.addr(i) is .Some(from) { c.read_packet(e.burst.packet(i), e.here, from, std.sys.Clock.now())? } }
+        for i in 0..e.burst.len() { if e.burst.addr(i) is .Some(from) { c.read_marked(e.burst.packet(i), e.burst.ecn(i), e.here, from, std.sys.Clock.now())? } }
     }
     if c.next_expiry_ns() is .Some(at) && at <= std.sys.Clock.now() { c.handle_expiry(std.sys.Clock.now())? }
 }
@@ -66,7 +66,7 @@ priv fn keys(to: std.sys.SocketAddr, from: u16, args: Vec<str>) needs { bquic.na
     for beside in [false, true] {
         let took: Vec<u64> = []
         let (start, pressed, due, sent) = (std.sys.Clock.now(), 0u64, 0u64, 0u64)
-        let end = start + if !beside { 2 * S } else if args.contains("long") { 12 * S } else { 5 * S }
+        let end = start + if !beside { 2 * S } else if args.contains("longer") { 40 * S } else if args.contains("long") { 12 * S } else { 5 * S }
         while std.sys.Clock.now() < end || pressed != 0 {
             let now = std.sys.Clock.now()
             if now > end + 5 * S { fail .InvalidState { detail: "a key press did not come back" } }
@@ -114,7 +114,7 @@ priv fn take(at: std.sys.SocketAddr, args: Vec<str>) needs { bquic.native.Native
     let .Some(from) = first else { return }
     let c = bquic.Connection.server_with_tls(ctx, e.burst.packet(0), config(args), at, from, std.sys.Clock.now())?
     defer c.destroy()
-    for i in 0..e.burst.len() { c.read_packet(e.burst.packet(i), at, from, std.sys.Clock.now())? }
+    for i in 0..e.burst.len() { c.read_marked(e.burst.packet(i), e.burst.ecn(i), at, from, std.sys.Clock.now())? }
     let got = std.bytes.Bytes.new()
     let (heard, start, early, since) = (0u64, 0u64, 0u64, 0u64)
     while !c.is_draining() && !c.is_closed() {
@@ -150,7 +150,7 @@ priv fn port(args: Vec<str>, name: str, or: u16) -> u16 fails { std.Malformed, s
 }
 
 /// `take` listens on [::1]:45002 and `keys` goes from 127.0.0.1:45001 to 127.0.0.1:45003, where `line.c` stands between them;
-/// `at=`, `from=` and `to=` name other ports. After that `long` (12 s beside the stream, not 5), `cubic`, `window=BYTES` (a
+/// `at=`, `from=` and `to=` name other ports. After that `long` (12 s beside the stream, not 5), `longer` (40 s), `cubic`, `window=BYTES` (a
 /// stream's may grow to that) and `each` (says every key).
 pub fn main() -> u8 fails { bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     provide { std.sys.Host, bquic.native.Native } {
