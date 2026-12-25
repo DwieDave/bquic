@@ -249,9 +249,11 @@ fn vile_bytes(mut dice: std.rand.Rng, room: u64) -> std.bytes.Bytes {
 }
 
 /// Whatever comes, an end answers with an error at worst, and goes on to an orderly end.
-fn Pair.survives(mut p: Pair, i: u64, packet: [u8]) -> bool needs { bquic.native.Native } {
+fn Pair.survives(mut p: Pair, i: u64, packet: [u8]) -> bool needs { bquic.native.Native } { p.survives_from(i, end_at(1 - i), packet) }
+
+fn Pair.survives_from(mut p: Pair, i: u64, from: std.sys.SocketAddr, packet: [u8]) -> bool needs { bquic.native.Native } {
     let (out, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
-    let _ = try p.ends[i].read_packet(packet, end_at(i), end_at(1 - i), p.now)
+    let _ = try p.ends[i].read_packet(packet, end_at(i), from, p.now)
     for _ in 0..64u64 {
         out.clear()
         if (p.ends[i].write_packet(mut out, p.now) ?? 0) == 0 { break }
@@ -297,6 +299,196 @@ test "a peer that has the keys and sends nonsense does no harm" {
     }
     // Otherwise the packets were nothing worth.
     assert opened > 1_800 && ended > 400
+}
+
+/// Frames about paths and addresses, from somebody who knows which `paths` there are and what the victim has `asked`.
+fn vile_path_frames(mut dice: std.rand.Rng, to_server: bool, paths: Vec<u64>, asked: Vec<u64>, turn: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..1 + dice.below(3) {
+        let path = if dice.below(20) == 0 { vile_number(mut dice) } else { paths[dice.below(paths.len())] }
+        let addr: std.sys.SocketAddr = if dice.below(4) == 0 {
+            .V6 { ip: std.sys.Ipv6Addr.from_octets([dice.below(256).to_u8(); 16]), port: dice.below(1 << 16).to_u16() }
+        } else {
+            end_at(dice.below(6))
+        }
+        let numbers: Vec<u64> = match dice.below(16) {
+            0 => [0x3e75, path, vile_number(mut dice)],
+            1 => [0x3e76 + dice.below(2), path, vile_number(mut dice)],
+            2 => [0x3e79, path, dice.below(4)],
+            3 => [0x3e7a, vile_number(mut dice)],
+            4 => [0x3e7b, path],
+            5 => [0x3e7c, path, vile_number(mut dice)],
+            // An ACK of few packets, mostly of ones that were sent.
+            6 => [0x3e, path, dice.below(3), dice.below(100), 0, 0],
+            7 | 8 => {
+                // A new number each time, and an id that nothing else has.
+                let seq = 2 + turn * 3 + i
+                for x in [0x3e78u64, path, seq, if dice.below(4) == 0 { dice.below(seq + 1) } else { 0 }] { bquic.wire.put_varint(mut out, x) }
+                out.push_byte(8)
+                for _ in 0..24u64 { out.push_byte(dice.below(256).to_u8()) }
+                []
+            },
+            9 | 10 => {
+                if to_server == (dice.below(16) > 0) { bquic.wire.put_frame(mut out, .ReachOut { round: dice.below(4) + turn / 8, addr }) } else { bquic.wire.put_frame(mut out, .AddAddress { seq: dice.below(6), addr }) }
+                []
+            },
+            11 => if to_server { [1] } else { [0x3d7f94, dice.below(6)] },
+            12 => {
+                bquic.wire.put_frame(mut out, .ObservedAddress { seq: vile_number(mut dice), addr })
+                []
+            },
+            13 => {
+                bquic.wire.put_frame(mut out, .PathChallenge { data: dice.next() })
+                []
+            },
+            _ => {
+                let data = if asked.is_empty() { dice.next() } else { asked[dice.below(asked.len())] }
+                bquic.wire.put_frame(mut out, .PathResponse { data })
+                []
+            },
+        }
+        for x in numbers { bquic.wire.put_varint(mut out, x) }
+    }
+    out
+}
+
+/// What an application does with paths, whether it is allowed now or not.
+fn Pair.meddle(mut p: Pair, i: u64, mut dice: std.rand.Rng) needs { bquic.native.Native } {
+    let (here, there, id) = (end_at(i + 2 * dice.below(2)), end_at(1 - i + 2 * dice.below(2)), dice.below(5).to_u32())
+    match dice.below(8) {
+        0 | 1 => { let _ = try p.ends[i].open_path(here, there, dice.below(2) == 0, p.now) },
+        2 => { let _ = try p.ends[i].close_path(id, PATH_NOT_WANTED, p.now) },
+        3 => { let _ = try p.ends[i].set_path_backup(id, dice.below(2) == 0) },
+        4 => { let _ = try p.ends[i].migrate(here, there, p.now) },
+        5 => { let _ = try p.ends[i].add_address(here) },
+        6 => p.ends[i].remove_address(here),
+        _ => { let _ = try p.ends[i].reach_out(p.now) },
+    }
+}
+
+test "nonsense about paths and addresses does no harm" {
+    let dice = std.rand.seeded(13)
+    let (opened, ended, wide): (u64, u64, u64) = (0, 0, 0)
+    provide { bquic.native.Native } {
+        for round in 0..600u64 {
+            let config = TransportConfig {
+                max_paths: 2 + round % 4, max_peer_addresses: 3, send_observed: true, take_observed: true, allow_migration: true
+                path_idle_ms: 1_000, path_keep_alive_ms: 300, max_idle_timeout_ms: 3_000
+            }
+            let p = pair_up(config, Line {}, round + 1, "echo", "echo")?
+            defer p.part()
+            p.shake_hands()?
+            let _ = p.wait(50)
+            let victim = round % 2
+            for k in 0..60u64 {
+                if dice.below(4) == 0 { p.meddle(victim, mut dice) }
+                let (paths, asked): (Vec<u64>, Vec<u64>) = ([], [])
+                for w in p.ends[victim].ways {
+                    paths.push(w.id.to_u64())
+                    for a in w.asked { asked.push(a) }
+                }
+                for a in p.ends[victim].nat.asked { asked.push(a.data) }
+                for q in p.ends[victim].probes { for a in q.asked { asked.push(a) } }
+                let frames = if dice.below(6) == 0 { vile_frames(mut dice, 1 - victim, 1_000) } else { vile_path_frames(mut dice, victim == 1, paths, asked, k) }
+                let w = dice.below(p.ends[victim].ways.len())
+                if p.ends[victim].ways[w].mine.is_empty() { continue }
+                let packet = std.bytes.Bytes.new()
+                bquic.wire.put_short_header(mut packet, p.ends[victim].ways[w].mine[0].cid, 10_000 + k, 4, p.ends[1 - victim].phase)
+                if p.ends[1 - victim].app.write is .Some(keys) { keys.seal(p.ends[victim].ways[w].id, 10_000 + k, 4, 0, frames.view_of(), "", "", mut packet) }
+                opened += 1
+                p.now += dice.below(100) * MS
+                let from = if dice.below(4) == 0 { end_at(2 + dice.below(4)) } else { end_at(1 - victim) }
+                if !p.survives_from(victim, from, packet.view_of()) {
+                    ended += 1
+                    break
+                }
+                if p.ends[victim].next_expiry_ns() is .Some(at) && at <= p.now { let _ = try p.ends[victim].handle_expiry(p.now) }
+                if p.ends[victim].paths().len() > 1 { wide += 1 }
+            }
+            for _ in 0..2_000u64 {
+                let .Some(at) = p.ends[victim].next_expiry_ns() else { break }
+                p.now = std.num.max(p.now, at)
+                let _ = try p.ends[victim].handle_expiry(p.now)
+                let _ = p.survives(victim, "")
+            }
+            assert p.ends[victim].is_closed()
+        }
+    }
+    // Otherwise it never got far.
+    assert opened > 3_000 && ended > 300 && wide > 500
+}
+
+test "a path for which the peer gave no id gets no answer" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { max_paths: 3 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        let _ = p.wait(50)
+        let w = p.ends[1].at_path(1) ?? 0
+        assert w > 0
+        p.ends[1].ways[w].theirs.clear()
+        let packet = std.bytes.Bytes.new()
+        bquic.wire.put_short_header(mut packet, p.ends[1].ways[w].mine[0].cid, 0, 1, false)
+        if p.ends[0].app.write is .Some(keys) { keys.seal(1, 0, 1, 0, b"\x01\x01\x01\x01", "", "", mut packet) }
+        assert p.survives(1, packet.view_of())
+        assert p.ends[1].paths().len() == 2
+    }
+}
+
+test "a stateless reset ends a connection that we forgot, and nothing else" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        let _ = p.wait(50)
+        let (key, packet, out): ([u8; 32], std.bytes.Bytes, std.bytes.Bytes) = ([5; 32], std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, "is anybody there? is anybody there? is anybody there?", false)?
+        assert p.ends[0].write_packet(mut packet, p.now)? > 43
+        assert packet.view_of()[1..1 + CID_LEN] == p.ends[0].ways[0].theirs[0].cid.to_bytes().view_of()
+        // As the server had said it, had it made the token from its key.
+        p.ends[0].ways[0].theirs[0].token = .Some(reset_token(key, p.ends[0].ways[0].theirs[0].cid))
+        let other: [u8; 32] = [6; 32]
+        assert write_stateless_reset(other, packet.view_of(), mut out) == 42
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        assert !p.ends[0].is_draining()
+        out.clear()
+        assert write_stateless_reset(key, packet.view_of(), mut out) == 42 && out.len() == 42 && out.byte(0) & 0xc0 == 0x40
+        // Two that both know nothing fall silent.
+        let (last, turns) = (out.clone(), 0u64)
+        while turns < 100 {
+            let next = std.bytes.Bytes.new()
+            let n = write_stateless_reset(key, last.view_of(), mut next)
+            assert n < last.len() && n == next.len()
+            if n == 0 { break }
+            last = move next
+            turns += 1
+        }
+        assert turns == 21 && last.len() == 21
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        assert p.ends[0].is_draining()
+        // Whoever is still shaking hands has no token yet.
+        packet.set(0, 0xc0)
+        assert write_stateless_reset(key, packet.view_of(), mut last) == 0 && write_stateless_reset(key, "", mut last) == 0
+    }
+}
+
+test "the shortest reset is understood" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        let _ = p.wait(50)
+        let key: [u8; 32] = [5; 32]
+        let packet = std.bytes.Bytes.new()
+        bquic.wire.put_short_header(mut packet, p.ends[0].ways[0].theirs[0].cid, 1, 4, false)
+        packet.push_byte(0)
+        p.ends[0].ways[0].theirs[0].token = .Some(reset_token(key, p.ends[0].ways[0].theirs[0].cid))
+        let out = std.bytes.Bytes.new()
+        assert packet.len() == 22 && write_stateless_reset(key, packet.view_of(), mut out) == 21
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        assert p.ends[0].is_draining()
+    }
 }
 
 test "anybody can seal an Initial, and none of them does harm" {
@@ -349,7 +541,7 @@ test "iroh changes the keys while it echoes, and so do we" {
         defer c.destroy()
         let b = Burst.new()
         let until = std.sys.Clock.now() + 20_000_000_000
-        while !c.is_handshake_completed() && std.sys.Clock.now() < until { pump(mut c, fd, mut b, here)? }
+        while !c.is_handshake_completed() && std.sys.Clock.now() < until { pump(mut c, fd, fd, mut b)? }
         let data = std.bytes.Bytes.new()
         for i in 0..(1u64 << 18) { data.push_u32_le(i.to_u32()) }
         // iroh's first keys last for 10 to 1,000 packets, whichever it draws, and a turn takes it more than 700.
@@ -363,7 +555,7 @@ test "iroh changes the keys while it echoes, and so do we" {
                 if sent < most { sent += c.stream_write(stream, data.view_of()[sent..most], ours_done)? }
                 let before = c.phase
                 if !ours_done && (try c.initiate_key_update(std.sys.Clock.now())).is_ok() { ours_done = true }
-                pump(mut c, fd, mut b, here)?
+                pump(mut c, fd, fd, mut b)?
                 if c.phase != before { changes += 1 }
                 while c.next_event() is .Some(_) {}
                 ended = c.stream_read(stream, mut back, 1 << 21)?.fin
@@ -415,7 +607,7 @@ test "iroh comes back after our Retry and gets its echo" {
             }
         }
         while !lines[0].is_draining() && std.sys.Clock.now() < until {
-            pump(mut lines[0], fd, mut b, here)?
+            pump(mut lines[0], fd, fd, mut b)?
             while lines[0].next_event() is .Some(e) {
                 let .StreamReadable { id: stream, .. } = e else { continue }
                 let got = std.bytes.Bytes.new()
