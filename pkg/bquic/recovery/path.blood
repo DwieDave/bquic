@@ -135,6 +135,9 @@ pub struct Path {
     priv marking: Marking = .Testing
 }
 
+/// Header, tag and a frame with a few bytes in it.
+priv const LEAST_URGENT: u64 = 128
+
 /// RFC 9002, section 7.2.
 priv fn first_window(packet: u64) -> u64 { std.num.min(10 * packet, std.num.max(14_720, 2 * packet)) }
 
@@ -180,6 +183,13 @@ pub fn Path.may_send(mut p: Path, bytes: u64, how: How, now: u64) -> Verdict {
         return .At(std.num.max(std.u64.saturating_sub(p.pace_at, early), now + 1))
     }
     .Now
+}
+
+/// How long an urgent packet may be, by the window: a whole packet, or what bulk has left. 0 when nothing useful fits, so that
+/// only an ACK helps. Whether it may leave now is `may_send`'s to say, asked with this length.
+pub fn Path.urgent_room(p: Path) -> u64 {
+    let left = std.num.min(std.u64.saturating_sub(p.orders.window, p.in_flight), p.mtu.size)
+    if left < LEAST_URGENT { 0 } else { left }
 }
 
 pub fn Path.on_sent(mut p: Path, space: Space, packet: Packet, now: u64) {

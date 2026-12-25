@@ -1,0 +1,167 @@
+/// What a connection does on a line: the `keys` and `take` of blood-iroh's `iroh_speed`, on this package alone. They take the same
+/// arguments and print the same lines, and either end may be `iroh-interop`, which has both as well.
+namespace bquic.speed
+
+priv const S: u64 = 1_000_000_000
+
+priv linear struct End { fd: std.os.Fd, here: std.sys.SocketAddr, poller: std.sys.Poller, ready: Vec<std.sys.PollEvent>, burst: bquic.Burst }
+
+priv fn End.open(here: std.sys.SocketAddr) -> End needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(here)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    bquic.tune(fd)
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    End { fd, here, poller, ready: [], burst: bquic.Burst.new() }
+}
+
+priv fn End.close(move e: End) needs { std.sys.Net, std.sys.Poll } {
+    let End { fd, poller, .. } = move e
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends all that may go, waits for a packet or a timer, at most `most`, and takes what is there.
+priv fn End.step(mut e: End, mut c: bquic.Connection, most: u64) needs { bquic.native.Native, std.sys.Clock, std.sys.Poll } fails { bquic.Error, std.sys.IoError } {
+    e.flush(mut c)?
+    let (now, wait) = (std.sys.Clock.now(), most)
+    if c.next_expiry_ns() is .Some(at) { wait = std.num.min(wait, std.u64.saturating_sub(at, now)) }
+    let _ = std.sys.Poll.wait(mut e.poller, mut e.ready, .Some(wait))?
+    loop {
+        e.burst.receive(e.fd)?
+        if e.burst.len() == 0 { break }
+        for i in 0..e.burst.len() { if e.burst.addr(i) is .Some(from) { c.read_packet(e.burst.packet(i), e.here, from, std.sys.Clock.now())? } }
+    }
+    if c.next_expiry_ns() is .Some(at) && at <= std.sys.Clock.now() { c.handle_expiry(std.sys.Clock.now())? }
+}
+
+priv fn End.flush(mut e: End, mut c: bquic.Connection) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+    loop {
+        let full = c.write_burst(mut e.burst, std.sys.Clock.now())?
+        if e.burst.len() > 0 { e.burst.send(e.fd, 0, e.burst.len()) }
+        if !full { return }
+    }
+}
+
+priv fn config(args: Vec<str>) -> bquic.TransportConfig fails { std.Malformed, std.Overflow } {
+    let t = bquic.TransportConfig { congestion_control: .Bbr, initial_max_stream_data_bidi_local: 1_250_000, initial_max_stream_data_bidi_remote: 1_250_000 }
+    if args.contains("cubic") { t.congestion_control = .Cubic }
+    for a in args { if a.starts_with("window=") { t.max_stream_window = std.num.parse_u64(a[7..])? } }
+    t
+}
+
+priv fn key_of(seed: u8) -> bquic.RawKeyConfig { bquic.RawKeyConfig { seed: [seed; 32], alpn: ["speed"] } }
+
+priv fn keys(to: std.sys.SocketAddr, from: u16, args: Vec<str>) needs { bquic.native.Native, std.sys.Host } fails { bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let e = End.open(std.sys.SocketAddr.localhost(from))?
+    defer e.close()
+    let ctx = bquic.ClientTlsCtx.with_raw_key(key_of(1), std.crypto.ed25519_public([2; 32]))?
+    defer ctx.close()
+    let c = bquic.Connection.client_with_tls(ctx, "", config(args), e.here, to, std.sys.Clock.now())?
+    defer c.destroy()
+    while !c.is_handshake_completed() { e.step(mut c, S)? }
+    let (key, bulk) = (c.open_bidi_stream()?, c.open_bidi_stream()?)
+    let (block, got) = (std.bytes.Bytes.zeroed(65_536), std.bytes.Bytes.new())
+    for beside in [false, true] {
+        let took: Vec<u64> = []
+        let (start, pressed, due, sent) = (std.sys.Clock.now(), 0u64, 0u64, 0u64)
+        let end = start + if !beside { 2 * S } else if args.contains("long") { 12 * S } else { 5 * S }
+        while std.sys.Clock.now() < end || pressed != 0 {
+            let now = std.sys.Clock.now()
+            if now > end + 5 * S { fail .InvalidState { detail: "a key press did not come back" } }
+            if pressed == 0 && now >= due {
+                pressed = now
+                let _ = c.stream_write(key, b"k", false)?
+            }
+            while beside {
+                let n = c.stream_write(bulk, block, false)?
+                sent += n
+                if n < block.len() { break }
+            }
+            e.step(mut c, if pressed == 0 { std.u64.saturating_sub(due, now) } else { 5_000_000 })?
+            while c.next_event() is .Some(_) {}
+            got.clear()
+            if c.stream_read(key, mut got, 16)?.bytes_read > 0 {
+                let back = std.sys.Clock.now()
+                took.push(back - pressed)
+                if args.contains("each") && beside { std.sys.Stdio.eprintln("key ${(pressed - start) / 1_000_000} ms: ${(back - pressed) / 1_000} us") }
+                pressed = 0
+                due = back + 5_000_000
+            }
+        }
+        took.sort()
+        let what = if beside { "beside a stream of ${sent * 1_000 / (std.sys.Clock.now() - start)} MB/s" } else { "alone" }
+        std.sys.Stdio.eprintln("${took.len()} key presses $what: half within ${took[took.len() / 2] / 1_000} us, 99 % within ${took[took.len() * 99 / 100] / 1_000} us, the slowest ${took[took.len() - 1] / 1_000} us")
+    }
+    std.sys.Stdio.eprintln(std.text.show(c.stats()))
+    let bye = std.bytes.Bytes.new()
+    let _ = c.close(0, "done", mut bye, std.sys.Clock.now())?
+    let _ = std.sys.Net.send_to(e.fd, to, bye.view_of())?
+}
+
+priv fn take(at: std.sys.SocketAddr, args: Vec<str>) needs { bquic.native.Native, std.sys.Host } fails { bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let e = End.open(at)?
+    defer e.close()
+    let ctx = bquic.ServerTlsCtx.with_raw_key(key_of(2))?
+    defer ctx.close()
+    let first: Option<std.sys.SocketAddr> = .None
+    while first is .None {
+        let _ = std.sys.Poll.wait(mut e.poller, mut e.ready, .Some(S))?
+        e.burst.receive(e.fd)?
+        if e.burst.len() > 0 { first = e.burst.addr(0) }
+    }
+    let .Some(from) = first else { return }
+    let c = bquic.Connection.server_with_tls(ctx, e.burst.packet(0), config(args), at, from, std.sys.Clock.now())?
+    defer c.destroy()
+    for i in 0..e.burst.len() { c.read_packet(e.burst.packet(i), at, from, std.sys.Clock.now())? }
+    let got = std.bytes.Bytes.new()
+    let (heard, start, early, since) = (0u64, 0u64, 0u64, 0u64)
+    while !c.is_draining() && !c.is_closed() {
+        e.step(mut c, S)?
+        while c.next_event() is .Some(x) {
+            let .StreamReadable { id, .. } = x else { continue }
+            loop {
+                got.clear()
+                let r = c.stream_read(id, mut got, 65_536)?
+                if r.bytes_read == 0 { break }
+                if r.bytes_read == 1 {
+                    let _ = c.stream_write(id, got.view_of(), false)?
+                    continue
+                }
+                let now = std.sys.Clock.now()
+                if heard == 0 { start = now }
+                heard += r.bytes_read
+                if since == 0 && now - start >= 2 * S {
+                    early = heard
+                    since = now
+                }
+            }
+        }
+    }
+    let now = std.sys.Clock.now()
+    if since > 0 { std.sys.Stdio.eprintln("$heard bytes, ${heard * 1_000 / (now - start)} MB/s, ${(heard - early) * 1_000_000 / (now - since)} kB/s after the first 2 s") }
+}
+
+/// The port that `name=` gives, or `or`.
+priv fn port(args: Vec<str>, name: str, or: u16) -> u16 fails { std.Malformed, std.Overflow } {
+    for a in args { if a.starts_with("$name=") { return std.num.parse_u64(a[name.len() + 1..])?.to_u16() } }
+    or
+}
+
+/// `take` listens on [::1]:45002 and `keys` goes from 127.0.0.1:45001 to 127.0.0.1:45003, where `line.c` stands between them;
+/// `at=`, `from=` and `to=` name other ports. After that `long` (12 s beside the stream, not 5), `cubic`, `window=BYTES` (a
+/// stream's may grow to that) and `each` (says every key).
+pub fn main() -> u8 fails { bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, bquic.native.Native } {
+        let args = std.os.args()
+        if args.contains("take") {
+            take(std.sys.SocketAddr.localhost_v6(port(args, "at", 45_002)?), args)?
+        } else if args.contains("keys") {
+            keys(std.sys.SocketAddr.localhost(port(args, "to", 45_003)?), port(args, "from", 45_001)?, args)?
+        } else {
+            return 2
+        }
+    }
+    0
+}
