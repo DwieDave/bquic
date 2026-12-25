@@ -1,0 +1,159 @@
+namespace bquic.wire
+
+priv fn hex(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded(s) ?? 0
+    assert out.len() * 2 == s.len()
+    out
+}
+
+priv fn cid(s: str) -> ConnectionId { ConnectionId.from_bytes(hex(s).view_of()) ?? ConnectionId.empty() }
+
+test "numbers as in RFC 9000, A.1" {
+    let samples: [(str, u64); 4] = [("c2197c5eff14e88c", 151_288_809_941_952_652), ("9d7f3e7d", 494_878_333), ("7bbd", 15_293), ("25", 37)]
+    for (text, x) in samples {
+        let at: u64 = 0
+        assert take_varint(hex(text).view_of(), mut at)? == x
+        assert at == text.len() / 2
+        let out = std.bytes.Bytes.new()
+        put_varint(mut out, x)
+        assert out.view_of() == hex(text).view_of()
+        assert varint_len(x) == at
+    }
+    // Longer than it has to be, and still 37.
+    let at: u64 = 0
+    assert take_varint(hex("4025").view_of(), mut at)? == 37
+}
+
+test "numbers at the edges of their lengths" {
+    let edges: [u64; 8] = [0, 0x3f, 0x40, 0x3fff, 0x4000, 0x3fff_ffff, 0x4000_0000, MAX_VARINT]
+    for x in edges {
+        let out = std.bytes.Bytes.new()
+        put_varint(mut out, x)
+        assert out.len() == varint_len(x)
+        let at: u64 = 0
+        assert take_varint(out.view_of(), mut at)? == x
+        for cut in 0..out.len() {
+            let from: u64 = 0
+            assert (try take_varint(out.view_range(0, cut), mut from)) is .Err(Error.Truncated)
+            assert from == 0
+        }
+    }
+}
+
+test "packet numbers as in RFC 9000, A.2 and A.3" {
+    assert pn_len(0xac_5c02, .Some(0xab_e8b3)) == 2
+    assert pn_len(0xac_e8fe, .Some(0xab_e8b3)) == 3
+    assert pn_len(0, .None) == 1
+    assert full_pn(0x9b32, 2, .Some(0xa82f_30ea)) == 0xa82f_9b32
+    assert full_pn(0, 1, .None) == 0
+    assert full_pn(0xff, 1, .Some(MAX_VARINT)) == MAX_VARINT
+}
+
+test "a cut packet number is read right wherever the peer stands" {
+    let seen: [u64; 9] = [0, 1, 127, 128, 255, 256, 65_535, 0xa82f_30ea, MAX_VARINT - 0x9000]
+    let steps: [u64; 10] = [1, 2, 127, 128, 129, 255, 256, 32_767, 32_768, 32_769]
+    for acked in seen {
+        for step in steps {
+            let pn = acked + step
+            let len = pn_len(pn, .Some(acked))
+            let cut = pn & ((1u64 << (8 * len)) - 1)
+            // The peer has seen what it acknowledged, and perhaps all up to the one before.
+            assert full_pn(cut, len, .Some(acked)) == pn
+            assert full_pn(cut, len, .Some(pn - 1)) == pn
+        }
+    }
+}
+
+test "headers come back as they went" {
+    let (to, from) = (cid("8394c8f03e515708"), cid("f067a5502a4262b5"))
+    let kinds: [PacketKind; 3] = [.Initial, .ZeroRtt, .Handshake]
+    for kind in kinds {
+        let out = std.bytes.Bytes.new()
+        let token: [u8] = if kind is .Initial { "token" } else { "" }
+        let len_at = put_long_header(mut out, kind, to, from, token, 0x1234, 2)
+        out.put_u16_be(len_at, 0x4000 | 22)
+        out.resize(out.len() + 20, 7)
+        let end = out.len()
+        // Another packet behind it in the same datagram.
+        out.push_bytes("next")
+        let h = parse_packet_header(out.view_of(), 8)?
+        assert h.kind == kind && h.version == 1 && h.fixed_bit
+        assert h.dcid == to && h.scid == from
+        assert out.view_range(h.token_at, h.token_at + h.token_len) == token
+        assert h.pn_at == len_at + 2 && h.end == end
+    }
+    let out = std.bytes.Bytes.new()
+    put_short_header(mut out, to, 0x12_3456, 3, true, true)
+    assert out.view_of() == hex("668394c8f03e515708123456").view_of()
+    let h = parse_packet_header(out.view_of(), 8)?
+    assert h.kind is .Short && h.dcid == to && h.pn_at == 9 && h.end == 12
+}
+
+test "version negotiation, and versions that are not ours" {
+    let (to, from) = (cid("0102"), cid(""))
+    let out = std.bytes.Bytes.new()
+    put_version_negotiation(mut out, to, from, [1, 0x6b33_43cf], 0x2a)
+    let h = parse_packet_header(out.view_of(), 8)?
+    assert h.kind is .VersionNegotiation && h.dcid == to && h.scid == from
+    assert h.token_len == 8 && std.bytes.load_u32_be(out.view_of(), h.token_at + 4) == 0x6b33_43cf
+    out.push_byte(0)
+    assert (try parse_packet_header(out.view_of(), 8)) is .Err(Error.Malformed)
+    let other = parse_packet_header(hex("c0ff00001d021122013399").view_of(), 8)?
+    assert other.kind is .Unknown && other.version == 0xff00_001d && other.dcid == cid("1122") && other.scid == cid("33")
+}
+
+test "headers that lie about their lengths" {
+    let bad: [str; 9] = [
+        "",
+        "40010203",
+        "c000000001",
+        "c00000000115",
+        "c000000001020102",
+        // A token of 2^62 - 1 bytes, and a packet of as many.
+        "c0000000010000ffffffffffffffff",
+        "c000000001000000ffffffffffffffff",
+        "e00000000100004010aabb",
+        "f000000001000000112233445566778899aabbccddeeff",
+    ]
+    for text in bad { assert (try parse_packet_header(hex(text).view_of(), 8)) is .Err(Error.Truncated) }
+    // An id of 21 bytes.
+    assert (try parse_packet_header(hex("c00000000115aabbccddeeaabbccddeeaabbccddeeaabbccddeeaa0000").view_of(), 8)) is .Err(Error.Unsupported)
+}
+
+test "three times what came may go to an address nobody has validated" {
+    assert unvalidated_room(1_200, 0) == 3_600
+    assert unvalidated_room(1_200, 3_599) == 1
+    assert unvalidated_room(1_200, 9_999) == 0
+    assert unvalidated_room(std.u64.MAX, 0) == MAX_VARINT
+}
+
+test "stream ids say who and which way" {
+    let id = StreamId.from_raw(7)?
+    assert id.is_server_initiated() && id.is_unidirectional()
+    assert id.initiator() == .Server && id.direction() == .Uni
+    assert id.is_writable_by(.Server) && !id.is_writable_by(.Client) && id.is_readable_by(.Client)
+    assert (try StreamId.from_raw(MAX_VARINT + 1)) is .Err(Error.Malformed)
+}
+
+/// Bytes that look enough like a header to get far into the parser.
+priv fn any_header(mut t: std.Tape) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(t.pick(256).to_u8())
+    if t.bool() { out.push_u32_be(t.pick(3).to_u32()) }
+    for _ in 0..t.pick(40) { out.push_byte(if t.bool() { t.pick(24).to_u8() } else { t.pick(256).to_u8() }) }
+    out
+}
+
+test "fuzz: a header fails or lies within its packet" (seed: u64, mut t: std.Tape) {
+    let bytes = any_header(mut t)
+    let packet = bytes.view_of()
+    match try parse_packet_header(packet, t.pick(24)) {
+        .Ok(h) => {
+            assert h.end <= packet.len()
+            assert h.pn_at <= h.end
+            assert h.token_at <= packet.len() && h.token_len <= packet.len() - h.token_at
+        },
+        .Err(e) => assert !(e is .Crypto),
+    }
+}
