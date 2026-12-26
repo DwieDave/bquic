@@ -272,6 +272,10 @@ pub linear struct Connection {
 
     trace: Trace,
     rhythm: Rhythm,
+    /// With `max_send_rate`: when all that was sent would have left at that rate.
+    level_at: u64,
+    /// The way that sent last.
+    leveled: u64,
 
     // Buffers that are used again and again.
     /// What is in `scraps` has to go in a datagram of 1,200 bytes.
@@ -315,6 +319,7 @@ fn check_config(c: TransportConfig) fails { Error } {
     if c.loss_packets < 3 || !(c.loss_round_trips >= 1.0 && c.loss_round_trips <= 100.0) || c.persistent_timeouts == 0 {
         fail .InvalidConfig { detail: "loss_packets has to be at least 3, loss_round_trips from 1 to 100, persistent_timeouts at least 1" }
     }
+    if c.max_send_rate > 0 && c.max_send_rate < 1_200 { fail .InvalidConfig { detail: "max_send_rate has to be 0 or at least 1200" } }
     if c.initial_rtt_ms == 0 || c.initial_rtt_ms > 60_000 { fail .InvalidConfig { detail: "initial_rtt_ms has to be from 1 to 60000" } }
     let most = bquic.wire.MAX_VARINT
     if c.initial_max_data > most || c.initial_max_stream_data_bidi_local > most || c.initial_max_stream_data_bidi_remote > most || c.initial_max_stream_data_uni > most
@@ -383,7 +388,7 @@ priv fn begin(
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false, datagrams_out_cost: 0, datagrams_in_cost: 0, datagrams_full: false
         heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
         spins: config.allow_spin && random16()[0] & 7 != 0, udp_recv: 0, udp_bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, pkt_gone: 0, bytes_gone: 0
-        trace: Trace.begun(config, role, params_of(config, me.cid), dcid, first_dcid, local, remote, now), rhythm: Rhythm {}
+        trace: Trace.begun(config, role, params_of(config, me.cid), dcid, first_dcid, local, remote, now), rhythm: Rhythm {}, level_at: 0, leveled: 0
         wide: false, plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), scraps: move scraps, notes: move notes
         news: bquic.recovery.News {}, items: [], nums: [], ranges: []
     }

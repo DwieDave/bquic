@@ -68,6 +68,9 @@ pub struct TransportConfig {
     pub keep_alive_ms: u64 = 0,
     pub handshake_timeout_ms: u64 = 10_000,
     pub congestion_control: CongestionControl = .Cubic,
+    /// The most that the whole connection sends, over all paths, in bytes a second. Packets that only acknowledge are not counted
+    /// and do not wait, and those that ask after a timeout do not wait either. 0: as much as the line takes. Else from 1,200.
+    pub max_send_rate: u64 = 0,
     pub grease_quic_bit: bool = true,
     /// Streams of the same priority take turns. If not, each is sent as a whole, the one opened first before the others.
     /// `Connection.set_stream_incremental` says otherwise for one stream.

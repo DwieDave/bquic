@@ -165,6 +165,8 @@ New, for losses: `TransportConfig.loss_packets` (3) and `.loss_round_trips` (1.1
 
 New, for the length search: `TransportConfig.packet_size_most` (0: up to `max_udp_payload_size`), `.packet_size_least` (1,200: what every path here is known to carry, and never doubted), `.packet_size_step` (20: how close is close enough), `.packet_size_again_ms` and `.packet_size_black_hole_ms` (600,000 each; noq waits 60,000 after long packets stopped arriving). A least length that a path does not carry ends the connection there: nothing shorter is tried.
 
+New, for a top rate: `TransportConfig.max_send_rate`, bytes a second for the whole connection, over all paths together (0: none, else from 1,200). noq's `max_outgoing_bytes_per_second` holds for each path by itself. Packets that only acknowledge neither count nor wait, those after a timeout count and do not wait, and a small packet still goes before bulk. Paths that have something to send take turns.
+
 New, to look at a connection: `Connection.path_stats(id)`. New, for the application's own keys: `Connection.export_keying_material(label, context, len)`.
 
 New, for ACKs (draft-ietf-quic-ack-frequency): `TransportConfig.ack_frequency`, an `AckFrequency { threshold, max_delay_ms, reorder }`, asks the peer how often to acknowledge, if it takes such wishes. Fewer ACKs cost both sides less, and a loss is noticed later. Without it nothing is asked. We always take the wishes of a peer, and then its word goes before our own rule: also the first ECN mark of a row is told at once, and not each one.
