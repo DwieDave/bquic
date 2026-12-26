@@ -1,0 +1,222 @@
+/// What noq 1.7.0 asks of packet lengths, ACKs and a full window (`noq-proto/src/tests/mod.rs`), asked of bquic. Written anew from what each
+/// test is for.
+namespace bquic
+
+/// Two ends at rest over `line`.
+priv fn on_line(config: TransportConfig, line: Line) -> Pair needs { bquic.native.Native } fails { Error } {
+    let p = pair_up(config, line, 1, "echo", "echo")?
+    errdefer p.part()
+    p.shake_hands()?
+    if p.wait(3_000) is .Some(e) { fail e }
+    p
+}
+
+/// noq: congestion, congested_tail_loss, full_initial_window.
+test "the window is filled and never passed, and is there again after the answers or after all of it got lost" {
+    provide { bquic.native.Native } {
+        for how in [CongestionControl.Cubic, CongestionControl.Bbr] {
+            for lost in [false, true] {
+                let p = on_line(TransportConfig { congestion_control: how }, Line { delay: 100 * MS, ..Line {} })?
+                defer p.part()
+                let (id, got) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.new())
+                let (left, longest) = (std.u64.MAX, 0u64)
+                let much = std.bytes.Bytes.zeroed(200_000)
+                assert p.ends[0].stream_write(id, much.view_of(), true)? == 200_000
+                // The first answer takes 200 ms.
+                for _ in 0..195u64 {
+                    assert p.wait(1) == .None
+                    let s = p.ends[0].path_stats(0) ?? fail Error.InvalidState { detail: "no path" }
+                    assert s.bytes_in_flight <= s.cwnd && s.cwnd < 200_000
+                    left = std.num.min(left, s.cwnd - s.bytes_in_flight)
+                    longest = s.packet_size
+                }
+                                // A little is kept for small streams.
+                assert left < 3 * longest
+                if lost { p.ways[1].clear() }
+                for _ in 0..200u64 {
+                    assert p.wait(100) == .None
+                    if p.ends[1].stream_read(id, mut got, 1_000_000)?.fin { break }
+                }
+                assert got.len() == 200_000
+                let s = p.ends[0].path_stats(0) ?? fail Error.InvalidState { detail: "no path" }
+                assert s.cwnd >= 2 * s.packet_size && (s.pkt_lost > 0) == lost
+                let next = p.ends[0].open_uni_stream()?
+                let _ = p.ends[0].stream_write(next, "a word", true)?
+                assert p.flush() && p.ends[0].stream_state(next)?.tx_fin_sent
+            }
+        }
+    }
+}
+
+/// noq: connect_too_low_mtu. RFC 9000, section 14: QUIC does not go over a line that takes less than 1,200 bytes.
+test "over a line that takes no 1,200 bytes nobody connects" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line { longest: 1_000, ..Line {} }, 1, "echo", "echo")?
+        defer p.part()
+        assert p.wait(20_000) == .Some(.Timeout)
+        assert p.ends.len_linear() == 1 && p.ends[0].life == .Closed
+    }
+}
+
+/// noq: packet_splitting_with_default_mtu, packet_splitting_not_necessary_after_higher_mtu_discovered,
+/// connect_lost_mtu_probes_do_not_trigger_congestion_control.
+test "what fits into one packet goes in one once the search has found that the line takes it, and a search in vain is no congestion" {
+    provide { bquic.native.Native } {
+        for (longest, packets) in [(1_200u64, 2u64), (1_500, 1)] {
+            let p = on_line(TransportConfig {}, Line { longest, ..Line {} })?
+            defer p.part()
+            for i in 0..2u64 {
+                let s = p.ends[i].path_stats(0) ?? fail Error.InvalidState { detail: "no path" }
+                assert s.packet_size == (if longest == 1_500 { 1_452 } else { 1_200 })
+                assert s.congestion_events == 0
+            }
+            assert p.ways[1].is_empty()
+            let id = p.ends[0].open_uni_stream()?
+            let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(1_300).view_of(), true)?
+            assert p.flush() && p.ways[1].len() == packets
+        }
+    }
+}
+
+/// noq: migrate_detects_new_mtu_and_respects_original_peer_max_udp_payload_size.
+test "after the client's address changed the server searches anew, and sends nothing longer than the client takes" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { max_udp_payload_size: 1_400 }, Line { longest: 1_300, ..Line {} }, 1, "echo", "echo")?
+        defer p.part()
+        p.config = TransportConfig {}
+        p.shake_hands()?
+        assert p.wait(3_000) == .None
+        for i in 0..2u64 {
+            let size = p.ends[i].ways[0].net.packet_size()
+            assert size > 1_270 && size <= 1_300
+        }
+        let before = p.ends[0].ways[0].net.packet_size()
+        // Behind another port of the same address the server would take the line for the same.
+        let elsewhere = std.sys.SocketAddr.parse("192.0.2.9:9")?
+        p.line.longest = 1_500
+        let id = p.ends[0].open_uni_stream()?
+        // The client does not know that its router shows it as another.
+        let _ = p.ends[0].stream_write(id, "x", false)?
+        let until = p.now + 3_000 * MS
+        let out = std.bytes.Bytes.new()
+        while p.now < until {
+            for i in 0..2u64 {
+                loop {
+                    out.clear()
+                    if p.ends[i].write_packet(mut out, p.now)? == 0 { break }
+                    p.put(1 - i, out)
+                }
+            }
+            p.now += MS
+            for i in 0..2u64 {
+                while p.land(i) is .Some(d) { p.ends[i].read_packet(d.view_of(), if i == 0 { end_at(0) } else { end_at(1) }, if i == 0 { end_at(1) } else { elsewhere }, p.now)? }
+                if (p.ends[i].next_expiry_ns() ?? std.u64.MAX) <= p.now { p.ends[i].handle_expiry(p.now)? }
+            }
+        }
+        assert p.ends[1].remote_addr() == .Some(elsewhere)
+        assert p.ends[1].ways[0].net.packet_size() == 1_400
+        // The client noticed nothing.
+        assert p.ends[0].ways[0].net.packet_size() == before
+    }
+}
+
+/// noq: single_ack_eliciting_packet_triggers_ack_after_delay, out_of_order_ack_eliciting_packet_triggers_ack,
+/// sent_packets_stats_snapshot_test.
+test "one packet is answered with one after a while, which the ACK says, and one after a gap is answered at once" {
+    provide { bquic.native.Native } {
+        for gap in [false, true] {
+            let t = tap()
+            let p = at_ease(TransportConfig {}, mut t)?
+            defer p.part()
+            p.go(mut t, 3_000)?
+            t = tap()
+            let id = p.ends[0].open_uni_stream()?
+            if gap {
+                p.cut.push(end_at(0))
+                let _ = p.ends[0].stream_write(id, "lost", false)?
+                let _ = p.say(mut t)?
+                p.cut.clear()
+                t = tap()
+            }
+            let start = p.now
+            let _ = p.ends[0].stream_write(id, "x", false)?
+            // What was lost goes again after 45 ms.
+            p.go(mut t, 44)?
+            assert t.packets == 2 && t.said.len() == 2 && t.said[0].frame is .Stream { .. }
+            let .Ack(a) = t.said[1].frame else { fail Error.InvalidState { detail: "no ACK" } }
+            // The way there takes 20 ms, and an eighth of the round trip is 5.
+            let waited = t.said[1].at - (start + 20 * MS)
+            assert waited == if gap { 0 } else { 5 * MS }
+            assert a.delay * 8_000 == waited
+        }
+    }
+}
+
+/// noq: single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack.
+test "a packet with the mark of a full queue is answered at once, and the sender slows down" {
+    provide { bquic.native.Native } {
+        let p = on_line(TransportConfig {}, Line { marks: true, ..Line {} })?
+        defer p.part()
+        let before = p.ends[0].path_stats(0) ?? fail Error.InvalidState { detail: "no path" }
+        let (id, out) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.new())
+        let _ = p.ends[0].stream_write(id, "x", false)?
+        assert p.ends[0].write_packet(mut out, p.now)? > 0 && p.ends[0].sent_mark == .Ect0
+        p.ends[1].read_marked(out.view_of(), .Ce, end_at(1), end_at(0), p.now)?
+        out.clear()
+        assert p.ends[1].write_packet(mut out, p.now)? > 0
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        let after = p.ends[0].path_stats(0) ?? fail Error.InvalidState { detail: "no path" }
+        assert after.congestion_events == before.congestion_events + 1 && after.cwnd < before.cwnd
+    }
+}
+
+/// noq: large_datagram_with_acks, voluntary_ack_with_large_datagrams.
+test "the longest datagram goes out also when a long ACK is owed" {
+    provide { bquic.native.Native } {
+        let p = on_line(TransportConfig { enable_datagrams: true }, Line {})?
+        defer p.part()
+        let (out, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let id = p.ends[1].open_uni_stream()?
+        // Every other one gets lost, and the client says nothing yet.
+        for k in 0..100u64 {
+            let _ = p.ends[1].stream_write(id, "x", false)?
+            out.clear()
+            if p.ends[1].write_packet(mut out, p.now)? > 0 && k % 2 == 0 { p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)? }
+        }
+        assert p.ends[0].ways[0].nums.got.ranges().len() > 3
+        for _ in 0..256u64 {
+            let long = p.ends[0].max_datagram_size()
+            p.ends[0].send_datagram(std.bytes.Bytes.zeroed(long).view_of())?
+            assert p.wait(20) == .None
+            got.clear()
+            assert p.ends[1].recv_datagram(mut got)? == .Some(long)
+        }
+    }
+}
+
+/// noq: initial_tail_loss_probe. RFC 9000, section 14.1.
+test "when the server's first answer gets lost both ask again, in datagrams of 1,200 bytes" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let _ = p.step()?
+        assert p.ends.len_linear() == 2 && p.flush() && p.ways[0].len() > 0
+        p.ways[0].clear()
+        let again = [0u64, 0]
+        while !p.ends[0].is_handshake_completed() {
+            let _ = p.flush()
+            for i in 0..2u64 {
+                for f in p.ways[1 - i] {
+                    // An Initial.
+                    if f.bytes.byte(0) & 0xb0 != 0x80 { continue }
+                    if f.bytes.len() >= 1_200 { again[i] += 1 }
+                    assert f.bytes.len() >= 1_200 || i == 1
+                }
+            }
+            let _ = p.step()?
+        }
+        assert again[0] > 0 && again[1] > 0
+        p.shake_hands()?
+        assert p.now < 3_000 * MS
+    }
+}

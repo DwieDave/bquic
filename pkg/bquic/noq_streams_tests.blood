@@ -1,0 +1,223 @@
+/// What noq 1.7.0 asks of streams and datagrams (`noq-proto/src/tests/mod.rs`), asked of bquic. Written anew from what each test is for.
+namespace bquic
+
+/// noq: stop_stream, stop_before_finish, stop_during_finish.
+test "a stream that the peer stopped takes nothing more, not its end either, and the application hears the code once" {
+    provide { bquic.native.Native } {
+        for crossing in [false, true] {
+            let p = at_rest(TransportConfig {})?
+            defer p.part()
+            let id = p.ends[0].open_uni_stream()?
+            assert p.ends[0].stream_write(id, "hello", false)? == 5
+            assert p.wait(50) == .None
+            p.ends[1].stream_stop_sending(id, 42)?
+            // The end is under way when the stop arrives, or is written after it.
+            if crossing { p.ends[0].stream_finish(id)? }
+            assert p.wait(100) == .None
+            assert [e for e in p.news(0) if e is .StreamStopSending { .. }] == [.StreamStopSending { id, error_code: 42 }]
+            assert (try p.ends[0].stream_write(id, "foo", false)).is_err() && (try p.ends[0].stream_finish(id)).is_err()
+            assert !p.ends[0].is_closed() && !p.ends[1].is_closed()
+        }
+    }
+}
+
+/// noq: stop_opens_bidi.
+test "a stop on a stream that carried nothing yet opens it at the other end, where nothing can be written" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        let (id, got) = (p.ends[0].open_bidi_stream()?, std.bytes.Bytes.new())
+        p.ends[0].stream_stop_sending(id, 42)?
+        assert p.wait(50) == .None
+        let told = p.news(1)
+        assert told.contains(.StreamOpened { id }) && told.contains(.StreamStopSending { id, error_code: 42 })
+        assert p.ends[1].stream_read(id, mut got, 10)? == StreamRead { bytes_read: 0, fin: false }
+        assert (try p.ends[1].stream_write(id, "foo", false)) is .Err(.StreamState { .. })
+    }
+}
+
+/// noq: implicit_open.
+test "a stream opens those before it" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        let (one, two) = (p.ends[0].open_uni_stream()?, p.ends[0].open_uni_stream()?)
+        assert p.ends[0].stream_write(two, "hello", false)? == 5
+        assert p.wait(50) == .None
+        assert [e for e in p.news(1) if e is .StreamOpened { .. }] == [.StreamOpened { id: one }, .StreamOpened { id: two }]
+    }
+}
+
+/// noq: stream_id_limit.
+test "where one stream is allowed the next can be opened once the first was read, and one without a byte counts too" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { initial_max_streams_uni: 1 })?
+        defer p.part()
+        let (first, got) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.new())
+        assert (try p.ends[0].open_uni_stream()) is .Err(.StreamLimit)
+        assert p.ends[0].stream_write(first, "hello", true)? == 5
+        assert p.wait(100) == .None
+        assert p.news(0).contains(.StreamDelivered { id: first })
+        assert p.ends[1].stream_read(first, mut got, 100)? == StreamRead { bytes_read: 5, fin: true }
+        assert p.wait(100) == .None
+        assert p.ends[0].streams_uni_left() == 1
+        let second = p.ends[0].open_uni_stream()?
+        p.ends[0].stream_finish(second)?
+        let _ = p.news(1)
+        assert p.wait(100) == .None
+        assert p.news(1).contains(.StreamOpened { id: second })
+        assert p.ends[1].stream_read(second, mut got, 100)? == StreamRead { bytes_read: 0, fin: true }
+    }
+}
+
+/// noq: repeated_request_response.
+test "question and answer go on, one stream after the other, where only one may be open" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { initial_max_streams_bidi: 1 })?
+        defer p.part()
+        for _ in 0..5u64 {
+            let (id, asked, said) = (p.ends[0].open_bidi_stream()?, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            let _ = p.ends[0].stream_write(id, "hello", true)?
+            assert p.wait(50) == .None
+            assert p.ends[1].stream_read(id, mut asked, 100)?.fin && asked.view_of() == b"hello"
+            let _ = p.ends[1].stream_write(id, "world", true)?
+            assert p.wait(50) == .None
+            assert p.ends[0].stream_read(id, mut said, 100)?.fin && said.view_of() == b"world"
+            assert p.wait(50) == .None
+        }
+    }
+}
+
+/// noq: stream_flow_control.
+test "no more than a stream's window arrives before it is read, and after a reset the next stream has all of its own" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { initial_max_stream_data_uni: 2_000 })?
+        defer p.part()
+        let (block, got) = (std.bytes.Bytes.zeroed(4_000), std.bytes.Bytes.new())
+        let first = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(first, block.view_of(), false)?
+        assert p.wait(200) == .None
+        assert p.ends[1].stream_state(first)?.readable_bytes == 2_000
+        p.ends[0].stream_reset(first, 42)?
+        assert p.wait(200) == .None
+        assert p.news(1).contains(.StreamReset { id: first, error_code: 42 })
+        let second = p.ends[0].open_uni_stream()?
+        let sent: u64 = 0
+        for _ in 0..2u64 {
+            if sent < 4_000 { sent += p.ends[0].stream_write(second, block.view_of()[sent..4_000], false)? }
+            assert p.wait(200) == .None
+            assert p.ends[1].stream_read(second, mut got, 10_000)?.bytes_read == 2_000
+            assert p.wait(200) == .None
+        }
+        assert got.len() == 4_000
+    }
+}
+
+/// noq: conn_flow_control.
+test "no more than the window of all streams lies here unread, and a stream that is reset gives its room back" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { initial_max_data: 40_000 })?
+        defer p.part()
+        let (block, got) = (std.bytes.Bytes.zeroed(100_000), std.bytes.Bytes.new())
+        for _ in 0..4u64 {
+            let id = p.ends[0].open_uni_stream()?
+            let _ = p.ends[0].stream_write(id, block.view_of(), false)?
+            assert p.wait(500) == .None
+            let here = p.ends[1].stream_state(id)?.readable_bytes
+            assert here > 20_000 && here <= 40_000
+            p.ends[0].stream_reset(id, 42)?
+            assert p.wait(500) == .None
+        }
+        let id = p.ends[0].open_uni_stream()?
+        assert p.ends[0].stream_write(id, block.view_of(), true)? == 100_000
+        for _ in 0..40u64 {
+            assert p.wait(100) == .None
+            assert p.ends[1].stream_state(id)?.readable_bytes <= 40_000
+            if p.ends[1].stream_read(id, mut got, 100_000)?.fin { break }
+        }
+        assert got.len() == 100_000
+    }
+}
+
+/// noq: finish_stream_flow_control_reordered.
+test "word of new room that comes after the stream has ended is no error" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { initial_max_stream_data_uni: 40 })?
+        defer p.part()
+        let (id, got) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.new())
+        let _ = p.ends[0].stream_write(id, "hello", false)?
+        assert p.wait(50) == .None
+        assert p.ends[1].stream_read(id, mut got, 100)?.bytes_read == 5 && p.flush()
+        let late = std.mem.replace(mut p.ways[0], [])
+        assert !late.is_empty()
+        p.ends[0].stream_finish(id)?
+        assert p.wait(100) == .None
+        assert [e for e in p.news(0) if e is .StreamDelivered { .. }].len() == 1
+        for f in late { p.ends[0].read_packet(f.bytes.view_of(), end_at(0), end_at(1), p.now)? }
+        assert p.wait(100) == .None
+        assert !p.news(0).contains(.StreamDelivered { id }) && !p.ends[0].is_closed()
+        assert p.ends[1].stream_read(id, mut got, 100)? == StreamRead { bytes_read: 0, fin: true }
+    }
+}
+
+/// noq: datagram_unsupported.
+test "to a peer that takes no datagrams none can be sent" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { enable_datagrams: true }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.config.enable_datagrams = false
+        p.shake_hands()?
+        assert p.ends[0].max_datagram_size() == 0 && (try p.ends[0].send_datagram("")) is .Err(.InvalidState { .. })
+    }
+}
+
+/// noq: tail_loss_small_segment_size.
+test "datagrams that are there when a lost packet is asked after go out, and all arrive" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { enable_datagrams: true })?
+        defer p.part()
+        p.ends[0].owe(.Ping)
+        assert p.flush()
+        p.ways[1].clear()
+        p.now = p.ends[0].next_expiry_ns() ?? 0
+        p.ends[0].handle_expiry(p.now)?
+        for _ in 0..5u64 { p.ends[0].send_datagram(std.bytes.Bytes.zeroed(1_000).view_of())? }
+        assert p.wait(500) == .None
+        assert p.ends[1].datagrams_in.len() == 5
+    }
+}
+
+/// noq: oversized_datagrams_trigger_unblock.
+test "datagrams that have become too long for the path make room, and the application hears it" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { enable_datagrams: true, initial_packet_size: 1_300, packet_size_search: false, datagram_send_buffer: 40_000 }, Line { longest: 1_300, ..Line {} }, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        assert p.wait(500) == .None
+        let most = p.ends[0].max_datagram_size()
+        let block = std.bytes.Bytes.zeroed(most)
+        assert most > 1_200
+        p.line.longest = 1_200
+        // The application goes on until one is refused for its length.
+        let short = false
+        for _ in 0..20_000u64 {
+            match try p.ends[0].send_datagram(block.view_of()) {
+                .Ok(_) => continue,
+                .Err(.WouldBlock) => { let _ = p.step()? },
+                .Err(_) => {
+                    short = true
+                    break
+                },
+            }
+        }
+        assert short && p.ends[0].max_datagram_size() < 1_200
+        let _ = p.news(0)
+        p.ends[0].datagrams_full = true
+        assert p.wait(5_000) == .None
+        assert p.ends[0].datagrams_out.is_empty() && p.ends[0].datagrams_out_cost == 0 && p.news(0).contains(.DatagramWritable)
+        let got = std.bytes.Bytes.new()
+        p.ends[0].send_datagram("short")?
+        assert p.wait(100) == .None
+        assert p.ends[1].recv_datagram(mut got)? == .Some(5)
+    }
+}

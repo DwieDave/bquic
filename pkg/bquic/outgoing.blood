@@ -127,6 +127,7 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
     let may = Leave { small: false, bulk: false }
     let (little, much) = (c.has_little(w, main, now), c.can_write(APP) && c.streams.has_bulk(c.lane(w, main)))
     c.ways[w].pace_at = NEVER
+    c.ways[w].full = false
     if little || much {
         let v = c.ways[w].net.may_send(size, .Bulk, now)
         may.bulk = v is .Now
@@ -143,6 +144,7 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
                 if u is .At { time } { c.ways[w].pace_at = std.num.min(c.ways[w].pace_at, time) }
                 if may.small && !probing && !c.has_wide(w, now) { size = std.num.min(size, least) }
             }
+            c.ways[w].full = !may.small && !probing
         }
     } else if main && c.confirmed && !probing {
         if c.ways[w].net.packet_probe(now) is .Some(len) && c.ways[w].net.may_send(len, .Bulk, now) is .Now { return c.write_mtu_probe(w, len, mut out, now) }

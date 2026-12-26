@@ -2,7 +2,7 @@
 
 Everything in this repository is under the MIT license in [`LICENSE`](LICENSE), except what this file names.
 
-The source is written from the RFCs and drafts of the IETF, except what the tables name. No code of ngtcp2, noq, quinn or another QUIC implementation is in it.
+The source is written from the RFCs and drafts of the IETF, except what the tables name. No code of ngtcp2, noq, quinn or another QUIC implementation is in what a program gets by depending on it; one file of tests follows noq's, see the last row of the first table.
 
 ## In the source
 
@@ -11,6 +11,7 @@ The source is written from the RFCs and drafts of the IETF, except what the tabl
 | `pkg/bquic/native/udp.c`, `pkg/bquic/burst.blood` and its tests: UDP in bursts | the package `quic` of [Blood](https://github.com/anomalyco/blood), Copyright (c) 2026 Anomaly, as changed in biroh | MIT | [`pkg/bquic/native/LICENSE.quic`](pkg/bquic/native/LICENSE.quic) |
 | `pkg/bquic/native/tls.c`, in parts: the checks of a raw key and of a pinned root, the server's name, reading a list of roots, where Linux keeps the system's roots, and TLS over a byte stream. Some 30 lines are the same | `quic_shim.c` of biroh's package `quic`, nearly all of it biroh's own addition, Copyright (c) 2026 DwieDave; the rest Blood's, Copyright (c) 2026 Anomaly | MIT | [`LICENSE`](LICENSE), [`pkg/bquic/native/LICENSE.quic`](pkg/bquic/native/LICENSE.quic) |
 | Tests that show bquic can stand in for that package: `pkg/bquic/from_quic`, `pkg/bquic/live/endpoint_tests.blood`, `pkg/bquic/live/policy_tests.blood`, one in `pkg/bquic/parts_tests.blood` | the same package, as in biroh v0.2.1 (1a8c323) | MIT | the same |
+| The 20 sequences in `pkg/bquic/noq_random_tests.blood`, step by step, and what kinds of steps there are | noq-proto 1.7.0, `src/tests/proptests.rs` and `src/tests/random_interaction.rs`, Copyright (c) 2018-2025 The quinn Developers, Copyright (c) 2025 N0, Inc. | MIT or Apache-2.0, used under MIT | [`pkg/bquic/LICENSE.noq`](pkg/bquic/LICENSE.noq) |
 
 ## Numbers and formulas
 
@@ -18,7 +19,7 @@ The source is written from the RFCs and drafts of the IETF, except what the tabl
 |---|---|
 | Constants, tables, test vectors and algorithms of QUIC, its recovery, CUBIC, HyStart++ and BBR | the RFCs and drafts that the source names where it uses them |
 | Numbers of frames and transport parameters, the order of their fields and which values are refused, for multipath, address discovery and NAT traversal; for NAT traversal also 9 questions for each address and round, the first pause of a tenth of the initial round trip and 2 seconds as the longest | noq-proto 1.7.0, the QUIC of [iroh](https://github.com/n0-computer/iroh), MIT or Apache-2.0. Read for what it does and which numbers it uses; no code was copied. Five numbers of `recovery` are the same as there: 64 ranges in an ACK, 3 losses until a path counts as too narrow, 20 bytes as the end of the search, and 2 and 10 ms as the least and the most that the pacer makes up for after a late wake |
-| The situations that `pkg/bquic/noq_paths_tests.blood` and `noq_close_tests.blood` try, and some in the other tests that name noq | noq-proto 1.7.0, `src/tests/multipath.rs` and `src/tests/mod.rs`, MIT or Apache-2.0. Written anew; no code was copied |
+| The situations that `pkg/bquic/noq_*_tests.blood` try, except the sequences named above, and some in the other tests that name noq | noq-proto 1.7.0, `src/tests` and the tests beside its code, MIT or Apache-2.0. Written anew; no code was copied |
 | The names and the order of the frame counters in `FrameStats` | noq-proto 1.7.0, `FrameStats`, MIT or Apache-2.0, so that whoever knows them there finds them here |
 | An ACK after ten packets | what biroh sets on ngtcp2 |
 | An ACK after an eighth of the round trip at the latest | ngtcp2 1.27.0, as measured from outside |
