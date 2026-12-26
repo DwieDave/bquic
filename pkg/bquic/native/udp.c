@@ -182,9 +182,10 @@ int32_t bquic_udp_beside(int32_t fd, const bq_addr *remote) {
 
 /* Room for what we ask of the system beside a packet, or tell it: its ECN bits, which of our addresses it came to or leaves
  * from, and for how long the packets of one piece are. They go with each packet, since a socket serves many connections and
- * not every path takes the bits. */
+ * not every path takes the bits. Of an IPv4 packet at a socket for both, Linux tells the address twice, and the bits last:
+ * without room for all of it they are lost. */
 typedef union {
-    char bytes[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct in6_pktinfo)) + CMSG_SPACE(sizeof(uint16_t))];
+    char bytes[2 * CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct in6_pktinfo)) + CMSG_SPACE(sizeof(struct in_pktinfo))];
     struct cmsghdr head;
 } bq_notes;
 

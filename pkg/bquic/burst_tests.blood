@@ -192,11 +192,12 @@ test "without a way to the peer there is no socket beside another" {
 
 test "packets keep their ECN marks, and those with different marks go apart" {
     provide { std.sys.Host, bquic.native.Native } {
-        for six in [false, true] {
-            let any = if six { std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), 0) } else { std.sys.SocketAddr.localhost(0) }
+        let (four, six) = (std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0))
+        // The last: IPv4 at a socket for both, where the system has the most to say about a packet.
+        for (any, at) in [(four, four), (six, six), (four, std.sys.SocketAddr.unspecified_v6(0))] {
             let from = std.sys.bind_udp(any)?
             defer close(move from)
-            let to = std.sys.bind_udp(any)?
+            let to = std.sys.bind_udp(at)?
             defer close(move to)
             std.sys.Net.set_nonblocking(to, true)?
             tune(from)
