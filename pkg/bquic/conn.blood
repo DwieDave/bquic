@@ -85,6 +85,9 @@ struct Way {
     nums: Numbers,
     mine: Vec<Mine>,
     mine_next: u64,
+    /// The peer shall give back those below this one. When it was last asked for that, or the handshake was confirmed.
+    mine_from: u64,
+    mine_since: u64,
     /// The first is in use.
     theirs: Vec<Theirs>,
     /// The peer wants none of its ids below this one used.
@@ -646,6 +649,7 @@ fn Connection.confirm(mut c: Connection, now: u64) needs { bquic.native.Native }
     c.forget_level(INITIAL, now)
     c.forget_level(HANDSHAKE, now)
     c.ways[0].net.confirmed()
+    for w in mut c.ways { w.mine_since = now }
 }
 
 fn Connection.forget_level(mut c: Connection, l: u64, now: u64) needs { bquic.native.Native } {

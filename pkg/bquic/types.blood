@@ -97,6 +97,9 @@ pub struct TransportConfig {
     pub reset_key: Option<[u8; 32]> = .None,
     /// How often the peer is asked to acknowledge, if it takes such wishes. None: as it likes. We always take them.
     pub ack_frequency: Option<AckFrequency> = .None,
+    /// How old an id of ours may get, on every path. Then the peer gets others, along with the next packet that has something to
+    /// say, and gives the old ones back. Nothing is sent only for that. 0: they stay.
+    pub cid_lifetime_ms: u64 = 0,
     /// Keeps a log of the connection, for `Connection.take_qlog`. None: no log.
     pub qlog: Option<Qlog> = .None,
 }

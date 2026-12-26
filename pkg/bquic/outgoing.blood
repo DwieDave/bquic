@@ -291,7 +291,7 @@ priv fn Connection.frame(c: Connection, item: Item) -> Option<bquic.wire.Frame> 
             let .Some(w) = c.at_path(path) else { return .None }
             if c.ways[w].stage == .Left { return .None }
             for m in c.ways[w].mine {
-                if m.seq == seq { return .Some(.NewConnectionId { path: if c.multi { .Some(path) } else { .None }, seq, retire_prior_to: 0, cid: m.cid, reset_token: m.token }) }
+                if m.seq == seq { return .Some(.NewConnectionId { path: if c.multi { .Some(path) } else { .None }, seq, retire_prior_to: std.num.min(c.ways[w].mine_from, seq), cid: m.cid, reset_token: m.token }) }
             }
             .None
         },
@@ -332,6 +332,7 @@ priv fn Connection.gather_app(mut c: Connection, w: u64, main: bool, room: u64, 
     if !go {
         // Whoever only receives never learns which of its ACKs arrived, and would name ever more ranges (RFC 9000, section 13.2.4).
         if c.ways[w].unasked >= UNASKED_MOST && !c.ways[w].full && !c.scraps[APP].is_empty() && c.scraps[APP].len() < room {
+            c.renew_ids(now)
             c.scraps[APP].push_byte(1)
             c.notes[APP].push(.Ping)
         }
@@ -368,6 +369,7 @@ priv fn Connection.gather_app(mut c: Connection, w: u64, main: bool, room: u64, 
         c.notes[APP].push(.Ping)
     }
     if main {
+        c.renew_ids(now)
         c.gather_shared(room)
     }
     let tail = c.gather_streams(c.lane(w, main), room, may, last && !c.wide, probe)

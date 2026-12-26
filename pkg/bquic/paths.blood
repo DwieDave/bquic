@@ -55,7 +55,7 @@ fn new_net(role: bquic.wire.Role, config: TransportConfig, now: u64) -> bquic.re
 
 fn blank_way(id: u32, stage: Stage, move net: bquic.recovery.Path, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) -> Way {
     Way {
-        id, stage, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [], mine_next: 0, theirs: [], retired_to: 0
+        id, stage, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [], mine_next: 0, mine_from: 0, mine_since: now, theirs: [], retired_to: 0
         proven: false, before: .None, came: 0, went: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, spin: 0, stuck: false, unasked: 0, full: false, phase_from: .None, pace_at: NEVER
         answer: .None, asked: [], ask_at: NEVER, asks: 0, asked_wide: false, told: false, ping: false, heard_at: now, kept_at: now
         backup: false, status_seq: 0, their_backup: false, their_seq: .None, tell: false, seen_seq: .None, seen_as: .None, until: NEVER
@@ -115,17 +115,39 @@ fn Connection.add_way(mut c: Connection, id: u32, now: u64) needs { bquic.native
     c.give_ids(c.ways.len() - 1)
 }
 
+/// How many of our ids the peer gets for way `w`.
+priv fn Connection.ids_for(c: Connection, w: u64) -> u64 {
+    if c.ways[w].stage == .Left || c.ways[w].id > c.paths_theirs { return 0 }
+    std.num.min(if c.ways[w].id == 0 { CIDS } else { SPARE_CIDS }, c.peer.active_connection_id_limit)
+}
+
+priv fn Connection.give_id(mut c: Connection, w: u64) needs { bquic.native.Native } {
+    let seq = c.ways[w].mine_next
+    c.ways[w].mine.push(new_mine(c.config.reset_key, seq))
+    c.ways[w].mine_next += 1
+    c.owed.push(.NewId { path: c.ways[w].id, seq })
+    c.streams.events.push_back(.ScidsChanged)
+}
+
 /// Gives the peer as many of our ids as it keeps.
 fn Connection.give_ids(mut c: Connection, w: u64) needs { bquic.native.Native } {
-    let id = c.ways[w].id
-    if c.ways[w].stage == .Left || id > c.paths_theirs { return }
-    let most = std.num.min(if id == 0 { CIDS } else { SPARE_CIDS }, c.peer.active_connection_id_limit)
-    while c.ways[w].mine.len() < most {
-        let seq = c.ways[w].mine_next
-        c.ways[w].mine.push(new_mine(c.config.reset_key, seq))
-        c.ways[w].mine_next += 1
-        c.owed.push(.NewId { path: id, seq })
-        c.streams.events.push_back(.ScidsChanged)
+    while c.ways[w].mine.len() < c.ids_for(w) { c.give_id(w) }
+}
+
+/// Replaces the ids that are too old. The old ones count until the peer has given them back, and until it has given back
+/// all of them it is not asked again (RFC 9000, section 5.1.2).
+fn Connection.renew_ids(mut c: Connection, now: u64) needs { bquic.native.Native } {
+    if c.config.cid_lifetime_ms == 0 || !c.confirmed { return }
+    // That we give ids back is no reason: two ends that both do this would keep each other awake.
+    for x in c.owed { if x is .RetireId { .. } { return } }
+    for w in 0..c.ways.len() {
+        if std.u64.saturating_sub(now, c.ways[w].mine_since) / MS < c.config.cid_lifetime_ms { continue }
+        let (from, waits) = (c.ways[w].mine_from, false)
+        for m in c.ways[w].mine { if m.seq < from { waits = true } }
+        if waits { continue }
+        c.ways[w].mine_from = c.ways[w].mine_next
+        c.ways[w].mine_since = now
+        for _ in 0..c.ids_for(w) { c.give_id(w) }
     }
 }
 

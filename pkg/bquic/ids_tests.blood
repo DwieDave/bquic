@@ -1,4 +1,4 @@
-/// Ids and addresses that change: what a server gives along with the address it prefers.
+/// Ids and addresses that change: ids that get too old, and what a server gives along with the address it prefers.
 namespace bquic
 
 /// What the server of `c` would say of itself, and that it prefers another address, with `cid`.
@@ -32,5 +32,102 @@ test "a server without ids cannot prefer an address" {
         let said = told_by_server(p.ends[0], random_cid())
         let r = try p.ends[0].meet(move said, p.now)
         assert r is .Err(v) && v.code == 0x08
+    }
+}
+
+/// The numbers of the ids that end `i` gave for way `w`, and whether the other end has just the same.
+priv fn numbers_of(ends: Vec<Connection>, i: u64, w: u64) -> (Vec<u64>, bool) {
+    let (ours, theirs) = ([m.seq for m in ends[i].ways[w].mine], [t.seq for t in ends[1 - i].ways[w].theirs])
+    ours.sort()
+    theirs.sort()
+    let same = ours == theirs
+    (move ours, same)
+}
+
+/// noq: cid_rotation, with its 2 s.
+test "ids that are too old are replaced, time and again, and the connection goes on" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { cid_lifetime_ms: 2_000, keep_alive_ms: 100 })?
+        defer p.part()
+        // As the server had to ask for one in place of the client's first.
+        let first = [p.ends[0].ways[0].mine_next, p.ends[1].ways[0].mine_next]
+        for round in 0..5u64 {
+            for i in 0..2u64 {
+                let (ours, same) = numbers_of(p.ends, i, 0)
+                let from = p.ends[i].ways[0].mine_from
+                assert same && ours.len() == CIDS && from == (if round == 0 { 0 } else { first[i] + (round - 1) * CIDS })
+                for seq in ours { assert seq >= from }
+            }
+            if p.wait(2_100) is .Some(e) { fail e }
+        }
+        assert p.ends[0].life == .Open && p.ends[1].life == .Open
+    }
+}
+
+/// noq: multipath_cid_rotation.
+test "the ids of every path are replaced, also of those that nobody has opened" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(TransportConfig { cid_lifetime_ms: 2_000, ..several() }, false, mut t)?
+        defer p.part()
+        for _ in 0..4u64 {
+            let before = [[w.mine_next for w in p.ends[i].ways] for i in 0..2u64]
+            p.go(mut t, 3_000)?
+            for i in 0..2u64 {
+                for w in 0..p.ends[i].ways.len() {
+                    let (ours, same) = numbers_of(p.ends, i, w)
+                    assert same && !ours.is_empty() && p.ends[i].ways[w].mine_from > 0
+                    for seq in ours { assert seq >= p.ends[i].ways[w].mine_from }
+                    assert p.ends[i].ways[w].mine_next > before[i][w]
+                }
+            }
+            assert p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+        }
+        assert p.ends[0].paths().len() == 2 && t.astray == 0
+    }
+}
+
+test "a peer that gives no id back gets no more of them, and its old ones still count" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { cid_lifetime_ms: 1_000 })?
+        defer p.part()
+        let old = p.ends[1].local_scids()
+        for _ in 0..5u64 {
+            p.now += 1_001 * MS
+            p.ends[1].renew_ids(p.now)
+        }
+        let now = p.ends[1].local_scids()
+        assert old.len() == CIDS && now.len() == 2 * CIDS
+        for id in old { assert now.contains(id) }
+    }
+}
+
+test "a connection on which nobody says anything ends, however short its ids live" {
+    provide { bquic.native.Native } {
+        for ms in [1u64, 200] {
+            let p = at_rest(TransportConfig { cid_lifetime_ms: ms, max_idle_timeout_ms: 2_000 })?
+            defer p.part()
+            let given = p.ends[1].ways[0].mine_next
+            // One word, with which new ids go, and then no more.
+            let id = p.ends[1].open_uni_stream()?
+            let _ = p.ends[1].stream_write(id, "a word", true)?
+            // It stops where one of them ends.
+            for _ in 0..25u64 { let _ = p.wait(100) }
+            assert p.ends[1].ways[0].mine_next == given + CIDS
+            assert p.ends[0].life == .Closed && p.ends[1].life == .Closed
+        }
+    }
+}
+
+test "who only takes datagrams replaces its ids too" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { enable_datagrams: true })?
+        defer p.part()
+        p.ends[1].config.cid_lifetime_ms = 100
+        for _ in 0..200u64 {
+            p.ends[0].send_datagram("a word", false)?
+            if p.wait(5) is .Some(e) { fail e }
+        }
+        assert p.ends[1].ways[0].mine_from > 0 && p.ends[0].life == .Open
     }
 }
