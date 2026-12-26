@@ -173,7 +173,7 @@ New, for a server that would rather be called elsewhere: `TransportConfig.prefer
 
 New, for ECN: `Burst.ecn(i)` gives the mark a packet came with, and `Connection.read_marked(packet, ecn, local, remote, now)` takes it. `write_burst` marks what goes out and `Burst.send` puts it on the wire. `read_packet` is `read_marked` without a mark: then the peer hears of none and stops marking, and nothing else changes.
 
-New, for a server that has lost its connections: with `TransportConfig.reset_key` set, `Resets.new(key, per_second, now)` and `.answer(packet, mut out, now)` answer a packet that belongs to no connection, and the peer ends its side at once. Keep one for each socket: it gives no more than `per_second` answers, whoever asks.
+New, for a server that has lost its connections: with `TransportConfig.reset_key` set, `Resets.new(key, per_second, now)` and `.answer(packet, mut out, now)` answer a packet that belongs to no connection, and the peer ends its side at once. Keep one for each socket: it gives no more than `per_second` answers, whoever asks. After closing a connection give no answer for its ids for about three seconds: on several paths a reset can overtake the goodbye, and then the peer never learns the code and the reason.
 
 New, for many connections on one socket: `Connection.is_reset(packet, remote)`. A stateless reset names no id of ours. So when no connection knows the id of a packet, ask each connection with that peer, and give the packet to the one that says yes.
 
