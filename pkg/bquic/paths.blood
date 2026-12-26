@@ -116,7 +116,7 @@ fn Connection.give_ids(mut c: Connection, w: u64) needs { bquic.native.Native } 
 }
 
 /// Uses another id of the peer's from now on, if there is one, so that nobody can tell that it is the same connection.
-priv fn Connection.fresh_cid(mut c: Connection, w: u64) {
+fn Connection.fresh_cid(mut c: Connection, w: u64) {
     if c.ways[w].theirs.len() < 2 { return }
     let (path, seq) = (c.ways[w].id, c.ways[w].theirs[0].seq)
     c.ways[w].theirs = c.ways[w].theirs.slice(1, c.ways[w].theirs.len())

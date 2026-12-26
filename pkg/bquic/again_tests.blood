@@ -1,0 +1,47 @@
+/// A frame may come more than once, and in any order (RFC 9000, section 19.15).
+namespace bquic
+
+/// The peer names its id number `seq` once more, as after a loss that was none.
+priv fn Pair.name_again(mut p: Pair, by: u64, seq: u64) -> bool needs { bquic.native.Native } {
+    p.ends[1 - by].owe(.NewId { path: 0, seq })
+    p.wait(100) == .None
+}
+
+test "an id that was given back and is named again is no new one" {
+    provide { bquic.native.Native } {
+        for by in 0..2u64 {
+            let p = at_rest(TransportConfig { keep_alive_ms: 1_000 })?
+            defer p.part()
+            let next = p.ends[by].ways[0].theirs[0].seq + 1
+            p.ends[1 - by].owe(.NewId { path: 0, seq: next })
+            assert p.flush()
+            for _ in 0..2u64 { p.ends[by].fresh_cid(0) }
+            assert p.wait(5_000) == .None && !p.ends[0].is_closed() && !p.ends[1].is_closed()
+            for t in p.ends[by].ways[0].theirs { assert t.seq != next }
+        }
+    }
+}
+
+test "ids are used in the order of their numbers, in whatever order they come" {
+    provide { bquic.native.Native } {
+        for by in 0..2u64 {
+            let p = at_rest(TransportConfig { keep_alive_ms: 1_000 })?
+            defer p.part()
+            let first = p.ends[by].ways[0].theirs[0].seq
+            assert p.ends[by].ways[0].theirs.len() == CIDS
+            // The second comes last.
+            let late = p.ends[by].ways[0].theirs.remove(1)?
+            assert late.seq == first + 1 && p.name_again(by, late.seq)
+            for i in 0..CIDS { assert p.ends[by].ways[0].theirs[i].seq == first + i }
+            // It comes when a later one is in use: nobody needs it any more, and the one in use stays.
+            let _ = p.ends[by].ways[0].theirs.remove(1)?
+            p.ends[by].fresh_cid(0)
+            assert p.name_again(by, late.seq)
+            assert p.ends[by].ways[0].theirs[0].seq == first + 2
+            assert p.wait(5_000) == .None && !p.ends[0].is_closed() && !p.ends[1].is_closed()
+            // The peer has it back, and gave others for both.
+            assert p.ends[by].ways[0].theirs.len() == CIDS
+            for m in p.ends[1 - by].ways[0].mine { assert m.seq >= first + 2 }
+        }
+    }
+}
