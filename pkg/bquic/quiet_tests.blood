@@ -1,0 +1,122 @@
+/// The client's packets come from another address, and it has little or nothing to say (RFC 9000, section 9.3).
+namespace bquic
+
+/// What goes elsewhere than to `end_at(0)` is lost, all else is there at once. Gives how much of what the server says the client has
+/// after `ms`.
+priv fn Pair.hear(mut p: Pair, ms: u64) -> u64 needs { bquic.native.Native } fails { Error } {
+    let (got, idle, out, until) = (0u64, 0u64, std.bytes.Bytes.new(), p.now + ms * MS)
+    while p.now < until {
+        for i in 0..2u64 {
+            loop {
+                out.clear()
+                if p.ends[i].write_packet(mut out, p.now)? == 0 { break }
+                if i == 0 { p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)? } else if p.ends[1].addressed().1 == end_at(0) { p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)? }
+            }
+        }
+        while p.ends[0].next_event() is .Some(e) {
+            if e is .StreamReadable { id, .. } {
+                out.clear()
+                let _ = p.ends[0].stream_read(id, mut out, 1_000_000)?
+                got += out.len()
+            }
+        }
+        let at = until
+        for i in 0..2u64 { at = std.num.min(at, p.ends[i].next_expiry_ns() ?? until) }
+        // What is due is done, and does not stay due.
+        idle = if at > p.now { 0 } else { idle + 1 }
+        assert idle < 100
+        p.now = std.num.max(at, p.now)
+        for i in 0..2u64 { p.ends[i].handle_expiry(p.now)? }
+    }
+    got
+}
+
+/// The server says something, and the client has nothing to say but an ACK, which nobody sends again.
+priv fn Pair.print(mut p: Pair) needs { bquic.native.Native } fails { Error } {
+    let (id, out) = (p.ends[1].open_uni_stream()?, std.bytes.Bytes.new())
+    let _ = p.ends[1].stream_write(id, b"print", true)?
+    while p.ends[1].write_packet(mut out, p.now)? > 0 {
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        out.clear()
+    }
+    p.now = p.ends[0].next_expiry_ns() ?? p.now
+    p.ends[0].handle_expiry(p.now)?
+}
+
+/// RFC 9000, section 9.3.2.
+test "a server goes back to the client's address when nobody answers at the new one, though it may send nothing more there" {
+    provide { bquic.native.Native } {
+        for only_ack in [false, true] {
+            for size in [0u64, 1_100] {
+                let p = at_rest(TransportConfig { keep_alive_ms: 0 })?
+                defer p.part()
+                if only_ack {
+                    if size > 0 { continue }
+                    p.print()?
+                } else if size > 0 {
+                    let id = p.ends[0].open_uni_stream()?
+                    let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(size).view_of(), true)?
+                } else {
+                    p.ends[0].owe(.Ping)
+                }
+                let sent_on = std.bytes.Bytes.new()
+                assert p.ends[0].write_packet(mut sent_on, p.now)? > 0
+                p.ends[1].read_packet(sent_on.view_of(), end_at(1), end_at(5), p.now)?
+                assert p.ends[1].ways[0].remote == end_at(5)
+                let id = p.ends[1].open_uni_stream()?
+                let _ = p.ends[1].stream_write(id, std.bytes.Bytes.zeroed(20_000).view_of(), true)?
+                assert p.hear(5_000)? >= 20_000
+                assert p.ends[1].ways[0].remote == end_at(0) && p.ends[1].ways[0].proven && !p.ends[1].ways[0].stuck
+            }
+        }
+    }
+}
+
+/// A server prints and a client only listens. The client's last packet, a bare ACK, reaches the server from `end_at(5)`: because somebody
+/// was quicker with a copy of it, or, if it `moved`, because that is the client's address from now on. How long the output then takes, in ms.
+fn printed_after(moved: bool, paths: u64) -> Option<u64> needs { bquic.native.Native } fails { Error } {
+    let p = at_rest(TransportConfig { max_paths: paths })?
+    defer p.part()
+    let (out, got, home) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), if moved { end_at(5) } else { end_at(0) })
+    let id = p.ends[1].open_uni_stream()?
+    let _ = p.ends[1].stream_write(id, "a line", false)?
+    while p.ends[1].write_packet(mut out, p.now)? > 0 {
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        out.clear()
+    }
+    p.now += 30 * MS
+    p.ends[0].handle_expiry(p.now)?
+    assert p.ends[0].write_packet(mut out, p.now)? > 0 && out.len() < 100
+    p.ends[1].read_packet(out.view_of(), end_at(1), end_at(5), p.now)?
+    if !moved { p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)? }
+    let _ = p.ends[1].stream_write(id, std.bytes.Bytes.zeroed(20_000).view_of(), true)?
+    let start = p.now
+    while p.now < start + 25_000 * MS {
+        for i in 0..2u64 {
+            loop {
+                out.clear()
+                if p.ends[i].write_packet(mut out, p.now)? == 0 { break }
+                if i == 0 || p.ends[1].addressed().1 == home { p.put(1 - i, out) }
+            }
+        }
+        if p.ends[0].stream_state(id)?.readable_bytes > 0 && p.ends[0].stream_read(id, mut got, 1_000_000)?.fin { return .Some((p.now - start) / MS) }
+        let at = start + 25_000 * MS
+        for i in 0..2u64 {
+            at = std.num.min(at, p.ends[i].next_expiry_ns() ?? std.u64.MAX)
+            for f in p.ways[i] { at = std.num.min(at, f.at) }
+        }
+        p.now = std.num.max(p.now, at)
+        while p.land(0) is .Some(d) { p.ends[0].read_packet(d.view_of(), end_at(0), end_at(1), p.now)? }
+        while p.land(1) is .Some(d) { p.ends[1].read_packet(d.view_of(), end_at(1), home, p.now)? }
+        for i in 0..2u64 { p.ends[i].handle_expiry(p.now)? }
+    }
+    .None
+}
+
+test "a client that only listens gets the output though somebody was quicker with a copy of its ACK" {
+    provide { bquic.native.Native } { for paths in [0u64, 8] { assert (printed_after(false, paths)? ?? 99_999) < 3_500 } }
+}
+
+test "a client that only listens gets the output though its address has changed" {
+    provide { bquic.native.Native } { for paths in [0u64, 8] { assert (printed_after(true, paths)? ?? 99_999) < 1_000 } }
+}
