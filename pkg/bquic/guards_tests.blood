@@ -1,0 +1,115 @@
+/// Lines of the connection that no other test missed when they were broken.
+namespace bquic
+
+test "a first message whose beginning got lost waits in the handshake's buffer, and one that is longer than that is refused" {
+    provide { bquic.native.Native } {
+        for (room, fits) in [(65_536u64, true), (4_096, false)] {
+            let p = pair_up(TransportConfig { handshake_buffer: room }, Line {}, 1, "echo", "p999")?
+            defer p.part()
+            let names: Vec<str> = []
+            for i in 100..1_000u64 { names.push("p$i") }
+            let client = ClientTlsCtx.with_raw_key(RawKeyConfig { seed: [1; 32], alpn: names }, std.crypto.ed25519_public([2; 32]))?
+            defer client.close()
+            let c = Connection.client_with_tls(client, "", p.config, end_at(0), end_at(1), p.now)?
+            std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+            p.ends.push_linear(move c)
+            assert p.flush() && p.ways[1].len() >= 4
+            let _ = p.ways[1].remove(0)?
+            let e = p.wait(5_000)
+            if fits {
+                assert e == .None && p.ends[1].negotiated_alpn() == .Some("p999")
+            } else {
+                // CRYPTO_BUFFER_EXCEEDED
+                assert e is .Some(.ProtocolError { .. })
+                for _ in 0..10u64 { let _ = p.wait(200) }
+                assert (p.ends[0].close_info() ?? { assert false; return }).code == 0x0d
+            }
+        }
+    }
+}
+
+test "0-RTT to an id of another path than the first opens nothing and is not read" {
+    provide { bquic.native.Native } {
+        let p = back_again(early_config(), Line {}, 1)?
+        defer p.part()
+        assert p.flush()
+        // Written now, to an id that will be one of the second path's, and on its way until the server has such ids.
+        let (first, other, late) = (p.ends[0].ways[0].theirs[0].cid, random_cid(), std.bytes.Bytes.new())
+        p.ends[0].ways[0].theirs[0].cid = other
+        let id = p.ends[0].open_uni_stream()?
+        assert p.ends[0].stream_write(id, "early", true)? == 5 && p.ends[0].write_packet(mut late, p.now)? > 0
+        p.ends[0].ways[0].theirs[0].cid = first
+        p.shake_hands()?
+        p.ends[1].ways[1].mine[0].cid = other
+        p.ends[1].read_packet(late.view_of(), end_at(1), end_at(0), p.now)?
+        assert p.ends[1].ways[1].stage is .Spare && !p.ends[1].streams.by_id.contains(id.raw())
+    }
+}
+
+test "without an idle time for paths, one on which nobody answers is given up after twelve questions" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(TransportConfig { path_idle_ms: 0, path_keep_alive_ms: 0, ..several() }, mut t)?
+        defer p.part()
+        p.deaf = .Some(end_at(2))
+        let id = p.ends[0].open_path(end_at(2), end_at(4), false, p.now)?
+        p.go(mut t, 60_000)?
+        assert t.told[0].contains(.PathClosed { id, code: POOR }) && t.count(0, { f => f is .PathChallenge { .. } }) == TRIES
+    }
+}
+
+test "an address that the peer names again is no news" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { send_observed: true, take_observed: true })?
+        defer p.part()
+        let _ = p.news(0)
+        let seen = p.ends[0].ways[0].seen_seq
+        p.ends[1].ways[0].tell = true
+        assert p.wait(100) == .None && p.ends[0].ways[0].seen_seq != seen
+        assert [e for e in p.news(0) if e is .ObservedAddress { .. }] == []
+    }
+}
+
+test "what waits because the window is full goes with the question whether anybody is there" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { enable_datagrams: true, congestion_control: .Cubic })?
+        defer p.part()
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(200_000).view_of(), true)?
+        // Until the window is full, and all of it gets lost.
+        let until = p.now + 5_000 * MS
+        while p.now < until && p.ends[0].ways[0].nums.probes == 0 {
+            let _ = p.flush()
+            p.ways[1].clear()
+            p.now = p.ends[0].next_expiry_ns() ?? until
+            if p.ends[0].ways[0].net.is_silent() { break }
+            p.ends[0].handle_expiry(p.now)?
+        }
+        p.ends[0].send_datagram(b"waits")?
+        let out = std.bytes.Bytes.new()
+        assert p.ends[0].write_packet(mut out, p.now)? > 0
+        p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)?
+        let got = std.bytes.Bytes.new()
+        assert p.ends[1].recv_datagram(mut got)? == .Some(5)
+    }
+}
+
+/// RFC 9000, section 7.3: whoever changes the ids on the way is found out by what both ends say of them in the handshake.
+test "ids that somebody changed on the way end the handshake" {
+    provide { bquic.native.Native } {
+        for what in 0..3u64 {
+            let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+            defer p.part()
+            let other = random_cid()
+            // The server hears from another id than the client's, or answers another packet than the first, or there was a Retry of
+            // which it knows nothing.
+            if what == 0 { p.ends[0].ways[0].mine[0].cid = other }
+            assert p.flush()
+            if what == 1 { p.ends[0].first_dcid = other }
+            if what == 2 { p.ends[0].retry_scid = .Some(other) }
+            let failed = false
+            for _ in 0..10u64 { if p.wait(200) is .Some(e) { if e is .ProtocolError { .. } { failed = true } } }
+            assert failed && !p.ends[0].is_handshake_completed()
+        }
+    }
+}
