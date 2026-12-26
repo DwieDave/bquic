@@ -626,6 +626,49 @@ test "where only networks change the connection goes on, whichever paths are sai
     }
 }
 
+/// The server prints and the client only listens, without a keep-alive. Now and then the client's address changes while an ACK is still owed,
+/// so that this is all that comes from the new one. Gives how often that happened.
+fn listens(seed: u64, delay: u64) -> u64 needs { bquic.native.Native } fails { Error } {
+    let ((s, _), d) = (by_luck(seed), Dice { state: seed * 5_003 + 17 })
+    s.early = false
+    s.config.keep_alive_ms = 0
+    s.config.path_keep_alive_ms = 0
+    s.config.path_idle_ms = 0
+    let w = wild(s)?
+    defer w.part()
+    w.rest(d.of([0, 1_000, 5_000]))?
+    for by in 0..2u64 { for k in 0..3u64 { w.lines[by][k] = Line { delay: delay * MS } } }
+    let (id, moved) = (w.m.ends[1].open_uni_stream()?, 0u64)
+    for _ in 0..20u64 {
+        w.say(1, id, d.of([1, 100, 3_000]), false)
+        w.rest(delay + d.below(24))?
+        if d.below(3) == 0 && w.m.ends[0].ways[0].nums.got.ack_at() != NEVER {
+            for at in 0..w.m.shown[0].len() { w.m.take(.Move { by: 0, at })? }
+            moved += 1
+        }
+        w.rest(d.of([0, 5, 30, 200]))?
+        w.say(1, id, d.of([1, 100, 3_000]), false)
+        w.rest(1_000)?
+        if w.read[1].lookup(id.raw()) != w.wrote[1].lookup(id.raw()) || w.rest[1].contains(id.raw()) { fail wrong("a second later the client still does not have it all") }
+    }
+    moved
+}
+
+test "a client that only listens gets every line within a second, however often its address changes before an ACK" {
+    provide { bquic.native.Native } {
+        for delay in [1u64, 40] {
+            let moved: u64 = 0
+            for seed in 0..60u64 {
+                moved += listens(seed, delay) catch { e => {
+                    dbg("seed $seed")
+                    fail e
+                } }
+            }
+            assert moved > 10
+        }
+    }
+}
+
 test "what a connection remembers does not grow with what happened on it" {
     provide { bquic.native.Native } {
         let lived: u64 = 0
