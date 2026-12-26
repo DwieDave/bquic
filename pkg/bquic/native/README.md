@@ -16,6 +16,6 @@ These are the files of biroh at commit `8ca56a9`, to the byte. There they were b
 - **macOS:** macOS 26.7.3 with the Command Line Tools 27.0, Apple clang 21.0.0 (clang-2100.3.34.2), macOS SDK 27.0. Other tools give other bytes.
 - **Linux, x86-64:** in GitHub's CI, in a container of Ubuntu 22.04 (glibc 2.35), gcc 11.4.0-1ubuntu1~22.04.5, binutils 2.38-4ubuntu2.14. That CI builds them twice in every run and compares them with each other and with these.
 
-`native.sh` downloads OpenSSL's released source, compares it with the SHA-256 written in it and holds all flags. The script is that repository's without the other library it builds there, so the notes named `built` were written anew, by hand; in this form it has been run on Linux on arm64 only, where all tests passed with what it built.
+`native.sh` downloads OpenSSL's released source, compares it with the SHA-256 written in it and holds all flags. The script is that repository's without the other library it builds there, so the notes named `built` were written anew, by hand. In this form it gives the bytes above, too, on macOS with the tools named here and for Linux on x86-64 in the CI. On Linux on arm64 all tests passed with what it built.
 
 A program that links these contains OpenSSL (Apache-2.0) and has to carry [`LICENSE.openssl`](LICENSE.openssl).

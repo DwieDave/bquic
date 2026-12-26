@@ -3,7 +3,7 @@
 QUIC v1 in [Blood](https://github.com/anomalyco/blood), which also speaks the extensions of [iroh](https://github.com/n0-computer/iroh) 1.7.0.
 
 **Pre-alpha and unaudited: don't protect anything with it.** OpenSSL does the handshake, Blood's own unaudited `std.crypto` seals the packets.
-Tested on macOS and Linux on arm64; for Linux on x86-64 see whether the [CI](.github/workflows/ci.yml) passes.
+Tested on macOS on Apple silicon and on Linux on x86-64 and arm64.
 
 ## Use
 
@@ -24,8 +24,9 @@ $ blood run hello.main
 hello from blood
 ```
 
-A `Connection` has no socket and no clock: you move the packets. `bquic.live` has a `Client` and a `Server` that do it for you.
-On Linux on arm64 the C libraries have to be [built first](docs/building.md).
+A `Connection` has no socket and no clock: you move the packets. `bquic.live` (`pkg/bquic/live`, caps `[.Clock, .Net]`) has a `Client` and a `Server` that do it for you.
+
+**On Linux on arm64 a program with these lines does not link yet:** the OpenSSL that comes along for Linux is for x86-64. [What to do there](docs/building.md#the-c-libraries).
 
 ## What is there
 

@@ -4,7 +4,7 @@ At 0.1.0.
 
 ## Proved
 
-All of it on one Mac with Apple silicon. All tests, those with iroh too, also passed on Linux on arm64, in a container on that Mac.
+All of it on one Mac with Apple silicon. All tests, those with iroh too, also passed in the [CI](../.github/workflows/ci.yml) on Linux on x86-64 and on arm64.
 
 | What | By |
 |---|---|
@@ -26,10 +26,10 @@ BBR does not share a line evenly with CUBIC. In our simulation it takes most of 
 
 ## Not verified
 
-- **Linux on x86-64:** at the time of 0.1.0 nothing here had been built or run on it. The [CI](../.github/workflows/ci.yml) does that; whether its last run passed is to be seen there.
+- **Programs on Linux on arm64 that depend on bquic:** they do not link yet, see [building](building.md#the-c-libraries). The tests there ran in a clone, with OpenSSL built first.
 - **Speed:** measured on one Mac only: from memory to memory, one stream without sockets, against biroh's binding of ngtcp2 (`tools/interop/run.sh … speed`), and over UDP on loopback through `line.c`, against iroh 1.7.0 and that binding. The numbers are not here yet: they are to be measured once more first. Nothing was measured over a real network. The numbers in the tests come from a simulation.
 - **Certificates of the system:** when no roots are given, the system's are taken. That they refuse a certificate of ours is tested, that they take a real server's is not.
 - **Real networks:** every packet so far stayed on one machine. No real router and no real relay was in between.
 - **Other peers:** it has met iroh 1.7.0, ngtcp2 (`tools/interop`) and itself, no other QUIC implementation.
 - **Congestion marks** (ECN): `bquic.recovery` has the rules, tested by themselves, between two sockets on one machine each packet kept its mark, and iroh counted ours rightly. No router has set one.
-- **The C** was run under the address and the undefined behaviour sanitizer with all these tests (`blood test --asan`, `--ubsan`, as in the CI), on macOS and on Linux on arm64. The OpenSSL in it was not built for them, so only what bquic's own C does is watched in full. **The script** that builds OpenSSL has run in this repository's form on Linux on arm64 only. The libraries in the repository are biroh's, to the byte.
+- **The C** was run under the address and the undefined behaviour sanitizer with all these tests (`blood test --asan`, `--ubsan`, as in the CI), on macOS and on Linux on x86-64 and arm64. The OpenSSL in it was not built for them, so only what bquic's own C does is watched in full.
