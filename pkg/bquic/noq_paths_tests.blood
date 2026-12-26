@@ -734,3 +734,33 @@ test "the longest packet is searched for on every path" {
         assert t.astray == 0
     }
 }
+
+/// noq: regression_discarded_path_stats_are_up_to_date, handshake_sequence.
+test "a closed path still says what it carried, and each end hears once that the handshake is confirmed" {
+    provide { bquic.native.Native } {
+        let p = pair_up(several(), Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        p.run(300)?
+        for i in 0..2u64 {
+            let told: Vec<Event> = []
+            while p.ends[i].next_event() is .Some(e) { if e is .HandshakeCompleted | .HandshakeConfirmed { told.push(e) } }
+            assert told == [.HandshakeCompleted, .HandshakeConfirmed]
+        }
+        let t = tap()
+        let w = at_ease_on_two(several(), false, mut t)?
+        defer w.part()
+        let before = w.ends[0].path_stats(1) ?? { assert false; return }
+        w.ends[0].close_path(1, 0, w.now)?
+        w.go(mut t, 20)?
+        assert t.told[0].contains(.PathClosed { id: 1, code: 0 })
+        for i in 0..2u64 {
+            let after = w.ends[i].path_stats(1) ?? { assert false; return }
+            assert after.pkt_sent > 0 && after.pkt_recv > 0
+            if i == 0 { assert after.pkt_sent >= before.pkt_sent && after.bytes_recv >= before.bytes_recv }
+        }
+        // In time it is forgotten.
+        w.go(mut t, 20_000)?
+        assert w.ends[0].path_stats(1) == .None
+    }
+}

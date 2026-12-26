@@ -481,10 +481,11 @@ pub struct PathStats {
     pub probe_rtts: u64,
 }
 
-/// None for a path that is not open.
+/// After `Event.PathClosed` it still answers until the path is forgotten, which is three timeouts after both sides gave it up.
+/// None for a path that was never open.
 pub fn Connection.path_stats(c: Connection, id: u32) -> Option<PathStats> {
     let .Some(w) = c.at_path(id) else { return .None }
-    if c.ways[w].stage != .Open { return .None }
+    if c.ways[w].stage == .Spare { return .None }
     let s = c.ways[w].net.stats()
     .Some(PathStats {
         latest_rtt_ns: s.latest_rtt, min_rtt_ns: s.least_rtt, smoothed_rtt_ns: s.smoothed_rtt, rttvar_ns: s.rtt_variation, cwnd: s.window, bytes_in_flight: s.in_flight

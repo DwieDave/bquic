@@ -634,6 +634,7 @@ priv fn Connection.complete(mut c: Connection, now: u64) needs { bquic.native.Na
 fn Connection.confirm(mut c: Connection, now: u64) needs { bquic.native.Native } {
     if c.confirmed { return }
     c.confirmed = true
+    c.streams.events.push_back(.HandshakeConfirmed)
     c.forget_level(INITIAL, now)
     c.forget_level(HANDSHAKE, now)
     c.ways[0].net.confirmed()
