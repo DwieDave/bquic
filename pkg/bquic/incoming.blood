@@ -36,12 +36,26 @@ priv fn Connection.way_of(c: Connection, dcid: bquic.wire.ConnectionId, long: bo
     if long && c.role is .Server && dcid == c.first_dcid { c.at_path(0) } else { .None }
 }
 
+/// Whether this client does not know the address that a packet for `way` came from. Only a client may move (RFC 9000, section 9).
+/// But where both look for direct paths, the server asks from addresses that it never named. And a client may have called
+/// several addresses at once: then the one that answered counts, until `answered_from` or the end of the handshake.
+priv fn Connection.is_stranger(c: Connection, way: Option<u64>) -> bool {
+    if c.role is .Server || c.nat.on && c.confirmed { return false }
+    if !c.confirmed && (c.answered ?? c.there) == c.there { return false }
+    for p in c.probes { if p.remote == c.there { return false } }
+    if way is .Some(w) { return c.ways[w].remote != c.there }
+    for w in 0..c.ways.len() { if c.ways[w].remote == c.there { return false } }
+    true
+}
+
 /// `fresh`: it has not waited for keys.
 priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now: u64) needs { bquic.native.Native } fails { Error } {
     let at: u64 = 0
     // A goodbye ends the datagram too.
     while at < pkt.len() && c.life != .Draining && c.life != .Closed {
         let .Ok(h) = try bquic.wire.parse_packet_header(pkt[at..pkt.len()], CID_LEN) else { return }
+        let way = c.way_of(h.dcid, !(h.kind is .Short))
+        if fresh && c.is_stranger(way) { return }
         if h.kind is .VersionNegotiation {
             // Only an answer to our very first packets counts (RFC 9000, section 6.2).
             if c.role is .Server || c.met || c.retry_scid != .None || h.dcid != c.ways[0].mine[0].cid || h.scid != c.first_dcid { return }
@@ -55,7 +69,6 @@ priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now:
             c.streams.events.push_back(.ConnectionClosed { is_application: false, code: 0 })
             fail .VersionNegotiation
         }
-        let way = c.way_of(h.dcid, !(h.kind is .Short))
         let w = way ?? 0
         // Only what came from an address makes room for it (RFC 9000, section 8).
         if at == 0 && fresh && c.there == c.ways[w].remote {
@@ -261,6 +274,7 @@ priv fn Connection.take_retry(mut c: Connection, pkt: [u8], h: bquic.wire.Packet
     c.token.clear()
     c.token.push_bytes(pkt[h.token_at..h.token_at + h.token_len])
     c.retry_scid = .Some(h.scid)
+    c.answered = .Some(c.there)
     c.ways[0].theirs[0].cid = h.scid
     set_key(mut c.initial.read, .Some(bquic.wire.Keys.initial(h.scid, false)))
     set_key(mut c.initial.write, .Some(bquic.wire.Keys.initial(h.scid, true)))
@@ -304,6 +318,7 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
     if !c.met && l == INITIAL {
         // The server's own id, instead of the one we made up.
         c.met = true
+        c.answered = .Some(c.there)
         c.ways[0].theirs[0].cid = h.scid
     }
     if l == HANDSHAKE && c.role is .Server {

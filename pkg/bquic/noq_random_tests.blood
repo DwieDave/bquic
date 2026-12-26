@@ -238,12 +238,15 @@ fn after(links: Links, nat: bool, steps: [Step]) -> bool needs { bquic.native.Na
 
 /// Whether `steps` may be the end of the connection: somebody closed it, the server is elsewhere and the client cannot know, or each end gave
 /// up the other's last path.
-fn may_end(steps: [Step]) -> bool {
-    let shut = [false, false]
+fn may_end(links: Links, nat: bool, steps: [Step]) -> bool {
+    let (shut, opened) = ([false, false], false)
     for s in steps {
+        if s is .Open { .. } { opened = true }
         if s is .Bye { .. } | .Move { by: 1, .. } { return true }
         if s is .Shut { by, .. } { shut[by] = true }
     }
+    // Where all answers come from the server's first address, no other path is ever proven, and the first may be given up for one.
+    if links is .First && !nat && opened && (shut[0] || shut[1]) { return true }
     shut[0] && shut[1]
 }
 
@@ -431,8 +434,8 @@ test "whatever happens to the paths, both ends talk on or both come to an end" {
                 dbg("seed $seed")
                 fail e
             } }
-            if !goes_on && !may_end(steps) { dbg("seed $seed") }
-            assert goes_on || may_end(steps)
+            if !goes_on && !may_end(links, nat, steps) { dbg("seed $seed") }
+            assert goes_on || may_end(links, nat, steps)
             if goes_on { talked += 1 }
         }
         assert talked * 2 > 300

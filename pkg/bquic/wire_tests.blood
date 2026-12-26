@@ -70,7 +70,7 @@ fn pour(config: TransportConfig, move l: Rated, secs: u64) -> Counted needs { bq
             loop {
                 let due = if l.air[i].front() is .Some(f) { f.at <= p.now } else { false }
                 if !due { break }
-                if move l.air[i].pop_front() is .Some(f) { p.ends[i].read_packet(f.bytes.view_of(), end_at(1 - i), end_at(i), p.now)? }
+                if move l.air[i].pop_front() is .Some(f) { p.ends[i].read_packet(f.bytes.view_of(), end_at(i), end_at(1 - i), p.now)? }
             }
             p.ends[i].handle_expiry(p.now)?
             while p.ends[i].next_event() is .Some(_) {}

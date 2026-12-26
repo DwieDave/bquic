@@ -694,3 +694,19 @@ test "the ids of a closed path are known until the peer has heard of it, so that
         assert !p.ends[1].is_closed()
     }
 }
+
+/// RFC 9000, section 9.
+test "a client takes nothing from an address of the server that it does not know" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        let (id, out, got) = (p.ends[1].open_uni_stream()?, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let _ = p.ends[1].stream_write(id, "a word", true)?
+        assert p.ends[1].write_packet(mut out, p.now)? > 0
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(7), p.now)?
+        assert (try p.ends[0].stream_read(id, mut got, 100)).is_err()
+        // From the right one it is taken.
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        assert p.ends[0].stream_read(id, mut got, 100)?.fin
+    }
+}

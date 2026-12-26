@@ -174,7 +174,8 @@ priv fn Client.take_in(mut c: Client) -> bool needs { bquic.native.Native, std.s
         c.port.got.receive(c.port.fd)?
         let now = std.sys.Clock.now()
         for i in 0..c.port.got.len() {
-            let r = try c.conn.read_marked(c.port.got.packet(i), c.port.got.ecn(i), c.port.here, c.to, now)
+            let .Some(from) = c.port.got.addr(i) else { continue }
+            let r = try c.conn.read_marked(c.port.got.packet(i), c.port.got.ecn(i), c.port.here, from, now)
             if r is .Err(e) {
                 // The server is told why.
                 c.flush() ?? ()
