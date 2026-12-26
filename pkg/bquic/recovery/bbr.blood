@@ -330,8 +330,10 @@ fn Bbr.on_ack(mut b: Bbr, a: Ack, mut o: Orders) {
     }
     b.bw = std.f64.min(b.most_bw, b.bw_short)
     // Not in the draft: whoever is woken late leaves the line empty for a while, and what BBR then measures is less than the line
-    // carries. At exactly that rate it never finds back, so it goes faster until as much is under way again as the line holds.
-    let behind = b.phase is .Cruise && a.in_flight < b.pipe(b.bw, 1.0)
+    // carries. At exactly that rate it never finds back, so it goes faster until as much is under way again as the line holds. Not
+    // after a loss, until the next Refill: there it is to step back, and a short queue would overflow twice as often.
+    let calm = b.bw_short == std.f64.INFINITY && !a.recovering
+    let behind = b.phase is .Cruise && calm && a.in_flight < b.pipe(b.bw, 1.0)
     b.set_rate(if behind { UP_GAIN } else { b.pace }, mut o)
     o.quantum = quantum(o.rate, a.packet)
     b.set_window(a, mut o)

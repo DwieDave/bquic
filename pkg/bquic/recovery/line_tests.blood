@@ -283,6 +283,13 @@ test "100 ms and a sender that is woken late: no start of BBR stays slow" {
     assert least > 5_000_000 && sum > 9_000_000
 }
 
+test "a sender that is woken late does not make BBR lose more where the queue is short" {
+    // 100 Mbit/s with 43 packets of queue. When it also caught up after a loss, 564 instead of 496 packets were lost in 12 s.
+    let lost = 0u64
+    for luck in 1..61u64 { lost += run(Trial { delay: 20 * MS, rate: 12_500_000, queue: 62_500, late: MS / 20, luck })?.lost }
+    assert lost / 60 < 530
+}
+
 test "a line that becomes half as fast: BBR's queue is short again" {
     let o = run(Trial { delay: 20 * MS, rate: 12_500_000, queue: 2_500_000, window: 10_000_000, change_at: 4_000 * MS, then_delay: 20 * MS, then_rate: 6_250_000, seconds: 24, from: 5 })?
     assert o.median_us < 45_000 && o.slowest_us < 200_000 && o.late_bytes > 5_900_000 && o.lost == 0
