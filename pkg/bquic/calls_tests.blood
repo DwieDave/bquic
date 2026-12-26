@@ -1,0 +1,373 @@
+/// What a program that brings its own sockets may count on when it calls a `Connection`, biroh above all.
+namespace bquic
+
+/// All that can be asked or told, whatever became of the connection. Gives how many of the calls that change something went well.
+fn Connection.poke(mut c: Connection, now: u64) -> u64 needs { bquic.native.Native } fails { Error } {
+    let (out, got, id, n) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), bquic.wire.StreamId.from_raw(0) ?? fail .InvalidState { detail: "no such id" }, 0u64)
+    let _ = (c.close_info(), c.is_closed(), c.is_draining(), c.is_closing(), c.local_scids(), c.remote_addr(), c.paths(), c.path_stats(0), c.path_stats(77), c.is_multipath())
+    let _ = (c.stats(), c.negotiated_alpn(), c.negotiated_group(), c.peer_raw_key(), c.max_datagram_size(), c.early_taken(), c.next_expiry_ns(), c.streams_uni_left(), c.streams_bidi_left())
+    let _ = try c.export_keying_material("label", b"", 32)
+    let _ = try c.stream_state(id)
+    let _ = c.next_ticket()
+    c.set_send_window(1_000_000)
+    c.remove_address(end_at(5))
+    if (try c.open_uni_stream()).is_ok() { n += 1 }
+    if (try c.open_bidi_stream()).is_ok() { n += 1 }
+    if (try c.send_datagram("late")).is_ok() { n += 1 }
+    if (try c.migrate(end_at(5), end_at(1), now)).is_ok() { n += 1 }
+    if (try c.open_path(end_at(5), end_at(1), false, now)).is_ok() { n += 1 }
+    if (try c.close_path(0, 0, now)).is_ok() { n += 1 }
+    if (try c.set_path_backup(0, true)).is_ok() { n += 1 }
+    if (try c.add_address(end_at(5))).is_ok() { n += 1 }
+    if (try c.reach_out(now)).is_ok() { n += 1 }
+    let _ = try c.initiate_key_update(now)
+    let _ = try c.set_max_streams(true, 200)
+    let _ = try c.set_receive_window(20_000_000)
+    let _ = try c.stream_read(id, mut got, 100)
+    let _ = try c.stream_reset(id, 1)
+    let _ = try c.stream_stop_sending(id, 1)
+    let _ = try c.recv_datagram(mut got)
+    c.read_packet("no packet", end_at(0), end_at(1), now)?
+    let burst = Burst.new()
+    let _ = c.write_burst(mut burst, now)?
+    let _ = c.close(0, "", mut out, now)?
+    n
+}
+
+test "a connection that is over answers every call and does nothing any more, however it came to its end" {
+    provide { bquic.native.Native } {
+        for how in 0..6u64 {
+            let p = at_rest(TransportConfig { max_paths: 4, max_peer_addresses: 8, enable_datagrams: true })?
+            defer p.part()
+            let id = p.ends[0].open_bidi_stream()?
+            let _ = p.ends[0].stream_write(id, "a word", false)?
+            assert p.wait(20) == .None
+            let bye = std.bytes.Bytes.new()
+            match how {
+                // We leave, the peer leaves, and both have forgotten it.
+                0 | 1 => { let _ = p.ends[how].close(42, "enough", mut bye, p.now)? },
+                2 => {
+                    let _ = p.ends[1].close(42, "enough", mut bye, p.now)?
+                    p.put(0, bye)
+                    assert p.wait(5_000) == .None && p.ends[0].life == .Closed
+                },
+                // The peer breaks the rules.
+                3 => {
+                    p.ends[1].owe(.HandshakeDone)
+                    p.ends[0].fault(Violation { code: 0x0a, why: "a test" }, 0, p.now)
+                },
+                // Nothing comes any more.
+                _ => {
+                    p.line = Line { loses: 100, ..Line {} }
+                    p.ways[0].clear()
+                    let at = p.now + 200_000 * MS
+                    assert (try p.ends[0].handle_expiry(at)) is .Err(.Timeout)
+                    p.now = at
+                    if how == 5 { p.ends[0].handle_expiry(at + 1)? }
+                },
+            }
+            let i = if how == 1 { 1u64 } else { 0 }
+            assert p.ends[i].is_closed()
+            // Whoever is told by an error still has the news, and why.
+            let news = p.news(i)
+            if how >= 4 { assert p.ends[i].close_info() == .None && news == [.ConnectionClosed { is_application: false, code: 0 }] }
+            if how == 2 { assert (p.ends[i].close_info() ?? { assert false; return }).code == 42 }
+            for _ in 0..3u64 { assert p.ends[i].poke(p.now)? == 0 }
+            assert p.ends[i].next_event() == .None && p.ends[i].is_closed()
+            let (at, out) = (p.ends[i].next_expiry_ns() ?? p.now, std.bytes.Bytes.new())
+            p.ends[i].handle_expiry(at)?
+            assert p.ends[i].next_expiry_ns() == .None && p.ends[i].write_packet(mut out, at)? == 0
+            assert p.ends[i].poke(at)? == 0
+        }
+    }
+}
+
+test "a client that nobody has answered yet takes every call" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { max_paths: 4 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        // Leaving is among them.
+        let _ = p.ends[0].poke(p.now)?
+        assert p.ends[0].is_closed() && p.ends[0].poke(p.now)? == 0
+    }
+}
+
+test "each end hears once that the handshake is over, and then knows with whom and how, and of no stream before that" {
+    provide { bquic.native.Native } {
+        for seed in 1..=20u64 {
+            let p = pair_up(TransportConfig { handshake_timeout_ms: 60_000 }, Line { loses: 20, doubles: 20, shuffles: 40, ..Line {} }, seed, "echo", "echo")?
+            defer p.part()
+            let (done, opened, wrote) = ([0u64, 0], [0u64, 0], false)
+            while (opened[1] == 0 || done[0] == 0) && p.now < 60_000 * MS {
+                let _ = p.step()?
+                for i in 0..p.ends.len_linear() {
+                    for e in p.news(i) {
+                        if e == .HandshakeCompleted {
+                            done[i] += 1
+                            assert p.ends[i].peer_raw_key() == .Some(std.crypto.ed25519_public([if i == 0 { 2 } else { 1 }; 32]))
+                            assert p.ends[i].negotiated_alpn() == .Some("echo") && p.ends[i].negotiated_group() is .Some(_)
+                        }
+                        if e is .StreamOpened { .. } {
+                            assert done[i] == 1
+                            opened[i] += 1
+                        }
+                    }
+                }
+                if done[0] == 1 && !wrote {
+                    wrote = true
+                    let id = p.ends[0].open_uni_stream()?
+                    let _ = p.ends[0].stream_write(id, "a word", true)?
+                }
+            }
+            assert p.wait(5_000) == .None
+            for i in 0..2u64 { assert done[i] == 1 && !p.news(i).contains(.HandshakeCompleted) }
+        }
+    }
+}
+
+test "what is damaged, comes again or is for an id long gone is no error, does not count and moves nothing" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { allow_migration: true })?
+        defer p.part()
+        let (old, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, "a word", false)?
+        assert p.ends[0].write_packet(mut old, p.now)? > 0
+        p.put(1, old)
+        assert p.wait(50) == .None
+        let gone = p.ends[0].ways[0].theirs[0].cid
+        // The server's id changes with the client's address.
+        p.ends[0].migrate(end_at(0), end_at(1), p.now)?
+        assert p.wait(500) == .None && p.ends[0].ways[0].theirs[0].cid != gone && !p.ends[1].local_scids().contains(gone)
+        let _ = p.ends[0].stream_write(id, "another", false)?
+        assert p.ends[0].write_packet(mut out, p.now)? > 0
+        p.put(1, out)
+        assert p.wait(50) == .None
+        let count = p.ends[1].stats().pkt_recv
+        let bad = out.clone()
+        bad.set(bad.len() - 1, bad.byte(bad.len() - 1) ^ 1)
+        for b in [old.clone(), out.clone(), move bad, std.bytes.Bytes.zeroed(1_200)] {
+            for from in [0u64, 9] {
+                p.ends[1].read_packet(b.view_of(), end_at(1), end_at(from), p.now)?
+                assert p.ends[1].stats().pkt_recv == count && p.ends[1].remote_addr() == .Some(end_at(0)) && p.ends[1].paths()[0].proven
+            }
+        }
+        assert p.ends[1].stats().udp_recv > count && !p.ends[1].is_closed()
+    }
+}
+
+/// `remote_addr` says where packets go now, and those go to a new address at once, though only a few (RFC 9000, section 9.3). Whether the
+/// peer is really there only `PathInfo.proven` tells.
+test "the peer's new address counts at once and is proven by its answer, and without one the old address comes back" {
+    provide { bquic.native.Native } {
+        for real in [true, false] {
+            let p = web(TransportConfig { keep_alive_ms: 200 })?
+            defer p.part()
+            p.run(500)?
+            let (id, out) = (p.ends[0].open_bidi_stream()?, std.bytes.Bytes.new())
+            let _ = p.ends[0].stream_write(id, "a word", true)?
+            assert p.ends[0].write_packet(mut out, p.now)? > 0
+            // The router shows another port from now on, or somebody else sends on what he saw, and says nothing more.
+            if real { p.shown = .Some(end_at(9)) }
+            p.ends[1].read_packet(out.view_of(), end_at(1), end_at(9), p.now)?
+            assert p.ends[1].remote_addr() == .Some(end_at(9)) && !p.ends[1].paths()[0].proven
+            p.run(5_000)?
+            assert p.ends[1].remote_addr() == .Some(end_at(if real { 9 } else { 0 })) && p.ends[1].paths()[0].proven
+        }
+    }
+}
+
+test "the state of a stream names the code of a reset or a stop until many others have ended so, and one that ended well is gone" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { initial_max_streams_bidi: 200 })?
+        defer p.part()
+        let (first, second, third) = (p.ends[0].open_bidi_stream()?, p.ends[0].open_bidi_stream()?, p.ends[0].open_bidi_stream()?)
+        let got = std.bytes.Bytes.new()
+        for id in [first, second, third] { let _ = p.ends[0].stream_write(id, "a word", false)? }
+        assert p.wait(50) == .None
+        p.ends[0].stream_reset(first, 7)?
+        p.ends[1].stream_stop_sending(second, 9)?
+        let _ = p.ends[0].stream_write(third, "", true)?
+        let _ = p.ends[1].stream_write(third, "back", true)?
+        assert p.wait(50) == .None
+        assert p.ends[1].stream_state(first)?.peer_reset == .Some(7) && p.ends[0].stream_state(second)?.peer_stop_sending == .Some(9)
+        assert p.ends[1].stream_read(third, mut got, 100)?.fin && p.ends[0].stream_read(third, mut got, 100)?.fin
+        assert p.wait(50) == .None
+        for i in 0..2u64 {
+            assert (try p.ends[i].stream_state(third)) is .Err(.StreamNotFound { .. })
+            assert (try p.ends[i].stream_read(third, mut got, 100)) is .Err(.StreamNotFound { .. })
+            assert (try p.ends[i].stream_write(third, "more", false)) is .Err(.StreamNotFound { .. })
+        }
+        // Both directions of the first end by a reset, and so do a hundred more.
+        p.ends[1].stream_reset(first, 8)?
+        assert p.wait(50) == .None
+        assert p.ends[1].stream_state(first)?.peer_reset == .Some(7) && p.ends[0].stream_state(first)?.peer_reset == .Some(8)
+        for _ in 0..100u64 {
+            let id = p.ends[0].open_bidi_stream()?
+            let _ = p.ends[0].stream_write(id, "x", false)?
+            assert p.wait(20) == .None
+            p.ends[0].stream_reset(id, 1)?
+            p.ends[1].stream_reset(id, 1)?
+            assert p.wait(20) == .None
+        }
+        assert (try p.ends[1].stream_state(first)) is .Err(.StreamNotFound { .. })
+    }
+}
+
+test "a burst is full or the last, and what goes the same way lies together" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { initial_max_stream_data_uni: 4_194_304 })?
+        defer p.part()
+        let b = Burst.new()
+        assert !p.ends[0].write_burst(mut b, p.now)? && b.len() == 0
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(20_000).view_of(), true)?
+        let (sent, got, turns) = (0u64, std.bytes.Bytes.new(), 0u64)
+        while got.len() < 20_000 && turns < 1_000 {
+            turns += 1
+            loop {
+                let more = p.ends[0].write_burst(mut b, p.now)?
+                assert more == (b.len() == BURST)
+                let i: u64 = 0
+                while i < b.len() {
+                    let n = b.alike(i)
+                    assert n > 0 && i + n <= b.len()
+                    for k in i..i + n {
+                        assert b.addr(k) == .Some(end_at(1)) && (k + 1 == i + n || b.packet(k).len == b.packet(i).len)
+                        p.ends[1].read_packet(b.packet(k), end_at(1), end_at(0), p.now)?
+                    }
+                    i += n
+                    sent += n
+                }
+                if !more { break }
+            }
+            let _ = try p.ends[1].stream_read(id, mut got, 100_000)
+            // The answers, and then the next time that something is due.
+            let back = Burst.new()
+            while p.ends[1].write_burst(mut back, p.now)? || back.len() > 0 { for k in 0..back.len() { p.ends[0].read_packet(back.packet(k), end_at(0), end_at(1), p.now)? } }
+            p.now = std.num.max(p.now + 1, std.num.min(p.ends[0].next_expiry_ns() ?? p.now, p.ends[1].next_expiry_ns() ?? p.now))
+            for i in 0..2u64 { p.ends[i].handle_expiry(p.now)? }
+        }
+        assert got.len() == 20_000 && sent > 13
+    }
+}
+
+test "a move or a path that cannot be is refused at once or comes to nothing, and all goes on where it was" {
+    provide { bquic.native.Native } {
+        for (allows, paths) in [(false, 0u64), (true, 0), (true, 4)] {
+            let p = web(TransportConfig { allow_migration: allows, max_paths: paths, keep_alive_ms: 1_000 })?
+            defer p.part()
+            assert (try p.ends[0].migrate(end_at(2), end_at(1), p.now)) is .Err(.InvalidState { .. }) && (try p.ends[0].open_path(end_at(2), end_at(1), false, p.now)).is_err()
+            p.run(500)?
+            assert (try p.ends[1].migrate(end_at(1), end_at(2), p.now)) is .Err(.InvalidState { .. })
+            assert (try p.ends[1].open_path(end_at(1), end_at(2), false, p.now)) is .Err(.InvalidState { .. })
+            assert (try p.ends[0].migrate(end_at(2), end_at(1), p.now)).is_ok() == allows
+            // From the address where it wants to go nothing gets through.
+            p.cut.push(end_at(2))
+            assert (try p.ends[0].open_path(end_at(2), end_at(1), false, p.now)).is_ok() == (paths > 0)
+            for _ in 0..8u64 {
+                p.run(1_000)?
+                assert p.ends[0].paths()[0].local == end_at(0) && p.ends[0].paths()[0].in_use && p.ends[0].paths()[0].proven && p.ends[1].remote_addr() == .Some(end_at(0))
+                assert p.talks(500)?
+            }
+        }
+    }
+}
+
+test "of the paths one is in use, the others are backups or silent, and each is measured by itself" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(several(), true, mut t)?
+        defer p.part()
+        p.go(mut t, 2_000)?
+        let all = p.ends[0].paths()
+        assert all.len() == 2 && all[0].in_use && !all[0].backup && !all[1].in_use && all[1].backup && all[0].proven && all[1].proven
+        // The first line takes 20 ms each way, the second 5.
+        assert all[0].smoothed_rtt_ns > 35 * MS && all[1].smoothed_rtt_ns < 20 * MS && all[1].smoothed_rtt_ns > 5 * MS
+        assert p.ends[1].paths()[1].their_backup
+        // None is a backup any more: the first stays in use although the other is quicker, and that one is silent. Which it shall be is the
+        // application's to say.
+        p.ends[0].set_path_backup(1, false)?
+        p.go(mut t, 2_000)?
+        let now = p.ends[0].paths()
+        assert now[0].in_use && !now[1].in_use && !now[1].backup && now[1].proven
+        p.ends[0].set_path_backup(0, true)?
+        p.go(mut t, 2_000)?
+        now = p.ends[0].paths()
+        assert now[1].in_use && !now[0].in_use && now[0].backup
+    }
+}
+
+test "without several paths, and to a peer that takes no datagrams, calls for them are errors and no more" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        assert !p.ends[0].is_multipath() && p.ends[0].max_datagram_size() == 0 && (try p.ends[0].send_datagram("")) is .Err(.InvalidState { .. })
+        for i in 0..2u64 {
+            assert (try p.ends[i].add_address(end_at(4))).is_err() && (try p.ends[i].reach_out(p.now)).is_err()
+            p.ends[i].remove_address(end_at(4))
+            assert (try p.ends[i].close_path(0, 0, p.now)).is_err() && (try p.ends[i].set_path_backup(0, true)).is_err()
+            assert p.ends[i].paths().len() == 1 && p.ends[i].paths()[0].in_use
+        }
+        assert p.wait(1_000) == .None && !p.ends[0].is_closed() && !p.ends[1].is_closed()
+    }
+}
+
+test "a write takes what there is room for, then nothing, and the application hears when it can go on" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { initial_max_stream_data_uni: 20_000 })?
+        defer p.part()
+        let (id, much, got) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.zeroed(5_000_000), std.bytes.Bytes.new())
+        let took = p.ends[0].stream_write(id, much.view_of(), false)?
+        assert took > 0 && took < 5_000_000 && p.ends[0].stream_write(id, "x", false)? == 0
+        for _ in 0..200u64 {
+            let _ = try p.ends[1].stream_read(id, mut got, 100_000)
+            assert p.wait(20) == .None
+            if p.news(0).contains(.StreamWritable { id }) {
+                assert p.ends[0].stream_write(id, "x", false)? == 1
+                return
+            }
+        }
+        assert false
+    }
+}
+
+test "limits that an end raises while connected reach the other, and one that it lowers takes nothing back" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { initial_max_streams_uni: 1, initial_max_data: 10_000 })?
+        defer p.part()
+        let id = p.ends[0].open_uni_stream()?
+        assert (try p.ends[0].open_uni_stream()) is .Err(.StreamLimit)
+        p.ends[1].set_max_streams(true, 3)?
+        assert p.wait(50) == .None && p.news(0).contains(.StreamsAvailable { uni: true })
+        p.ends[1].set_max_streams(true, 2)?
+        assert p.wait(50) == .None
+        for _ in 0..2u64 { let _ = p.ends[0].open_uni_stream()? }
+        assert (try p.ends[0].open_uni_stream()) is .Err(.StreamLimit)
+        // Nobody reads. An eighth of the room is kept for small streams, so that what is allowed is what came and what is left.
+        assert p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(100_000).view_of(), false)? == 100_000
+        for (window, allowed) in [(10_000u64, 10_000u64), (30_000, 30_000), (20_000, 30_000), (40_000, 40_000)] {
+            p.ends[1].set_receive_window(window)?
+            assert p.wait(500) == .None
+            let came = p.ends[1].stream_state(id)?.readable_bytes
+            assert came + p.ends[0].max_data_left() == allowed && came >= allowed / 8 * 7
+        }
+    }
+}
+
+test "a fault is told with its code and its reason to the end that made it, and to the other by the error of the call that found it" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        // Only a server may say this.
+        p.ends[0].owe(.HandshakeDone)
+        let out = std.bytes.Bytes.new()
+        assert p.ends[0].write_packet(mut out, p.now)? > 0
+        assert (try p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)) is .Err(.ProtocolError { .. })
+        // Here it looks as after a silence.
+        assert p.ends[1].is_closed() && p.ends[1].close_info() == .None
+        assert p.wait(50) == .None
+        let .Some(why) = p.ends[0].close_info() else { assert false; return }
+        assert !why.is_application && why.code == 0x0a && !why.reason.is_empty()
+    }
+}
