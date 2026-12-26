@@ -336,6 +336,7 @@ fn Connection.on_abandon(mut c: Connection, id: u32, code: u64, now: u64) fails 
 
 fn Connection.on_status(mut c: Connection, id: u32, backup: bool, seq: u64) fails { Violation } {
     let .Some(w) = c.named(.Some(id))? else { return }
+    if c.ways[w].stage == .Left { return }
     let news = if c.ways[w].their_seq is .Some(s) { seq > s } else { true }
     if !news { return }
     c.ways[w].their_seq = .Some(seq)

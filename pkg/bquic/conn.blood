@@ -556,7 +556,7 @@ priv fn Connection.meet(mut c: Connection, move p: bquic.wire.Params, now: u64) 
     c.ways[0].net.peer_ack_delay(p.max_ack_delay * MS)
     c.ways[0].net.peer_max_payload(p.max_udp_payload_size)
     if c.config.max_paths > 1 && p.initial_max_path_id is .Some(max) {
-        if c.ways[0].theirs[0].cid.is_empty() { fail Violation { code: 0x08, why: "multipath without connection ids" } }
+        if c.ways[0].theirs[0].cid.is_empty() { fail Violation { code: 0x0a, why: "multipath without connection ids" } }
         c.multi = true
         c.paths_theirs = max
         if c.config.max_peer_addresses > 0 && p.nat_traversal is .Some(most) {

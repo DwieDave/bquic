@@ -197,10 +197,11 @@ pub fn Connection.initiate_key_update(mut c: Connection, now_ns: u64) needs { bq
     c.turn_keys()
 }
 
-/// Whether it ends in a token that the peer named for an id we use (RFC 9000, section 10.3.1).
+/// Whether it ends in the token of an id that we send to (RFC 9000, section 10.3.1). Those of closed paths and those not used yet
+/// must not count.
 priv fn Connection.is_reset(c: Connection, pkt: [u8]) -> bool {
     if pkt.len() < 21 { return false }
-    for w in c.ways { for t in w.theirs { if t.token is .Some(token) && std.crypto.ct_eq(token, pkt[pkt.len() - 16..pkt.len()]) { return true } } }
+    for w in c.ways { if w.stage == .Open && !w.theirs.is_empty() && w.theirs[0].token is .Some(token) && std.crypto.ct_eq(token, pkt[pkt.len() - 16..pkt.len()]) { return true } }
     false
 }
 
