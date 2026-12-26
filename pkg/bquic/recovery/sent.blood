@@ -158,6 +158,22 @@ fn Sent.find_lost(mut s: Sent, delay: u64, now: u64, mut lost: Vec<u64>) {
     }
 }
 
+/// Gives up all that is still out and left at `until` or before, whatever came after it. Gives the bytes that are no longer under
+/// way. An ACK that comes for them after all says nothing.
+fn Sent.give_back(mut s: Sent, until: u64, epoch: u8, mut lost: Vec<u64>) -> u64 {
+    let bytes: u64 = 0
+    for pn in s.oldest..s.next {
+        let i = s.at(pn)
+        if !(s.slots[i].fate is .Out) || s.slots[i].time > until { continue }
+        if s.slots[i].in_flight && s.slots[i].epoch == epoch { bytes += s.slots[i].bytes.to_u64() }
+        s.slots[i].fate = .Lost
+        s.slots[i].in_flight = false
+        if s.slots[i].eliciting { s.eliciting_out -= 1 }
+        lost.push(pn)
+    }
+    bytes
+}
+
 /// Lets go of the front. A lost packet stays for `keep` after it was sent, in case it was only late.
 fn Sent.trim(mut s: Sent, keep: u64, now: u64) {
     while s.base < s.next {

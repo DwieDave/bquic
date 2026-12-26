@@ -549,6 +549,50 @@ pub fn Connection.close_path(mut c: Connection, id: u32, code: u64, now_ns: u64)
     c.leave(w, code, c.clock)
 }
 
+/// This machine's network has changed: another interface, another address, or it was asleep. Whoever says so need not wait until
+/// silence shows it. `lost` are the paths that lead nowhere any more, such as one whose `PathInfo.local` is no address of ours now,
+/// so ask `paths()` first. With multipath they are given up, and a client opens another to the same address for each. If that is
+/// not possible the last path stays. Every other path is asked at once whether it still works, whatever timeouts went by before.
+///
+/// From which address our packets leave is then the system's choice, and `addressed()` says 0.0.0.0 or [::] with the same port,
+/// until the next packet comes in on that path.
+pub fn Connection.network_changed(mut c: Connection, lost: [u32], now_ns: u64) needs { bquic.native.Native } fails { Error } {
+    c.usable()?
+    c.clock = std.num.max(c.clock, now_ns)
+    let (open, over): (u64, Vec<u32>) = (0, [])
+    for w in 0..c.ways.len() {
+        if c.ways[w].stage != .Open { continue }
+        open += 1
+        c.ways[w].local = anywhere(c.ways[w].local)
+        let id = c.ways[w].id
+        if c.multi && lost.find_index({ x => x == id }) is .Some(_) {
+            over.push(id)
+            continue
+        }
+        c.look_again(w)
+    }
+    // The first new one has to be there before the last old one goes.
+    let all = over.len() == open
+    for id in over {
+        let .Some(w) = c.at_path(id) else { continue }
+        let (local, remote, backup) = (c.ways[w].local, c.ways[w].remote, c.ways[w].backup)
+        if all && (try c.open_path(local, remote, backup, c.clock)).is_err() && !c.has_other(w) {
+            c.look_again(w)
+            continue
+        }
+        c.leave(w, POOR, c.clock)
+        // If the peer allows no other yet, the application has `PathClosed` to go by.
+        if !all { let _ = c.open_path(local, remote, backup, c.clock) ?? 0 }
+    }
+}
+
+/// Asks at once whether way `w` still works. Under another id, since somebody may see us in two places now.
+priv fn Connection.look_again(mut c: Connection, w: u64) {
+    c.ways[w].net.wake(c.clock)
+    c.ways[w].ping = true
+    c.fresh_cid(w)
+}
+
 /// From now on there may be `n` paths at once, more than before: what the peer was told is never taken back.
 pub fn Connection.set_max_paths(mut c: Connection, n: u64, now_ns: u64) needs { bquic.native.Native } fails { Error } {
     c.usable()?

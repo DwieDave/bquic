@@ -172,10 +172,13 @@ pub fn Path.new(config: Config, now: u64) -> Path {
     }
 }
 
-/// What bulk leaves of the window for a small packet: a sixteenth, two packets at most, nothing of a tiny window.
+/// What bulk leaves of the window for a small packet: a sixteenth, two packets at most, nothing of a tiny window. In the handshake
+/// a whole packet, since no other may go then, and after a timeout enough for one even when what was lost has cut the window: only
+/// the handshake's last message brings the ACKs that make room again.
 priv fn Path.reserve(p: Path) -> u64 {
     let packet = p.mtu.size
     if p.orders.window <= 4 * packet { return 0 }
+    if !p.confirmed { return packet + if p.ptos > 0 { p.orders.window * 3 / 10 } else { 0 } }
     std.num.min(p.orders.window / 16, 2 * packet)
 }
 
@@ -525,6 +528,13 @@ pub fn Path.on_timer(mut p: Path, now: u64, mut news: News) {
     if due.at > now { return }
     news.space = due.space
     news.probe = .Some(due.space)
+    if p.config.client && !p.confirmed {
+        // 0-RTT that came before the server knew us was thrown away, and nobody will say so. RFC 9002 lets a timeout give up what
+        // is under way (section 6.2.4), and such a loss be no sign of congestion (section 7.4). Else it fills the window, and the
+        // handshake's last message waits for one more timeout.
+        p.in_flight -= p.spaces[2].give_back(std.u64.saturating_sub(now, p.rtt.pto()), p.epoch, mut news.lost)
+        if !news.lost.is_empty() { news.space = .App }
+    }
     p.ptos += 1
     p.waiting_from = now
     if p.ptos >= PTOS_TO_SHRINK {
@@ -584,6 +594,12 @@ pub fn Path.peer_ack_delay(mut p: Path, max: u64) { p.peer_delay = std.num.min(m
 pub fn Path.amplification_blocked(mut p: Path, blocked: bool, now: u64) {
     let _ = now
     p.blocked = blocked
+}
+
+/// The line may work again: the next timeout comes as if none had gone by before. Window and round trip stay.
+pub fn Path.wake(mut p: Path, now: u64) {
+    p.ptos = 0
+    p.waiting_from = now
 }
 
 /// The path leads another way now. Packet numbers go on; everything measured starts anew.

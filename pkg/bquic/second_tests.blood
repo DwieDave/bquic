@@ -125,8 +125,8 @@ fn seconds(every: u64) -> (Vec<str>, u64) needs { bquic.native.Native } {
         match try Second.nth(n).run() {
             .Ok(took) => {
                 most = std.num.max(most, took)
-                // What went early and was thrown away fills the window, so that the client's last word may have to wait for the timer.
-                if took > 6_500 * MS { bad.push("case $n: ${took / MS} ms for ${Second.nth(n)}") }
+                // Two timeouts of the first second, and what goes on after them. The worst of all takes 3,486 ms.
+                if took > 3_600 * MS { bad.push("case $n: ${took / MS} ms for ${Second.nth(n)}") }
             },
             .Err(e) => bad.push("case $n: $e in ${Second.nth(n)}"),
         }
@@ -140,4 +140,9 @@ test "a second connection comes about and its early stream arrives once, whateve
         // All of them were run once.
         assert seconds(53).0 == []
     }
+}
+
+/// The 0-RTT came before the server knew the client, and is gone, and the first Initial's loss has cut the window.
+test "0-rtt that nobody will ever acknowledge does not hold up the client's last message" {
+    provide { bquic.native.Native } { assert Second.nth(18_450).run()? < 3_000 * MS }
 }

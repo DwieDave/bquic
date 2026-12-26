@@ -128,3 +128,25 @@ test "what a timeout and the length search send is answered at once" {
         assert p.told(.ImmediateAck)? == .None && p.ends[1].ways[0].nums.got.ack_at() <= p.now
     }
 }
+
+test "a path that comes after the wish goes by it too, on both sides" {
+    provide { bquic.native.Native } {
+        let config = several()
+        config.ack_frequency = .Some(AckFrequency { max_delay_ms: 3 })
+        let p = web(config)?
+        defer p.part()
+        p.run(200)?
+        assert p.ends[0].rhythm.settled && p.ends[1].rhythm.settled
+        assert p.ends[0].open_path(end_at(2), end_at(1), false, p.now)? == 1
+        p.run(100)?
+        // Its place is taken by one that was not there before.
+        p.ends[0].close_path(0, 0, p.now)?
+        p.run(3_000)?
+        assert p.ends[1].ways[p.ends[1].ways.len() - 1].id.to_u64() == config.max_paths
+        for w in 0..p.ends[1].ways.len() {
+            let _ = p.ends[1].ways[w].nums.got.on_packet(1_000_000, true, .NotEct, p.now)
+            assert p.ends[1].ways[w].nums.got.ack_at() <= p.now + 3 * MS
+        }
+        assert p.ends[0].peer_delay() == 3 * MS
+    }
+}

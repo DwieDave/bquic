@@ -31,8 +31,7 @@ Measured at 0.1.0 on a busy Mac, over UDP on loopback through `line.c`: a stream
 
 Found by reading noq's tests and its functions.
 
-- A call that says that the network has changed.
-- A call that sends many datagrams at once, and the rate of delivery in the statistics.
+- The rate of delivery in the statistics.
 - A server with certificates cannot ask its client for one. With raw keys it does.
 - Ids of our own that are of no length, or that are replaced after some time.
 - An address that the server would rather be called at: a client reads it and does not go there, a server cannot name one.
