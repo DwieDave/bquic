@@ -197,7 +197,7 @@ test "live Client.connect validates numeric reference names before native verifi
 test "live loopback Server responds with RFC 9000 Version Negotiation to unknown QUIC version" {
     provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
         let tr = bquic.TransportConfig {}
-        let srv = Server.bind(std.sys.SocketAddr.localhost(0u16), test_server_cfg(tr.clone(), ["h3"]))?
+        let srv = Server.bind(std.sys.SocketAddr.localhost(0u16), test_server_cfg(tr, ["h3"]))?
         defer srv.close()
         let srv_addr = srv.local_addr()
 
@@ -460,7 +460,7 @@ test "live Server emits PeerClosed for every disconnecting client across multi-w
                 let batch: Vec<Client> = Vec.with_capacity(6)
                 let wave_ok = true
                 for _ in 0..6u64 {
-                    let cr = try Client.connect(addr, test_client_cfg(tr.clone(), ["h3"]))
+                    let cr = try Client.connect(addr, test_client_cfg(bquic.TransportConfig {}, ["h3"]))
                     match move cr {
                         .Ok(c) => batch.push(move c),
                         .Err(_) => { wave_ok = false; break }
