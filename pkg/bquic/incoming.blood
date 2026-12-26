@@ -51,6 +51,7 @@ priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now:
                 i += 4
             }
             c.life = .Closed
+            c.trace.ended(true, "version_mismatch", "the server does not speak version 1", now)
             c.streams.events.push_back(.ConnectionClosed { is_application: false, code: 0 })
             fail .VersionNegotiation
         }
@@ -91,7 +92,7 @@ priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], w
     // RFC 9000, section 14.1.
     if l == INITIAL && c.role is .Server && whole < bquic.wire.MIN_INITIAL_DATAGRAM { return }
     let .Some(w) = way else {
-        if l == APP && c.ends_in_token(pkt) { c.drain(CloseInfo { is_application: false, code: 0, frame_type: 0, reason: "the peer has lost the connection" }, now) }
+        if l == APP && c.ends_in_token(pkt) { c.on_reset(now) }
         return
     }
     let zero = h.kind is .ZeroRtt
@@ -121,7 +122,7 @@ priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], w
     let bare = match opened {
         .Ok(b) => b,
         .Err(_) => {
-            if l == APP && c.ends_in_token(pkt) { c.drain(CloseInfo { is_application: false, code: 0, frame_type: 0, reason: "the peer has lost the connection" }, now) }
+            if l == APP && c.ends_in_token(pkt) { c.on_reset(now) }
             c.forged += 1
             if l == APP && c.app.read is .Some(k) && c.forged >= k.suite().integrity_limit() { fail Violation { code: 0x0f, why: "too many forged packets" } }
             return
@@ -220,8 +221,17 @@ pub fn Connection.is_reset(c: Connection, packet: [u8], remote: std.sys.SocketAd
     false
 }
 
+/// The peer says that it does not know the connection any more.
+@cold
+priv fn Connection.on_reset(mut c: Connection, now: u64) {
+    c.trace.ended(false, "stateless_reset", "the peer has lost the connection", now)
+    c.drain(CloseInfo { is_application: false, code: 0, frame_type: 0, reason: "the peer has lost the connection" }, now)
+}
+
 /// The peer is gone: nothing more is sent.
+@cold
 priv fn Connection.drain(mut c: Connection, move why: CloseInfo, now: u64) {
+    if c.life == .Open { c.trace.closed(false, why, now) }
     if c.life == .Open { c.streams.events.push_back(.ConnectionClosed { is_application: why.is_application, code: why.code }) }
     c.ended = .Some(move why)
     c.life = .Draining
@@ -275,6 +285,7 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
     }
     let fresh = if l == APP { c.ways[w].nums.got.on_packet(pn, eliciting, c.mark, now) } else { c.early[l].got.on_packet(pn, eliciting, c.mark, now) }
     if !fresh { return }
+    if c.trace.on { c.log_received(w, pn, h, plain, now) }
     // Only here: whoever asks for this number wants to know whether the peer itself has spoken.
     c.pkt_recv += 1
     c.bytes_recv += h.end
@@ -463,7 +474,7 @@ fn space_of(l: u64) -> bquic.recovery.Space { if l == INITIAL { .Initial } else 
 
 /// Acts on what an ACK or the timer told about way `w`.
 fn Connection.digest(mut c: Connection, w: u64, now: u64) {
-    let _ = now
+    if c.trace.on { c.log_news(w, now) }
     let l: u64 = match c.news.space { .Initial => INITIAL, .Handshake => HANDSHAKE, .App => APP }
     let news = std.mem.replace(mut c.news, bquic.recovery.News {})
     let items = std.mem.replace(mut c.items, [])

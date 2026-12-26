@@ -266,6 +266,8 @@ pub linear struct Connection {
     pkt_gone: u64,
     bytes_gone: u64,
 
+    trace: Trace,
+
     // Buffers that are used again and again.
     /// What is in `scraps` has to go in a datagram of 1,200 bytes.
     wide: bool,
@@ -367,6 +369,7 @@ priv fn begin(
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false, datagrams_out_cost: 0, datagrams_in_cost: 0, datagrams_full: false
         heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
         spins: config.allow_spin && random16()[0] & 7 != 0, udp_recv: 0, udp_bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, pkt_gone: 0, bytes_gone: 0
+        trace: Trace.begun(config, role, params_of(config, me.cid), dcid, first_dcid, local, remote, now)
         wide: false, plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), scraps: move scraps, notes: move notes
         news: bquic.recovery.News {}, items: [], nums: [], ranges: []
     }
@@ -529,6 +532,7 @@ fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic.n
                 // They were read once already, when the ticket came.
                 let p = bquic.wire.Params.decode(c.tls.data(at, len), true) catch { _ => fail Violation { code: 0x01, why: "a ticket that makes no sense" } }
                 c.recalled = .Some(limits_in(p))
+                c.trace.restored(p, now)
                 c.streams.set_peer(limits_in(p))
                 c.ways[0].net.peer_max_payload(p.max_udp_payload_size)
                 c.peer = move p
@@ -599,6 +603,7 @@ priv fn Connection.meet(mut c: Connection, move p: bquic.wire.Params, now: u64) 
             c.nat.most = most.to_u64()
         }
     }
+    c.trace.params(false, p, now)
     c.peer = move p
     c.has_peer = true
     c.ways[0].net.idle_timeout(c.silence())
@@ -647,6 +652,7 @@ fn Connection.owe(mut c: Connection, item: Item) { if !c.owed.contains(item) { c
 fn Connection.fault(mut c: Connection, v: Violation, frame: u64, now: u64) {
     if c.life != .Open { return }
     c.bye = .Some(CloseInfo { is_application: false, code: v.code, frame_type: frame, reason: v.why.clone() })
+    c.log_bye(now)
     c.bye_owed = true
     c.life = .Closing
     c.until = now + c.three_pto()
@@ -660,6 +666,7 @@ pub fn Connection.close(mut c: Connection, app_error_code: u64, reason: str, mut
         c.life = .Closing
         c.until = c.clock + c.three_pto()
         c.bye = .Some(CloseInfo { is_application: true, code: app_error_code, frame_type: 0, reason: reason.clone() })
+        c.log_bye(c.clock)
     }
     if c.life != .Closing { return 0 }
     c.bye_owed = false
@@ -718,6 +725,7 @@ pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { bquic.na
         return
     }
     if now >= c.idle_at() || now >= c.handshake_until() || now >= c.alone_until {
+        c.log_timeout(now)
         c.life = .Closed
         c.streams.events.push_back(.ConnectionClosed { is_application: false, code: 0 })
         fail .Timeout

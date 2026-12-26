@@ -1,0 +1,254 @@
+namespace bquic
+
+/// Cuts a log into its records and makes sure that each is one: RS, JSON, a line's end, and neither of the two inside it.
+priv fn records(log: std.bytes.Bytes) -> Vec<str> fails { std.Malformed, std.json.Bad } {
+    let (all, some): (Vec<str>, Vec<str>) = (log.to_str()?.split("\x1e"), [])
+    assert all[0].is_empty()
+    for i in 1..all.len() {
+        assert all[i].ends_with("}\n") && all[i].lines().len() == 1
+        let _ = std.json.format_pretty(all[i])?
+        some.push(all[i].clone())
+    }
+    some
+}
+
+priv fn count(all: Vec<str>, what: str) -> u64 {
+    let n: u64 = 0
+    for r in all { if r.contains(what) { n += 1 } }
+    n
+}
+
+/// How often `what` is in `all`, also more than once in a record.
+priv fn times(all: Vec<str>, what: str) -> u64 {
+    let n: u64 = 0
+    for r in all { n += r.split(what).len() - 1 }
+    n
+}
+
+priv fn trace() -> Trace { Trace.new(.Some(Qlog {}), .Client, bquic.wire.ConnectionId.empty(), 0) }
+
+/// What the log says of a packet with these frames.
+priv fn told(plain: [u8], tail: u64) -> str fails { std.Malformed, std.json.Bad } {
+    let (t, out) = (trace(), std.bytes.Bytes.new())
+    let none = bquic.wire.ConnectionId.empty()
+    t.packet(Wrapped { sent: true, kind: .Short, path: 0, pn: 7, dcid: none, scid: none, size: plain.len(), tail }, plain, end_at(0), end_at(1), 1_234_567)
+    let _ = t.take(mut out)
+    let all = records(out)?
+    assert all.len() == 3 && all[1].contains("tuple_assigned")
+    all[2].clone()
+}
+
+test "each frame has its name and its numbers, and nothing secret" {
+    let v4 = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 7]), 4433)
+    let id = bquic.wire.StreamId.from_raw(4)?
+    let secret: [u8; 16] = [0xab; 16]
+    let samples: Vec<(bquic.wire.Frame, str)> = [
+        (.Ping, "{\"frame_type\":\"ping\"}"),
+        (.Padding { count: 5 }, "{\"frame_type\":\"padding\",\"raw\":{\"length\":5}}"),
+        (.ResetStream { id, code: 77, final_size: 9 }, "{\"frame_type\":\"reset_stream\",\"stream_id\":4,\"error\":\"unknown\",\"error_code\":77,\"final_size\":9}"),
+        (.StopSending { id, code: 1 }, "{\"frame_type\":\"stop_sending\",\"stream_id\":4,\"error\":\"unknown\",\"error_code\":1}"),
+        (.MaxData { max: 8 }, "{\"frame_type\":\"max_data\",\"maximum\":8}"),
+        (.MaxStreamData { id, max: 8 }, "{\"frame_type\":\"max_stream_data\",\"stream_id\":4,\"maximum\":8}"),
+        (.MaxStreams { dir: .Uni, max: 3 }, "{\"frame_type\":\"max_streams\",\"stream_type\":\"unidirectional\",\"maximum\":3}"),
+        (.DataBlocked { limit: 5 }, "{\"frame_type\":\"data_blocked\",\"limit\":5}"),
+        (.StreamDataBlocked { id, limit: 5 }, "{\"frame_type\":\"stream_data_blocked\",\"stream_id\":4,\"limit\":5}"),
+        (.StreamsBlocked { dir: .Bidi, limit: 5 }, "{\"frame_type\":\"streams_blocked\",\"stream_type\":\"bidirectional\",\"limit\":5}"),
+        (.NewConnectionId { path: .None, seq: 3, retire_prior_to: 2, cid: bquic.wire.ConnectionId.from_bytes([1, 0x2f])?, reset_token: secret }, "{\"frame_type\":\"new_connection_id\",\"sequence_number\":3,\"retire_prior_to\":2,\"connection_id\":\"012f\"}"),
+        (.NewConnectionId { path: .Some(6), seq: 3, retire_prior_to: 2, cid: bquic.wire.ConnectionId.from_bytes([1])?, reset_token: secret }, "{\"frame_type\":\"path_new_connection_id\",\"path_id\":6,\"sequence_number\":3,\"retire_prior_to\":2,\"connection_id\":\"01\"}"),
+        (.RetireConnectionId { path: .Some(1), seq: 1 }, "{\"frame_type\":\"path_retire_connection_id\",\"path_id\":1,\"sequence_number\":1}"),
+        (.PathChallenge { data: 0x0123_4567_89ab_cdef }, "{\"frame_type\":\"path_challenge\",\"data\":\"0123456789abcdef\"}"),
+        (.PathResponse { data: 1 }, "{\"frame_type\":\"path_response\",\"data\":\"0000000000000001\"}"),
+        (.HandshakeDone, "{\"frame_type\":\"handshake_done\"}"),
+        (.PathAbandon { path: 2, code: 3 }, "{\"frame_type\":\"path_abandon\",\"path_id\":2,\"error_code\":3}"),
+        (.PathStatusBackup { path: 2, seq: 1 }, "{\"frame_type\":\"path_status_backup\",\"path_id\":2,\"path_status_sequence_number\":1}"),
+        (.PathStatusAvailable { path: 2, seq: 1 }, "{\"frame_type\":\"path_status_available\",\"path_id\":2,\"path_status_sequence_number\":1}"),
+        (.MaxPathId { max: 12 }, "{\"frame_type\":\"max_path_id\",\"maximum_path_id\":12}"),
+        (.PathsBlocked { max: 12 }, "{\"frame_type\":\"paths_blocked\",\"maximum_path_id\":12}"),
+        (.PathCidsBlocked { path: 1, next_seq: 4 }, "{\"frame_type\":\"path_cids_blocked\",\"path_id\":1,\"next_sequence_number\":4}"),
+        (.ObservedAddress { seq: 1, addr: v4 }, "{\"frame_type\":\"observed_address\",\"sequence_number\":1,\"ip_v4\":\"192.0.2.7\",\"port\":4433}"),
+        (.AddAddress { seq: 3, addr: std.sys.SocketAddr.localhost_v6(9) }, "{\"frame_type\":\"add_address\",\"sequence_number\":3,\"ip_v6\":\"::1\",\"port\":9}"),
+        (.ReachOut { round: 5, addr: v4 }, "{\"frame_type\":\"reach_out\",\"round\":5,\"ip_v4\":\"192.0.2.7\",\"port\":4433}"),
+        (.RemoveAddress { seq: 7 }, "{\"frame_type\":\"remove_address\",\"sequence_number\":7}"),
+    ]
+    let all = std.bytes.Bytes.new()
+    for (f, want) in samples {
+        let out = std.bytes.Bytes.new()
+        bquic.wire.put_frame(mut out, f)
+        all.push_bytes(out.view_of())
+        let got = told(out.view_of(), 0)?
+        assert got.contains("\"frames\":[${want}]")
+    }
+    let whole = told(all.view_of(), 0)?
+    assert whole.split("frame_type").len() == samples.len() + 1 && !whole.contains("abab")
+    assert whole.starts_with("{\"time\":1.234,\"name\":\"quic:packet_sent\",\"data\":{\"header\":{\"packet_type\":\"1RTT\",\"packet_number\":7,\"dcid\":\"\",\"path_id\":0},\"raw\":{\"length\":${all.len()}},\"tuple\":\"p0\"")
+}
+
+test "frames with data say how much, and not what" {
+    let out = std.bytes.Bytes.new()
+    bquic.wire.put_crypto(mut out, 300, "hello")
+    bquic.wire.put_new_token(mut out, "token's bytes")
+    bquic.wire.put_datagram(mut out, "gram")
+    bquic.wire.put_close(mut out, 0x0a, 0x1c, "a \"why\"\n")
+    bquic.wire.put_close_by_app(mut out, 9, [0xff, 0xfe])
+    bquic.wire.put_close(mut out, 0x178, 0, "")
+    let _ = bquic.wire.put_ack(mut out, .Some(2), [20, 18, 9, 9], 125, .Some(bquic.wire.Ecn { ect0: 1, ect1: 2, ce: 3 }), 100)
+    bquic.wire.put_stream_head(mut out, bquic.wire.StreamId.from_raw(4)?, 8, .None, true)
+    let got = told(out.view_of(), 1_000)?
+    let want: [str; 8] = [
+        "{\"frame_type\":\"crypto\",\"offset\":300,\"raw\":{\"payload_length\":5}}",
+        "{\"frame_type\":\"new_token\",\"token\":{\"type\":\"new_token\",\"raw\":{\"length\":13}}}",
+        "{\"frame_type\":\"datagram\",\"raw\":{\"payload_length\":4}}",
+        "{\"frame_type\":\"connection_close\",\"error_space\":\"transport\",\"error\":\"protocol_violation\",\"reason\":\"a \\\"why\\\"\\n\",\"trigger_frame_type\":\"unknown\",\"trigger_frame_type_value\":28}",
+        "{\"frame_type\":\"connection_close\",\"error_space\":\"application\",\"error\":\"unknown\",\"error_code\":9,\"reason_bytes\":\"fffe\"}",
+        "{\"frame_type\":\"connection_close\",\"error_space\":\"transport\",\"error\":\"crypto_error_0x178\"}",
+        "{\"frame_type\":\"path_ack\",\"path_id\":2,\"ack_delay\":1.000,\"acked_ranges\":[[18,20],[9]],\"ect0\":1,\"ect1\":2,\"ce\":3}",
+        "{\"frame_type\":\"stream\",\"stream_id\":4,\"offset\":8,\"fin\":true,\"raw\":{\"payload_length\":1000}}",
+    ]
+    for w in want { assert got.contains(w) }
+    assert !got.contains("hello") && !got.contains("746f6b656e") && !got.contains("gram\"}")
+}
+
+priv fn logged() -> TransportConfig { TransportConfig { enable_datagrams: true, qlog: .Some(Qlog { title: "a \"b\"", description: "\x1e\n" }) } }
+
+test "a connection's log tells it from the first packet to the end" {
+    provide { bquic.native.Native } {
+        let p = pair_up(logged(), Line { loses: 5, shuffles: 20 }, 3, "echo", "echo")?
+        defer p.part()
+        let logs: [std.bytes.Bytes; 2] = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+        p.shake_hands()?
+        let id = p.ends[0].open_bidi_stream()?
+        let (data, out, put) = (std.bytes.Bytes.zeroed(300_000), std.bytes.Bytes.new(), 0u64)
+        while out.len() < 300_000 && p.now < 60_000_000_000 {
+            if put < 300_000 { put += p.ends[0].stream_write(id, data.view_of()[put..300_000], true) catch { Error.WouldBlock => 0, _ => ? } }
+            let _ = p.step()?
+            p.echo()?
+            let _ = p.ends[0].stream_read(id, mut out, 1_000_000)?
+            for i in 0..2u64 {
+                let (before, n) = (logs[i].len(), p.ends[i].take_qlog(mut logs[i]))
+                assert logs[i].len() == before + n
+            }
+        }
+        assert out.len() == 300_000
+        let bye = std.bytes.Bytes.new()
+        assert p.ends[0].close(7, "enough", mut bye, p.now)? > 0
+        p.ends[1].read_packet(bye.view_of(), end_at(1), end_at(0), p.now)?
+        for i in 0..2u64 { let _ = p.ends[i].take_qlog(mut logs[i]) }
+        for i in 0..2u64 {
+            let (all, s) = (records(logs[i])?, p.ends[i].stats())
+            assert all[0].contains("\"title\":\"a \\\"b\\\"\"") && all[0].contains(if i == 0 { "\"type\":\"client\"" } else { "\"type\":\"server\"" })
+            assert all[1].contains("quic:connection_started") && all[2].contains("quic:parameters_set") && all[2].contains("\"initiator\":\"local\"")
+            assert count(all, "quic:parameters_set") == 2 && count(all, "quic:tuple_assigned") == 1
+            // In the handshake several packets share a datagram, and those are what is counted.
+            let sent = count(all, "quic:packet_sent")
+            assert sent >= s.pkt_sent && sent < s.pkt_sent + 10 && count(all, "quic:packet_received") == s.pkt_recv
+            assert count(all, "quic:packet_lost") >= s.pkt_lost && s.pkt_lost > 0 && count(all, "reordering_threshold") > 0
+            assert times(all, "\"frame_type\":\"stream\"") == s.frames_sent.stream + s.frames_recv.stream
+            assert count(all, "\"min_rtt\":") > 0 && count(all, "\"congestion_window\":") > 10 && count(all, "\"is_mtu_probe_packet\":true") > 0 && !logs[i].to_str()?.contains("loglevel:warning")
+            // The one who ends it says so in one more packet.
+            let end = all.len() - if i == 0 { 2 } else { 1 }
+            assert count(all, "quic:connection_closed") == 1 && all[end].contains(if i == 0 { "\"initiator\":\"local\"" } else { "\"initiator\":\"remote\"" }) && all[end].contains("\"error_code\":7,\"reason\":\"enough\",\"trigger\":\"application\"")
+        }
+        // Both logs belong together by the id that the client chose first.
+        let (a, b) = (records(logs[0])?, records(logs[1])?)
+        assert a[0].split("\"group_id\":")[1][0..18] == b[0].split("\"group_id\":")[1][0..18]
+    }
+}
+
+test "a line that breaks is in the log, with the timeouts and the end" {
+    provide { bquic.native.Native } {
+        let p = web(logged())?
+        defer p.part()
+        while !p.ends[0].confirmed { p.run(1)? }
+        p.cut.push(end_at(0))
+        let id = p.ends[0].open_bidi_stream()?
+        let _ = p.ends[0].stream_write(id, "word", true)?
+        while !p.ends[0].is_closed() { let _ = try p.run(1) }
+        let log = std.bytes.Bytes.new()
+        let _ = p.ends[0].take_qlog(mut log)
+        let all = records(log)?
+        assert count(all, "\"timer_type\":\"pto\"") > 3 && count(all, "\"pto_count\":3") > 0
+        assert all[all.len() - 1].contains("\"trigger\":\"idle_timeout\"")
+    }
+}
+
+test "what goes early is in the log, and what the ticket brought back" {
+    provide { bquic.native.Native } {
+        let p = back_again(TransportConfig { qlog: .Some(Qlog {}), ..early_config() }, Line {}, 1)?
+        defer p.part()
+        let (_, all) = pour_early(mut p, 5_000)?
+        assert all
+        for i in 0..2u64 {
+            let log = std.bytes.Bytes.new()
+            let _ = p.ends[i].take_qlog(mut log)
+            let got = records(log)?
+            assert count(got, "\"packet_type\":\"0RTT\"") > 3 && count(got, "quic:parameters_restored") == 1 - i
+        }
+    }
+}
+
+test "a peer that lost the connection is in the log as such" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { reset_key: .Some([5; 32]), max_paths: 3, qlog: .Some(Qlog {}) }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        let _ = p.wait(50)
+        let (log, packet, reset) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, "is anybody there? is anybody there?", false)?
+        assert p.ends[0].write_packet(mut packet, p.now)? > 21 && write_stateless_reset([5; 32], packet.view_of(), mut reset) > 0
+        p.ends[0].read_packet(reset.view_of(), end_at(0), end_at(1), p.now)?
+        let _ = p.ends[0].take_qlog(mut log)
+        let got = records(log)?
+        assert count(got, "quic:connection_closed") == 1 && got[got.len() - 1].contains("\"initiator\":\"remote\"") && got[got.len() - 1].contains("\"trigger\":\"stateless_reset\"")
+        assert !log.to_str()?.contains("reset_token")
+    }
+}
+
+test "a peer that opens path after path does not make the log's memory grow" {
+    let (t, id) = (trace(), bquic.wire.ConnectionId.empty())
+    for i in 0..1_000u64 { t.packet(Wrapped { sent: false, kind: .Short, path: i.to_u32(), pn: 0, dcid: id, scid: id, size: 1 }, b"\x01", end_at(0), end_at(1), i) }
+    assert t.told.len() == TOLD_MOST && t.told[TOLD_MOST - 1].path == 999
+}
+
+test "without a log there is none, and one that nobody fetches ends at its limit and says so" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        let none = std.bytes.Bytes.new()
+        assert p.ends[0].take_qlog(mut none) == 0 && none.is_empty() && !p.ends[0].trace.on
+    }
+    let (t, out, id) = (trace(), std.bytes.Bytes.new(), bquic.wire.ConnectionId.empty())
+    let pings: [u8; 1_400] = [1; 1_400]
+    for pn in 0..1_000u64 { t.packet(Wrapped { sent: false, kind: .Short, path: 0, pn, dcid: id, scid: id, size: 1_400 }, pings, end_at(0), end_at(1), pn) }
+    let most = t.text.out.len()
+    assert most >= TRACE_MOST && most < TRACE_MOST + 40_000
+    let _ = t.take(mut out)
+    let all = records(out)?
+    let got = count(all, "quic:packet_received")
+    assert all[all.len() - 1].contains("loglevel:warning") && all[all.len() - 1].contains("\"${1_000 - got} events before this are missing")
+    // And then it goes on.
+    out.clear()
+    t.lost(.Short, 0, 1, true, 2_000)
+    let _ = t.take(mut out)
+    assert records(out)?.len() == 1
+}
+
+test "fuzz: whatever a peer sends, the log stays a sequence of JSON texts and bounded" (seed: u64, mut t: std.Tape) {
+    let kinds: [u64; 14] = [0x3e, 0x3f, 0x3e75, 0x3e76, 0x3e77, 0x3e78, 0x3e79, 0x3e7a, 0x3e7b, 0x3e7c, 0x9f81a6, 0x9f81a7, 0x3d7f90, 0x3d7f93]
+    let (bytes, odd): (std.bytes.Bytes, [u8; 6]) = (std.bytes.Bytes.new(), [0x1e, 0x0a, 0x22, 0x5c, 0x00, 0x7f])
+    for _ in 0..1 + t.pick(6) {
+        if t.pick(3) == 0 {
+            // Closes get this far with any text at all.
+            let why = std.bytes.Bytes.new()
+            for _ in 0..t.pick(20) { why.push_byte(if t.bool() { odd[t.pick(6)] } else { t.pick(256).to_u8() }) }
+            if t.bool() { bquic.wire.put_close(mut bytes, t.pick(0x300), t.pick(0x40), why.view_of()) } else { bquic.wire.put_close_by_app(mut bytes, t.pick(100), why.view_of()) }
+            continue
+        }
+        bquic.wire.put_varint(mut bytes, if t.bool() { t.pick(0x32) } else { kinds[t.pick(14)] })
+        for _ in 0..t.pick(30) { bytes.push_byte(if t.bool() { t.pick(8).to_u8() } else { t.pick(256).to_u8() }) }
+    }
+    let got = told(bytes.view_of(), 0)?
+    // The dearest byte is a PING, and an ACK's range of two bytes.
+    assert got.len() < 400 + 64 * bytes.len()
+}
