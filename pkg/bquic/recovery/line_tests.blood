@@ -89,6 +89,9 @@ priv fn run(t: Trial) -> Outcome fails { Violation } {
     let (next_chunk, credit) = (0u64, t.window)
     // Receiver: which chunks came, up to where all did, what the sender was last told.
     let (came, read, told): (Vec<bool>, u64, u64) = ([], 0, 0)
+    // As `Window.next` and `KEPT` have it: new room is told after a tenth of the window, and 16 KiB are for keys. note: a copy,
+    // this package does not see those. Told with every ACK, a queue that the window fills came out the same for any step.
+    let (step, room) = (t.window / 10, t.window - 16_384)
     let (echoes, down_pn, late_from) = (0u64, 0u64, 0u64)
     let first_second: u64 = 0
     // The key: each is pressed 5 ms after the answer to the one before.
@@ -118,18 +121,18 @@ priv fn run(t: Trial) -> Outcome fails { Violation } {
                     .Key => echoes += 1,
                     .Nothing => {},
                 }
-                // An echo leaves at once, and as with iroh an eighth of the window that was read is worth a packet.
-                let more = read * CHUNK >= told + t.window / 8
+                // An echo leaves at once, and new room is worth a packet.
+                let more = read * CHUNK >= told + step
                 if load is .Key || more || r.ack_at() <= now {
-                    told = read * CHUNK
-                    down.put(Parcel { due: 0, pn: down_pn, load: .Nothing, ranges: [x for x in r.ranges()], delay: r.delay(now), credit: told + t.window, echo: echoes }, 100, now)
+                    if more { told = read * CHUNK }
+                    down.put(Parcel { due: 0, pn: down_pn, load: .Nothing, ranges: [x for x in r.ranges()], delay: r.delay(now), credit: told + room, echo: echoes }, 100, now)
                     down_pn += 1
                     r.on_ack_sent(now)
                 }
             }
             if r.ack_at() <= now {
-                told = read * CHUNK
-                down.put(Parcel { due: 0, pn: down_pn, load: .Nothing, ranges: [x for x in r.ranges()], delay: r.delay(now), credit: told + t.window, echo: echoes }, 100, now)
+                if read * CHUNK >= told + step { told = read * CHUNK }
+                down.put(Parcel { due: 0, pn: down_pn, load: .Nothing, ranges: [x for x in r.ranges()], delay: r.delay(now), credit: told + room, echo: echoes }, 100, now)
                 down_pn += 1
                 r.on_ack_sent(now)
             }
@@ -239,18 +242,18 @@ test "100 ms there and back: no key beside a stream takes longer than the way it
 }
 
 test "100 ms there and back: the stream's bytes in 12 s" {
-    // 150 MB is what a window of 1.25 MB allows from the first moment on.
-    assert run(Trial {})?.bytes > 139_500_000
-    assert run(Trial { congestion: .Cubic })?.bytes > 141_000_000
+    // 150 MB is what a window of 1.25 MB allows from the first moment on, if new room were told all the time.
+    assert run(Trial {})?.bytes > 127_000_000
+    assert run(Trial { congestion: .Cubic })?.bytes > 127_000_000
     let wide = run(Trial { window: 10_000_000 })?
-    assert wide.bytes > 1_090_000_000 && wide.late_bytes > 99_000_000 && wide.slowest_us < 105_000
+    assert wide.bytes > 980_000_000 && wide.late_bytes > 90_000_000 && wide.slowest_us < 105_000
 }
 
 test "20 Mbit/s and 40 ms: BBR hardly fills the queue, long or short, and still fills the line" {
     // 1.25 MB are half a second and 250 kB a tenth. The line carries 2.41 MB/s of the stream.
     for queue in [1_250_000u64, 250_000] {
         let o = all(Trial { delay: 20 * MS, rate: 2_500_000, queue })?
-        assert o.slowest_us < 100_000 && o.median_us < 42_000 && o.queued_us < 55_000
+        assert o.slowest_us < 100_000 && o.median_us < 43_500 && o.queued_us < 57_000
         // With the draft's ProbeRTT every 10 s and its margin this is 2.36.
         assert o.late_bytes > 2_400_000 && o.dropped == 0
     }
@@ -271,7 +274,8 @@ test "on a busy machine, where both ends wake late, the line does not stand empt
 test "20 Mbit/s and 40 ms: CUBIC fills the queue and the line" {
     let long = run(Trial { congestion: .Cubic, delay: 20 * MS, rate: 2_500_000, queue: 1_250_000 })?
     let short = run(Trial { congestion: .Cubic, delay: 20 * MS, rate: 2_500_000, queue: 250_000 })?
-    assert long.median_us > 400_000 && long.late_bytes > 2_400_000
+    // The window fills the long one. With new room told after a sixteenth of it this is 483 ms, on a real line too.
+    assert long.median_us > 400_000 && long.median_us < 475_000 && long.late_bytes > 2_400_000
     assert short.slowest_us < 165_000 && short.dropped > 0 && short.late_bytes > 2_390_000
 }
 
