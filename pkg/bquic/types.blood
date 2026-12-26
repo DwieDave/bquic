@@ -22,11 +22,12 @@ pub enum Error {
     InternalError { detail: str },
 }
 
-/// Congestion control algorithm: RFC 9438's, or BBRv3.
+/// Congestion control algorithm: RFC 9438's, BBRv3, or the plain one of RFC 9002. CUBIC is never slower than that.
 @derive(Copy, Eq, Hash, Show)
 pub enum CongestionControl {
     Cubic,
     Bbr,
+    Reno,
 }
 
 /// What we tell the peer it may do, and how we send.
@@ -41,10 +42,25 @@ pub struct TransportConfig {
     pub max_udp_payload_size: u64 = 1_452,
     /// How long our packets are at first. Where a path does not carry them, they go back to 1,200 after three timeouts.
     pub initial_packet_size: u64 = 1_200,
-    /// Whether longer ones are tried then, up to `max_udp_payload_size`.
+    /// Whether longer ones are tried then, up to `packet_size_most`. 0: up to `max_udp_payload_size`, which also is what we take.
     pub packet_size_search: bool = true,
+    pub packet_size_most: u64 = 0,
+    /// So much every path is known to carry: shorter ones are never tried, not even when nothing arrives any more. From 1,200, which
+    /// is all that QUIC may rely on, to `initial_packet_size`.
+    pub packet_size_least: u64 = 1_200,
+    /// The search ends when it is this close. From 2.
+    pub packet_size_step: u64 = 20,
+    /// How long after a search the next begins, and how long after long packets stopped arriving. From 1,000.
+    pub packet_size_again_ms: u64 = 600_000,
+    pub packet_size_black_hole_ms: u64 = 600_000,
     /// The round trip until one is measured: it says when what was sent first is sent again.
     pub initial_rtt_ms: u64 = 333,
+    /// When a packet counts as lost: when one so many later has arrived, or after so many round trips. More is for lines that mix
+    /// packets up, and finds real losses later. From 3, and from 1 to 100.
+    pub loss_packets: u64 = 3,
+    pub loss_round_trips: f64 = 1.125,
+    /// After so many timeouts in which nothing arrived, sending begins anew with the smallest window. From 1.
+    pub persistent_timeouts: u64 = 3,
     pub enable_datagrams: bool = false,
     pub max_datagram_frame_size: u64 = 65_536,
     /// How much may wait to be sent, and to be read. Each datagram counts as its length and 64 bytes.
@@ -53,6 +69,9 @@ pub struct TransportConfig {
     pub keep_alive_ms: u64 = 0,
     pub handshake_timeout_ms: u64 = 10_000,
     pub congestion_control: CongestionControl = .Cubic,
+    /// The most that the whole connection sends, over all paths, in bytes a second. Packets that only acknowledge are not counted
+    /// and do not wait, and those that ask after a timeout do not wait either. 0: as much as the line takes. Else from 1,200.
+    pub max_send_rate: u64 = 0,
     pub grease_quic_bit: bool = true,
     /// Streams of the same priority take turns. If not, each is sent as a whole, the one opened first before the others.
     /// `Connection.set_stream_incremental` says otherwise for one stream.

@@ -139,7 +139,7 @@ priv fn Sent.seek(mut s: Sent) {
 
 /// Gives up what RFC 9002, section 6.1, gives up now, and sets when to look again. Later packets have later times and
 /// higher numbers, so the first that is not lost ends the search.
-fn Sent.find_lost(mut s: Sent, delay: u64, now: u64, mut lost: Vec<u64>) {
+fn Sent.find_lost(mut s: Sent, packets: u64, delay: u64, now: u64, mut lost: Vec<u64>) {
     s.loss_at = NEVER
     if s.largest_acked == NEVER { return }
     loop {
@@ -147,7 +147,7 @@ fn Sent.find_lost(mut s: Sent, delay: u64, now: u64, mut lost: Vec<u64>) {
         if s.oldest >= s.next || s.oldest > s.largest_acked { return }
         let i = s.at(s.oldest)
         let due = std.u64.saturating_add(s.slots[i].time, delay)
-        if s.largest_acked - s.oldest < PACKET_THRESHOLD && due > now {
+        if s.largest_acked - s.oldest < packets && due > now {
             s.loss_at = due
             return
         }

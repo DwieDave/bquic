@@ -45,12 +45,18 @@ priv const POOR: u64 = 0x3e76
 pub const PATH_NOT_WANTED: u64 = 0x3e
 
 fn new_net(role: bquic.wire.Role, config: TransportConfig, now: u64) -> bquic.recovery.Path needs { bquic.native.Native } {
+    let most = if !config.packet_size_search { config.initial_packet_size } else if config.packet_size_most > 0 { config.packet_size_most } else { config.max_udp_payload_size }
     bquic.recovery.Path.new(bquic.recovery.Config {
         client: role is .Client
-        congestion: if config.congestion_control is .Bbr { .Bbr } else { .Cubic }
+        congestion: match config.congestion_control { .Bbr => .Bbr, .Cubic => .Cubic, .Reno => .Reno }
         packet: std.num.min(config.initial_packet_size, JUMBO)
-        packet_most: std.num.min(if config.packet_size_search { config.max_udp_payload_size } else { config.initial_packet_size }, JUMBO)
+        packet_most: std.num.min(most, JUMBO)
+        search: bquic.recovery.Search {
+            least: std.num.min(config.packet_size_least, JUMBO), step: config.packet_size_step
+            again: std.u64.saturating_mul(config.packet_size_again_ms, MS), after_black_hole: std.u64.saturating_mul(config.packet_size_black_hole_ms, MS)
+        }
         rtt: config.initial_rtt_ms * MS
+        loss_packets: config.loss_packets, loss_time: config.loss_round_trips, persistent: config.persistent_timeouts
         seed: std.bytes.load_u64_le(random16(), 0)
     }, now)
 }
@@ -578,7 +584,7 @@ pub struct PathStats {
     pub length_probes_lost: u64,
     /// How many times long packets stopped arriving, so that shorter ones were sent.
     pub black_holes: u64,
-    /// What the line delivers, in bytes a second, by BBR's measure. None with CUBIC, which measures no rate, and before BBR has
+    /// What the line delivers, in bytes a second, by BBR's measure. None with CUBIC and Reno, which measure no rate, and before BBR has
     /// measured any.
     pub delivery_rate: Option<u64>,
     pub probe_rtts: u64,

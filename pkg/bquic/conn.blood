@@ -280,6 +280,10 @@ pub linear struct Connection {
 
     trace: Trace,
     rhythm: Rhythm,
+    /// With `max_send_rate`: when all that was sent would have left at that rate.
+    level_at: u64,
+    /// The way that sent last.
+    leveled: u64,
 
     // Buffers that are used again and again.
     /// What is in `scraps` has to go in a datagram of 1,200 bytes.
@@ -314,7 +318,16 @@ fn random_cid() -> bquic.wire.ConnectionId needs { bquic.native.Native } { bquic
 fn check_config(c: TransportConfig) fails { Error } {
     if c.max_udp_payload_size < 1_200 || c.max_udp_payload_size > 65_527 { fail .InvalidConfig { detail: "max_udp_payload_size has to be from 1200 to 65527" } }
     if c.initial_packet_size < 1_200 || c.initial_packet_size > c.max_udp_payload_size { fail .InvalidConfig { detail: "initial_packet_size has to be from 1200 to max_udp_payload_size" } }
+    if c.packet_size_least < 1_200 || c.packet_size_least > c.initial_packet_size { fail .InvalidConfig { detail: "packet_size_least has to be from 1200 to initial_packet_size" } }
+    if c.packet_size_most != 0 && (c.packet_size_most < c.initial_packet_size || c.packet_size_most > 65_527) { fail .InvalidConfig { detail: "packet_size_most has to be 0, or from initial_packet_size to 65527" } }
+    if c.packet_size_step < 2 || c.packet_size_again_ms < 1_000 || c.packet_size_black_hole_ms < 1_000 {
+        fail .InvalidConfig { detail: "packet_size_step has to be at least 2, packet_size_again_ms and packet_size_black_hole_ms at least 1000" }
+    }
     if c.handshake_buffer < 4_096 || c.handshake_buffer > 16_777_216 { fail .InvalidConfig { detail: "handshake_buffer has to be from 4096 to 16777216" } }
+    if c.loss_packets < 3 || !(c.loss_round_trips >= 1.0 && c.loss_round_trips <= 100.0) || c.persistent_timeouts == 0 {
+        fail .InvalidConfig { detail: "loss_packets has to be at least 3, loss_round_trips from 1 to 100, persistent_timeouts at least 1" }
+    }
+    if c.max_send_rate > 0 && c.max_send_rate < 1_200 { fail .InvalidConfig { detail: "max_send_rate has to be 0 or at least 1200" } }
     if c.initial_rtt_ms == 0 || c.initial_rtt_ms > 60_000 { fail .InvalidConfig { detail: "initial_rtt_ms has to be from 1 to 60000" } }
     let most = bquic.wire.MAX_VARINT
     if c.initial_max_data > most || c.initial_max_stream_data_bidi_local > most || c.initial_max_stream_data_bidi_remote > most || c.initial_max_stream_data_uni > most
@@ -386,7 +399,7 @@ priv fn begin(
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false, datagrams_out_cost: 0, datagrams_in_cost: 0, datagrams_full: false
         heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
         spins: config.allow_spin && random16()[0] & 7 != 0, udp_recv: 0, udp_bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, pkt_gone: 0, bytes_gone: 0
-        trace: Trace.begun(config, role, params_of(config, me.cid), dcid, first_dcid, local, remote, now), rhythm: Rhythm {}
+        trace: Trace.begun(config, role, params_of(config, me.cid), dcid, first_dcid, local, remote, now), rhythm: Rhythm {}, level_at: 0, leveled: 0
         wide: false, plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), scraps: move scraps, notes: move notes
         news: bquic.recovery.News {}, items: [], nums: [], ranges: []
     }

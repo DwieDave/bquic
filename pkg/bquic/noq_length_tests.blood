@@ -14,7 +14,7 @@ priv fn on_line(config: TransportConfig, line: Line) -> Pair needs { bquic.nativ
 /// noq: congestion, congested_tail_loss, full_initial_window.
 test "the window is filled and never passed, and is there again after the answers or after all of it got lost" {
     provide { bquic.native.Native } {
-        for how in [CongestionControl.Cubic, CongestionControl.Bbr] {
+        for how in [CongestionControl.Cubic, CongestionControl.Bbr, CongestionControl.Reno] {
             for lost in [false, true] {
                 let p = on_line(TransportConfig { congestion_control: how }, Line { delay: 100 * MS, ..Line {} })?
                 defer p.part()
@@ -224,7 +224,7 @@ test "when the server's first answer gets lost both ask again, in datagrams of 1
 /// Nothing of a full stream stands between a key and the line: not the window, not the pacer, not the stream's own bytes.
 test "a key pressed beside a full stream leaves at once" {
     provide { bquic.native.Native } {
-        for how in [CongestionControl.Cubic, CongestionControl.Bbr] {
+        for how in [CongestionControl.Cubic, CongestionControl.Bbr, CongestionControl.Reno] {
             let p = on_line(TransportConfig { congestion_control: how }, Line { loses: 1, ..Line {} })?
             defer p.part()
             let (bulk, much, got) = (p.ends[0].open_bidi_stream()?, std.bytes.Bytes.zeroed(65_536), std.bytes.Bytes.new())

@@ -2,6 +2,8 @@ namespace bquic.recovery
 
 const CUBIC_C: f64 = 0.4
 const CUBIC_BETA: f64 = 0.7
+/// RFC 9002, section B.1.
+const RENO_BETA: f64 = 0.5
 /// 3 (1 - beta) / (1 + beta)
 const CUBIC_ALPHA: f64 = 0.529_411_764_705_882_4
 
@@ -45,11 +47,13 @@ priv fn Rise.on_ack(mut r: Rise, a: Ack) -> bool {
     false
 }
 
-struct Cubic { priv now: Curve, priv undo: Curve, priv last_ack: u64, priv rise: Rise }
+/// `plain`: Reno as RFC 9002, section 7, has it. That is the same without the curve: a packet more in each round trip, and half
+/// of it after a loss.
+struct Cubic { priv plain: bool, priv now: Curve, priv undo: Curve, priv last_ack: u64, priv rise: Rise }
 
-fn Cubic.new(window: u64) -> Cubic {
+fn Cubic.new(plain: bool, window: u64) -> Cubic {
     let c = Curve { window: window.to_f64() }
-    Cubic { now: c, undo: c, last_ack: 0, rise: Rise {} }
+    Cubic { plain, now: c, undo: c, last_ack: 0, rise: Rise {} }
 }
 
 fn Cubic.window(c: Cubic) -> u64 { c.now.window.to_u64() }
@@ -78,8 +82,12 @@ fn Cubic.on_ack(mut c: Cubic, a: Ack) {
         c.now.window = c.now.window + if c.rise.gentle > 0 { bytes / GENTLE_PART } else { bytes }
         return
     }
-    let t = std.u64.saturating_sub(now, c.now.from).to_f64() / 1.0e9
     let window = c.now.window
+    if c.plain {
+        c.now.window = window + one * bytes / window
+        return
+    }
+    let t = std.u64.saturating_sub(now, c.now.from).to_f64() / 1.0e9
     let alpha = if c.now.reno >= c.now.prior { 1.0 } else { CUBIC_ALPHA }
     c.now.reno = c.now.reno + alpha * one * bytes / window
     let at = c.now.curve(t, one)
@@ -102,7 +110,7 @@ fn Cubic.on_congestion(mut c: Cubic, packet: u64, now: u64) {
     let (window, one) = (c.now.window, packet.to_f64())
     // Fast convergence (section 4.7).
     let most = if window < c.now.most { window * (1.0 + CUBIC_BETA) / 2.0 } else { window }
-    let less = std.f64.max(window * CUBIC_BETA, 2.0 * one)
+    let less = std.f64.max(window * if c.plain { RENO_BETA } else { CUBIC_BETA }, 2.0 * one)
     let k = std.f64.cbrt(std.f64.max(most - less, 0.0) / one / CUBIC_C)
     c.now = Curve { window: less, threshold: less, most, reno: less, k, prior: window, from: now }
 }

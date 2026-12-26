@@ -3,8 +3,10 @@ namespace bquic.recovery
 priv fn data(pn: u64) -> Packet { Packet { pn, bytes: 1_200, eliciting: true, in_flight: true } }
 
 /// A path past its handshake, with a round trip of `rtt` measured.
-priv fn ready(congestion: Congestion, rtt: u64) -> Path fails { Violation } {
-    let (p, news) = (Path.new(Config { client: true, congestion, seed: 7 }, 0), News {})
+priv fn ready(congestion: Congestion, rtt: u64) -> Path fails { Violation } { ready_with(Config { client: true, congestion, seed: 7 }, rtt)? }
+
+priv fn ready_with(move config: Config, rtt: u64) -> Path fails { Violation } {
+    let (p, news) = (Path.new(move config, 0), News {})
     p.on_sent(.Initial, data(0), 0)
     p.on_ack(.Initial, [Range { first: 0, last: 0 }], 0, .None, rtt, mut news)?
     p.discard(.Initial, rtt)
@@ -32,6 +34,24 @@ test "three packets later or 9/8 of a round trip later is lost" {
     p.on_ack(.App, [Range { first: 0, last: 4 }], 0, .None, 22 * MS, mut news)?
     assert news.acked.len() == 4
     assert p.stats().in_flight == 0 && p.timer() == NEVER
+}
+
+test "whoever wants it waits longer until a packet counts as lost" {
+    let (p, news) = (ready_with(Config { client: true, seed: 7, loss_packets: 5, loss_time: 2.0 }, 10 * MS)?, News {})
+    for pn in 0..7u64 { p.on_sent(.App, data(pn), 10 * MS) }
+    p.on_ack(.App, [Range { first: 4, last: 4 }], 0, .None, 20 * MS, mut news)?
+    assert news.lost.is_empty() && p.timer() == 30 * MS
+    p.on_ack(.App, [Range { first: 4, last: 5 }], 0, .None, 20 * MS, mut news)?
+    assert news.lost.view_of() == [0u64] && !p.was_late(.App, 0) && p.was_late(.App, 1)
+    p.on_timer(30 * MS, mut news)
+    assert news.lost.view_of() == [1u64, 2, 3]
+    // The largest numbers do no harm: then only time counts.
+    let q = ready_with(Config { client: true, seed: 7, loss_packets: NEVER, loss_time: 100.0, persistent: NEVER }, 10 * MS)?
+    for pn in 0..99u64 { q.on_sent(.App, data(pn), 10 * MS) }
+    q.on_ack(.App, [Range { first: 98, last: 98 }], 0, .None, 20 * MS, mut news)?
+    assert news.lost.is_empty() && q.timer() == 1_010 * MS
+    q.on_timer(1_010 * MS, mut news)
+    assert news.lost.len() == 98 && !news.persistent && q.was_late(.App, 0)
 }
 
 test "the probe timeout doubles, and an answer ends that" {
@@ -113,6 +133,11 @@ test "nothing for three timeouts and then an answer is persistent congestion" {
         p.on_ack(.App, [Range { first: 8, last: 8 }], 0, .None, 341 * MS, mut news)?
         assert news.lost.len() == 8 && news.persistent
         assert p.stats().window <= 5 * 1_200
+        // Not for whoever wants more timeouts for that.
+        let q = ready_with(Config { client: true, congestion: how, seed: 7, persistent: 20 }, 10 * MS)?
+        for pn in 0..9u64 { q.on_sent(.App, data(pn), 11 * MS + pn * 40 * MS) }
+        q.on_ack(.App, [Range { first: 8, last: 8 }], 0, .None, 341 * MS, mut news)?
+        assert news.lost.len() == 8 && !news.persistent
     }
 }
 
@@ -134,8 +159,8 @@ test "marks: used while the peer counts them, given up when it does not" {
 }
 
 /// Searches with a line that carries `carries`; gives the size found and the probes it took.
-priv fn search(carries: u64, most: u64) -> (u64, u64) fails { Violation } {
-    let (p, news) = (Path.new(Config { client: false, packet_most: most, seed: 1 }, 0), News {})
+priv fn search(carries: u64, most: u64, step: u64 = 20) -> (u64, u64) fails { Violation } {
+    let (p, news) = (Path.new(Config { client: false, packet_most: most, seed: 1, search: Search { step } }, 0), News {})
     p.confirmed()
     let (now, pn, probes, failed) = (0u64, 0u64, 0u64, 0u64)
     while p.packet_probe(now) is .Some(bytes) {
@@ -160,6 +185,43 @@ test "the search finds what a path carries, and its losses are no congestion" {
     assert size == 1_452 && probes == 4
     let (narrow, _) = search(1_380, 1_452)?
     assert narrow > 1_360 && narrow <= 1_380
+    // To the byte, for whoever wants it so.
+    for carries in 1_200..1_260u64 { assert search(carries, 1_452, 2)?.0 >= carries - 1 && search(carries, 1_452, 2)?.0 <= carries }
+}
+
+test "the search begins again when it is told to, and never goes below what a path is known to carry" {
+    let how = Search { least: 1_300, step: 20, again: 5_000 * MS, after_black_hole: 2_000 * MS }
+    let (p, news, now) = (Path.new(Config { client: false, packet: 1_400, packet_most: 1_452, seed: 1, search: how }, 0), News {}, 0u64)
+    p.confirmed()
+    // Nothing longer than 1,400 arrives.
+    let pn: u64 = 0
+    while p.packet_probe(now) is .Some(bytes) {
+        p.on_sent(.App, Packet { pn, bytes, eliciting: true, in_flight: true, mtu_probe: true }, now)
+        for k in 1..4u64 { p.on_sent(.App, data(pn + k), now) }
+        now += 10 * MS
+        p.on_ack(.App, [Range { first: pn + 1, last: pn + 3 }], 0, .None, now, mut news)?
+        pn += 4
+    }
+    assert p.packet_size() == 1_400 && p.packet_probe(now + 4_900 * MS) == .None && p.packet_probe(now + 5_000 * MS) == .Some(1_452)
+    // Then nothing arrives.
+    p.on_sent(.App, Packet { pn, bytes: 1_400, eliciting: true, in_flight: true }, now)
+    for _ in 0..3u64 {
+        now = p.timer()
+        p.on_timer(now, mut news)
+    }
+    assert p.packet_size() == 1_300 && p.stats().black_holes == 1
+    // No search while nobody answers.
+    p.on_sent(.App, data(pn + 1), now)
+    p.on_ack(.App, [Range { first: pn + 1, last: pn + 1 }], 0, .None, now + MS, mut news)?
+    assert p.packet_probe(now + 1_900 * MS) == .None && p.packet_probe(now + 2_000 * MS) == .Some(1_452)
+    // Such a one says nothing about long ones, a move changes nothing, and the peer has the last word.
+    p.on_sent(.App, Packet { pn: pn + 2, bytes: 1_300, eliciting: true, in_flight: true }, now)
+    for _ in 0..3u64 { p.on_timer(p.timer(), mut news) }
+    assert p.packet_size() == 1_300 && p.stats().black_holes == 1
+    p.moved(now)
+    assert p.packet_size() == 1_400
+    p.peer_max_payload(1_250)
+    assert p.packet_size() == 1_250
 }
 
 test "when long packets stop arriving, short ones are sent" {

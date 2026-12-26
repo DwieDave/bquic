@@ -51,7 +51,6 @@ To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and
 | `ClientConfig.ca_file` | there | none: read the file into `ca_pem` | It would need `.Fs` |
 | `ClientConfig.alpn`, `ServerConfig.alpn` | `["h3"]` unless set | has to be named | bquic knows no application |
 | Text in `TlsError` for a wrong raw key | `TLS 1.3 handshake or verification failed` | `the peer holds another key` | It says what is wrong. Compare the kind, not the text |
-| `CongestionControl.Reno` | there | none | CUBIC is no slower than it (RFC 9438, 4.3), and biroh does not offer it |
 | Congestion control unless set | `.Cubic` | `.Cubic` | No difference. biroh sets `Config.congestion` itself |
 | BBR's measuring of the line, every ten seconds | halves its window each time | not while the round trip stays the shortest it has seen | Nothing new would be learned. A key pressed beside a stream does not wait for it |
 | `ConnStats` | | also `probe_rtts`, `udp_recv`, `udp_bytes_recv`, `frames_sent`, `frames_recv` | The frames by kind (`FrameStats`), as noq counts them; `PathStats` has them for one path. What was lost is of all paths, those that are over too |
@@ -160,6 +159,14 @@ When the peer says goodbye, one `write_packet` more has something to send: the a
 **Send one burst, then read.** `write_burst` gives up to 64 packets and says whether there are more. Whoever asks until nothing is left sends a whole window, a thousand packets or so, before it looks at what came, and a key press or its echo waits that long. So: one `write_burst`, read what is there, then the next, without a wait in between when there was more.
 
 New, for settings: `TransportConfig.initial_rtt_ms`, `.initial_packet_size`, `.packet_size_search`, `.send_window` (all streams together), `.datagram_send_buffer` and `.datagram_receive_buffer` (bytes, each datagram counts 64 more than it is long). While connected: `Connection.set_max_streams(uni, n)`, `.set_receive_window(n)`, `.set_send_window(n)`; a limit that the peer was told is never taken back. `Connection.send_datagram(data, drop_oldest)`: without the second it fails with `WouldBlock` when full, and `Event.DatagramWritable` says when there is room. `TransportConfig.allow_spin` (the spin bit; off, where noq has it on), `.pad_packets` (each packet with more than an ACK as long as the path takes) and `.handshake_buffer`.
+
+New, for losses: `TransportConfig.loss_packets` (3) and `.loss_round_trips` (1.125) say when a packet counts as lost: when one so many later has arrived, or after so many round trips. `.persistent_timeouts` (3) says after how many timeouts without an answer sending begins anew. Below 3, below 1 or above 100, and 0 are `InvalidConfig`.
+
+New, for the length search: `TransportConfig.packet_size_most` (0: up to `max_udp_payload_size`), `.packet_size_least` (1,200: what every path here is known to carry, and never doubted), `.packet_size_step` (20: how close is close enough), `.packet_size_again_ms` and `.packet_size_black_hole_ms` (600,000 each; noq waits 60,000 after long packets stopped arriving). A least length that a path does not carry ends the connection there: nothing shorter is tried.
+
+New, for a top rate: `TransportConfig.max_send_rate`, bytes a second for the whole connection, over all paths together (0: none, else from 1,200). noq's `max_outgoing_bytes_per_second` holds for each path by itself. Packets that only acknowledge neither count nor wait, those after a timeout count and do not wait, and a small packet still goes before bulk. Paths that have something to send take turns.
+
+`CongestionControl.Reno` is there for whoever wants the plain one of RFC 9002, section 7. It ends its first slow start as CUBIC does (RFC 9406). CUBIC is no slower (RFC 9438, 4.3).
 
 New, to look at a connection: `Connection.path_stats(id)`. New, for the application's own keys: `Connection.export_keying_material(label, context, len)`.
 

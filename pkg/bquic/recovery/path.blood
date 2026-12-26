@@ -13,9 +13,8 @@ fn Space.index(s: Space) -> u64 {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Congestion { Bbr, Cubic }
+pub enum Congestion { Bbr, Cubic, Reno }
 
-@derive(Copy)
 pub struct Config {
     /// Whether this end began the connection: a client has to keep the server from waiting for ever.
     pub client: bool
@@ -23,8 +22,14 @@ pub struct Config {
     /// How long packets are at first, and at most once longer ones were seen to arrive.
     pub packet: u64 = LEAST_PACKET
     pub packet_most: u64 = 1_452
+    pub search: Search = Search {}
     /// The round trip until one is measured.
     pub rtt: u64 = INITIAL_RTT
+    /// When a packet counts as lost: when one so many later was acknowledged, or after so many round trips (RFC 9002, section 6.1).
+    pub loss_packets: u64 = PACKET_THRESHOLD
+    pub loss_time: f64 = TIME_THRESHOLD
+    /// After so many timeouts without an answer in between the window begins anew (section 7.6).
+    pub persistent: u64 = PERSISTENT_PTOS
     /// Any number that other connections do not share.
     pub seed: u64
 }
@@ -94,7 +99,7 @@ pub struct Stats {
     pub length_probes_lost: u64
     /// How many times long packets stopped arriving.
     pub black_holes: u64
-    /// What the line delivers, in bytes a second, as BBR measures it. None with CUBIC.
+    /// What the line delivers, in bytes a second, as BBR measures it. None with CUBIC and Reno.
     pub delivery_rate: Option<u64>
     /// How many times BBR emptied the line to see the shortest round trip.
     pub probe_rtts: u64
@@ -105,7 +110,7 @@ pub struct Stats {
 
 /// After this many round-trip timeouts in a row nothing longer than every path carries is sent.
 const PTOS_TO_SHRINK: u64 = 3
-const PERSISTENT_PTOS: u64 = 3
+pub const PERSISTENT_PTOS: u64 = 3
 /// The longest wait between two timeouts, and when the connection does not outlive a short silence. noq has the same numbers.
 priv const WAIT_MOST: u64 = 2_000 * MS
 priv const WAIT_MOST_HASTY: u64 = 1_000 * MS
@@ -169,19 +174,20 @@ priv const LEAST_URGENT: u64 = 128
 /// RFC 9002, section 7.2.
 priv fn first_window(packet: u64) -> u64 { std.num.min(10 * packet, std.num.max(14_720, 2 * packet)) }
 
-pub fn Path.new(config: Config, now: u64) -> Path {
-    let packet = std.num.max(config.packet, LEAST_PACKET)
+pub fn Path.new(move config: Config, now: u64) -> Path {
+    let packet = std.num.max(config.packet, config.search.least)
+    let plain = config.congestion is .Reno
     let window = first_window(packet)
     Path {
-        config: config
+        config: move config
         spaces: [Sent.new(), Sent.new(), Sent.new()]
         validated: !config.client
         waiting_from: now
         rtt: Rtt.new(config.rtt)
         bbr: Bbr.new(window, config.seed, now)
-        cubic: Cubic.new(window)
+        cubic: Cubic.new(plain, window)
         orders: Orders { window, rate: first_rate(window, MS), quantum: window }
-        mtu: Mtu.new(packet, config.packet_most)
+        mtu: Mtu.new(config.search, packet, config.packet_most)
     }
 }
 
@@ -304,7 +310,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
             if p.recovering { recovered = true }
         }
         if s.mtu_probe { p.mtu.on_probe_acked(bytes) }
-        if s.bytes > LEAST_PACKET { p.mtu.suspect = 0 }
+        if s.bytes.to_u64() > p.mtu.how.least { p.mtu.suspect = 0 }
         if !a.has || s.time > best_time || (s.time == best_time && pn > best) {
             a.has = true
             best = pn
@@ -347,7 +353,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
         a.recovering = p.recovering
         match p.config.congestion {
             .Bbr => p.bbr.on_marked(a, p.orders),
-            .Cubic => {
+            _ => {
                 if best_time > p.recovery_from { p.cubic.on_congestion(a.packet, now) }
             },
         }
@@ -357,7 +363,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
         p.taken_back += 1
         match p.config.congestion {
             .Bbr => p.bbr.on_spurious(a, mut p.orders),
-            .Cubic => p.cubic.on_spurious(),
+            _ => p.cubic.on_spurious(),
         }
     } else if recovered && news.lost.is_empty() {
         p.recovering = false
@@ -370,7 +376,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
         p.ptos = 0
     }
     p.waiting_from = now
-    p.spaces[i].trim(p.rtt.loss_delay() + p.pto(), now)
+    p.spaces[i].trim(p.rtt.loss_delay(p.config.loss_time) + p.pto(), now)
 }
 
 priv fn Path.start_recovery(mut p: Path, now: u64) {
@@ -388,7 +394,7 @@ priv fn Path.steer(mut p: Path, a: Ack) {
             // As the sampler's own mark: until what is under way now has been delivered.
             if p.bbr.wants_app_limited() { p.app_limited = std.num.max(p.delivered + p.in_flight, 1) }
         },
-        .Cubic => {
+        _ => {
             p.cubic.on_ack(a)
             p.follow_cubic(a.packet)
         },
@@ -408,10 +414,10 @@ priv fn Path.follow_cubic(mut p: Path, packet: u64) {
 
 /// Finds what is lost in space `i` and tells everyone.
 priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
-    p.spaces[i].find_lost(p.rtt.loss_delay(), now, mut news.lost)
+    p.spaces[i].find_lost(p.config.loss_packets, p.rtt.loss_delay(p.config.loss_time), now, mut news.lost)
     if news.lost.is_empty() { return }
     let (long, first, answered) = (false, NEVER, p.recovering)
-    let (last_pn, limit) = (0u64, PERSISTENT_PTOS * p.pto())
+    let (last_pn, limit) = (0u64, std.u64.saturating_mul(p.config.persistent, p.pto()))
     for pn in news.lost {
         let s = p.spaces[i].slots[p.spaces[i].at(pn)]
         if s.epoch != p.epoch || !s.in_flight { continue }
@@ -425,9 +431,9 @@ priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
         }
         p.lost += bytes
         p.lost_packets += 1
-        if s.bytes > LEAST_PACKET { long = true }
+        if bytes > p.mtu.how.least { long = true }
         if s.time > p.recovery_from || p.recovery_from == 0 {
-            if p.config.congestion is .Cubic { p.cubic.on_congestion(p.mtu.size, now) }
+            if !(p.config.congestion is .Bbr) { p.cubic.on_congestion(p.mtu.size, now) }
             p.start_recovery(now)
         }
         p.episode += 1
@@ -445,13 +451,13 @@ priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
     if news.persistent {
         match p.config.congestion {
             .Bbr => p.bbr.on_persistent(p.plain(now), mut p.orders),
-            .Cubic => p.cubic.on_persistent(p.mtu.size),
+            _ => p.cubic.on_persistent(p.mtu.size),
         }
         p.recovery_from = 0
         p.recovering = false
     }
-    if p.config.congestion is .Cubic { p.follow_cubic(p.mtu.size) }
-    if long && p.mtu.size > LEAST_PACKET {
+    if !(p.config.congestion is .Bbr) { p.follow_cubic(p.mtu.size) }
+    if long && p.mtu.size > p.mtu.how.least {
         p.mtu.suspect += 1
         if p.mtu.suspect >= MTU_SUSPECTS { p.on_black_hole(now) }
     }
@@ -534,7 +540,7 @@ priv fn Path.next_probe(p: Path) -> Due {
 }
 
 priv fn Path.long_out(p: Path) -> bool {
-    for i in 0..3u64 { if p.spaces[i].any_longer(LEAST_PACKET, p.epoch) { return true } }
+    for i in 0..3u64 { if p.spaces[i].any_longer(p.mtu.how.least, p.epoch) { return true } }
     false
 }
 
@@ -562,7 +568,7 @@ pub fn Path.on_timer(mut p: Path, now: u64, mut news: News) {
     p.waiting_from = now
     if p.ptos >= PTOS_TO_SHRINK {
         // Only an unanswered long packet says something about long ones. It may have left after the third timeout.
-        if p.mtu.size > LEAST_PACKET && p.long_out() { p.on_black_hole(now) }
+        if p.mtu.size > p.mtu.how.least && p.long_out() { p.on_black_hole(now) }
         // Nothing marked has arrived yet: maybe because it was marked.
         if p.marking is .Testing { p.marking = .Failed }
     }
@@ -627,7 +633,7 @@ pub fn Path.wake(mut p: Path, now: u64) {
 
 /// The path leads another way now. Packet numbers go on; everything measured starts anew.
 pub fn Path.moved(mut p: Path, now: u64) {
-    let packet = std.num.min(std.num.max(p.config.packet, LEAST_PACKET), p.mtu.most)
+    let packet = std.num.min(std.num.max(p.config.packet, p.mtu.how.least), p.mtu.most)
     let window = first_window(packet)
     p.epoch = p.epoch.wrapping_add(1)
     p.in_flight = 0
@@ -640,11 +646,11 @@ pub fn Path.moved(mut p: Path, now: u64) {
     p.recovery_from = 0
     p.episode = 0
     p.bbr = Bbr.new(window, p.config.seed ^ now, now)
-    p.cubic = Cubic.new(window)
+    p.cubic = Cubic.new(p.config.congestion is .Reno, window)
     p.orders = Orders { window, rate: first_rate(window, MS), quantum: window }
     p.pace_at = 0
     p.held = false
-    p.mtu = Mtu.new(packet, p.mtu.most)
+    p.mtu = Mtu.new(p.mtu.how, packet, p.mtu.most)
     // Counts go on over all ways, so what the old one did to the marks would be held against the new one.
     p.marking = .Failed
 }
@@ -652,7 +658,7 @@ pub fn Path.moved(mut p: Path, now: u64) {
 /// Whether a packet given up now was so for the time it took, and not only for later ones that arrived.
 pub fn Path.was_late(p: Path, space: Space, pn: u64) -> bool {
     let i = space.index()
-    p.spaces[i].largest_acked == NEVER || p.spaces[i].largest_acked < pn + PACKET_THRESHOLD
+    p.spaces[i].largest_acked == NEVER || p.spaces[i].largest_acked < std.u64.saturating_add(pn, p.config.loss_packets)
 }
 
 /// Three probe timeouts in a row went by, and since then nothing that we sent here was acknowledged.
@@ -671,12 +677,7 @@ pub fn Path.packet_probe(p: Path, now: u64) -> Option<u64> {
 }
 
 /// The peer's max_udp_payload_size.
-pub fn Path.peer_max_payload(mut p: Path, bytes: u64) {
-    let most = std.num.max(bytes, LEAST_PACKET)
-    p.mtu.most = std.num.min(p.mtu.most, most)
-    p.mtu.high = std.num.min(p.mtu.high, most)
-    p.mtu.size = std.num.min(p.mtu.size, most)
-}
+pub fn Path.peer_max_payload(mut p: Path, bytes: u64) { p.mtu.hold(std.num.max(bytes, LEAST_PACKET)) }
 
 /// What to mark packets with.
 pub fn Path.ecn(p: Path) -> Ecn { if p.marking is .Failed { .NotEct } else { .Ect0 } }

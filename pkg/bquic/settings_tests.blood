@@ -81,3 +81,132 @@ test "with padding all arrives over a bad line too" {
         for bad in [4_095u64, 16_777_217] { assert (try check_config(TransportConfig { handshake_buffer: bad })).is_err() }
     }
 }
+
+/// Whether a connection can begin with `config`.
+priv fn takes(config: TransportConfig) -> bool needs { bquic.native.Native } fails { Error } {
+    let p = pair_up(config, Line {}, 1, "echo", "echo") catch { Error.InvalidConfig { .. } => return false, _ => ? }
+    p.part()
+    true
+}
+
+test "thresholds for losses that break a connection are refused, others reach every path" {
+    provide { bquic.native.Native } {
+        for bad in [
+            TransportConfig { loss_packets: 2 }, TransportConfig { loss_round_trips: 0.99 }, TransportConfig { loss_round_trips: 101.0 }
+            TransportConfig { loss_round_trips: std.f64.NAN }, TransportConfig { persistent_timeouts: 0 }
+        ] { assert !takes(bad)? }
+        assert takes(TransportConfig { loss_packets: std.u64.MAX, loss_round_trips: 1.0, persistent_timeouts: std.u64.MAX })?
+        // A line that mixes packets up and loses none.
+        let lost: Vec<u64> = []
+        for config in [TransportConfig {}, TransportConfig { loss_packets: 1_000, loss_round_trips: 3.0 }] {
+            let p = pair_up(config, Line { shuffles: 100 }, 3, "echo", "echo")?
+            defer p.part()
+            p.shake_hands()?
+            let id = p.ends[0].open_uni_stream()?
+            let (block, sent, got) = (std.bytes.Bytes.zeroed(300_000), 0u64, std.bytes.Bytes.new())
+            while got.len() < 300_000 && p.now < 60_000 * MS {
+                if sent < 300_000 { sent += p.ends[0].stream_write(id, block.view_of()[sent..300_000], true) catch { Error.WouldBlock => 0, _ => ? } }
+                let _ = p.step()?
+                let _ = try p.ends[1].stream_read(id, mut got, 300_000)
+            }
+            assert got.len() == 300_000
+            lost.push(p.ends[0].stats().pkt_lost)
+        }
+        assert lost[0] > 0 && lost[1] == 0
+    }
+}
+
+test "settings for the length search that break a connection are refused, others reach every path" {
+    provide { bquic.native.Native } {
+        for bad in [
+            TransportConfig { packet_size_least: 1_199 }, TransportConfig { packet_size_least: 1_201 }, TransportConfig { initial_packet_size: 1_300, packet_size_most: 1_299 }
+            TransportConfig { packet_size_most: 65_528 }, TransportConfig { packet_size_step: 1 }, TransportConfig { packet_size_again_ms: 999 }, TransportConfig { packet_size_black_hole_ms: 0 }
+        ] { assert !takes(bad)? }
+        // The line carries 1,400 bytes, and from the second on 1,420.
+        let config = TransportConfig {
+            initial_packet_size: 1_300, packet_size_least: 1_250, packet_size_most: 1_410, packet_size_step: 2, packet_size_again_ms: 4_000
+            packet_size_black_hole_ms: 2_000, keep_alive_ms: 100, max_paths: 4
+        }
+        let p = pair_up(config, Line { longest: 1_400 }, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        assert p.wait(3_000) == .None
+        assert p.ends[0].path_stats(0) is .Some(a) && a.packet_size >= 1_399 && a.packet_size <= 1_400
+        p.line.longest = 1_420
+        assert p.wait(5_000) == .None
+        assert p.ends[0].path_stats(0) is .Some(b) && b.packet_size == 1_410
+        // Long ones stop arriving: down to 1,250, and up again two seconds later.
+        p.line.longest = 1_260
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(20_000).view_of(), true)?
+        assert p.wait(1_500) == .None
+        assert p.ends[0].path_stats(0) is .Some(d) && d.packet_size >= 1_250 && d.packet_size <= 1_260 && d.black_holes == 1
+        p.line.longest = 1_500
+        assert p.wait(3_000) == .None
+        assert p.ends[0].path_stats(0) is .Some(e) && e.packet_size == 1_410
+        for way in p.ends[0].ways { assert way.net.packet_size() == if way.id == 0 { 1_410 } else { 1_300 } }
+    }
+}
+
+/// Sends as much as goes for `ms`, from both ends, on all paths. Gives the bytes that left end 0, by path.
+priv fn Pair.flood(mut p: Pair, ms: u64) -> Vec<u64> needs { bquic.native.Native } fails { Error } {
+    let (block, until) = (std.bytes.Bytes.zeroed(100_000), p.now + ms * MS)
+    let before = [w.bytes_sent for w in p.ends[0].ways]
+    let ids = [p.ends[0].open_uni_stream()?, p.ends[0].open_uni_stream()?]
+    for i in 0..2u64 { if p.ends[0].ways.len() > 1 && p.ends[0].ways[1].stage == .Open { p.ends[0].set_stream_affinity(ids[i], .Path(i.to_u32()))? } }
+    let got = std.bytes.Bytes.new()
+    while p.now < until {
+        for id in ids {
+            let _ = p.ends[0].stream_write(id, block.view_of(), false) catch { Error.WouldBlock => 0, _ => ? }
+            got.clear()
+            let _ = try p.ends[1].stream_read(id, mut got, 1_000_000)
+        }
+        let _ = p.step()?
+    }
+    [p.ends[0].ways[i].bytes_sent - before[i] for i in 0..before.len()]
+}
+
+test "a connection sends no more than it is told to, and nearly that, over one path or two" {
+    provide { bquic.native.Native } {
+        for bad in [1u64, 1_199] { assert !takes(TransportConfig { max_send_rate: bad })? }
+        for how in [CongestionControl.Cubic, CongestionControl.Bbr] {
+            for rate in [20_000u64, 1_000_000, 8_000_000] {
+                let p = pair_up(TransportConfig { max_send_rate: rate, congestion_control: how, max_paths: 4 }, Line {}, 1, "echo", "echo")?
+                defer p.part()
+                p.shake_hands()?
+                assert p.wait(500) == .None
+                for paths in 1..3u64 {
+                    if paths == 2 {
+                        let _ = p.ends[0].open_path(end_at(0), end_at(1), false, p.now)?
+                        assert p.wait(500) == .None
+                    }
+                    let all = p.flood(3_000)?
+                    let sum: u64 = 0
+                    for n in all { sum += n }
+                    // Three thousandths of a second and a packet more than the rate, at most.
+                    assert sum <= 3 * rate + rate * 3 / 1_000 + 1_500 && sum >= 3 * rate * 9 / 10
+                    assert paths == 1 || (all[0] > sum / 5 && all[1] > sum / 5)
+                }
+            }
+        }
+    }
+}
+
+test "a key pressed beside a stream that the top rate holds back leaves at once" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { max_send_rate: 100_000 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        let _ = p.flood(1_000)?
+        let (key, out) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.new())
+        for _ in 0..20u64 {
+            // Whatever may go now has gone.
+            while p.ends[0].write_packet(mut out, p.now)? > 0 { p.put(1, out); out.clear() }
+            let _ = p.ends[0].stream_write(key, "k", false)?
+            assert p.ends[0].write_packet(mut out, p.now)? > 0
+            p.put(1, out)
+            out.clear()
+            assert p.wait(50) == .None
+        }
+    }
+}
