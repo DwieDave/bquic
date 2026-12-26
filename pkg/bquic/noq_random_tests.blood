@@ -58,15 +58,19 @@ enum Links { Pairs, First, TwoToOne }
 priv fn spot(n: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.parse("192.0.2.$n:9") ?? end_at(n) }
 
 fn maze(links: Links, nat: bool) -> Maze needs { bquic.native.Native } fails { Error } {
-    let config = TransportConfig { max_paths: 8, path_idle_ms: 15_000, path_keep_alive_ms: 5_000, max_peer_addresses: if nat { 32 } else { 0 } }
-    let Pair { ends, ctx, .. } = pair_up(config, Line {}, 1, "echo", "echo")?
-    let own: [Vec<std.sys.SocketAddr>; 2] = [[end_at(0), spot(1), spot(2)], [end_at(1), spot(11), spot(12)]]
-    let from: [Vec<u64>; 2] = match links { .Pairs => [[0, 1, 2], [0, 1, 2]], .First => [[0, 0, 0], [0, 0, 0]], .TwoToOne => [[0, 0], [0]] }
-    let m = Maze { ends: move ends, ctx: move ctx, config, air: [[], []], now: 1_000, shown: [own[0].clone(), own[1].clone()], own: move own, from: move from, moves: 0, stood: 0, sent: 0, last: [.None, .None] }
+    let m = maze_of(TransportConfig { max_paths: 8, path_idle_ms: 15_000, path_keep_alive_ms: 5_000, max_peer_addresses: if nat { 32 } else { 0 } }, links)?
     errdefer m.part()
     m.rest(1_000)?
     assert m.ends[0].is_handshake_completed() && m.ends[1].is_handshake_completed()
     m
+}
+
+/// Before the first packet.
+fn maze_of(config: TransportConfig, links: Links) -> Maze needs { bquic.native.Native } fails { Error } {
+    let Pair { ends, ctx, .. } = pair_up(config, Line {}, 1, "echo", "echo")?
+    let own: [Vec<std.sys.SocketAddr>; 2] = [[end_at(0), spot(1), spot(2)], [end_at(1), spot(11), spot(12)]]
+    let from: [Vec<u64>; 2] = match links { .Pairs => [[0, 1, 2], [0, 1, 2]], .First => [[0, 0, 0], [0, 0, 0]], .TwoToOne => [[0, 0], [0]] }
+    Maze { ends: move ends, ctx: move ctx, config: config.clone(), air: [[], []], now: 1_000, shown: [own[0].clone(), own[1].clone()], own: move own, from: move from, moves: 0, stood: 0, sent: 0, last: [.None, .None] }
 }
 
 fn Maze.part(move m: Maze) needs { bquic.native.Native } {
