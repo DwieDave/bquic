@@ -1,0 +1,344 @@
+/// A connection that starts on one path (the relay, here v6 addresses) and moves to another (v4).
+// From blood-iroh v0.2.1 (1a8c323), vendor/quic, which has it from Blood's pkg/quic: see LICENSE.quic in pkg/bquic/native. What
+// differs, and why, is in pkg/bquic/CONTRACT.md.
+namespace bquic.from_quic
+
+@derive(Copy)
+priv struct Paths {
+    relay: bool,
+    direct: bool,
+    by_relay: u64 = 0,
+    by_direct: u64 = 0,
+    /// The longest packet each path takes, and the longest that got through on each.
+    most: u64 = 65_536,
+    relay_most: u64 = 65_536,
+    long_relay: u64 = 0,
+    long_direct: u64 = 0,
+}
+
+priv fn at(text: str) -> std.sys.SocketAddr fails { std.Malformed } { std.sys.SocketAddr.parse(text)? }
+
+/// Carries packets both ways for `ms` milliseconds of made-up time.
+priv fn carry(mut c: bquic.Connection, mut s: bquic.Connection, mut p: Paths, mut now: u64, ms: u64) needs { bquic.native.Native } fails { std.Malformed, bquic.Error } {
+    let b = bquic.Burst.new()
+    for _ in 0..ms {
+        for from_client in [true, false, true, false] {
+            let _ = if from_client { c.write_burst(mut b, now)? } else { s.write_burst(mut b, now)? }
+            for i in 0..b.len() {
+                let .Some(to) = b.addr(i) else { fail bquic.Error.InternalError { detail: "a packet without an address" } }
+                let direct = to.is_v4()
+                if direct { p.by_direct += 1 } else { p.by_relay += 1 }
+                let len = b.packet(i).len()
+                if direct && p.direct && len <= p.most || !direct && p.relay && len <= p.relay_most {
+                    if direct { p.long_direct = std.num.max(p.long_direct, len) } else { p.long_relay = std.num.max(p.long_relay, len) }
+                    let client = if direct { at("10.0.0.1:1")? } else { at("[fd00::1]:1")? }
+                    if from_client { s.read_packet(b.packet(i), at("[fd00::2]:1")?, client, now) ?? () } else { c.read_packet(b.packet(i), client, to_server(direct)?, now) ?? () }
+                }
+            }
+        }
+        now += 1_000_000
+        if c.next_expiry_ns() is .Some(t) && t <= now { c.handle_expiry(now)? }
+        if s.next_expiry_ns() is .Some(t) && t <= now { s.handle_expiry(now)? }
+    }
+}
+
+priv fn to_server(direct: bool) -> std.sys.SocketAddr fails { std.Malformed } { if direct { at("10.0.0.2:2")? } else { at("[fd00::2]:1")? } }
+
+priv fn say(mut from: bquic.Connection, mut to: bquic.Connection, id: bquic.wire.StreamId, text: str) needs { bquic.native.Native } fails { bquic.Error } {
+    let _ = from.stream_write(id, std.bytes.of_str(text), false)?
+}
+
+priv fn heard(mut c: bquic.Connection, id: bquic.wire.StreamId) -> str needs { bquic.native.Native } fails { bquic.Error, std.Malformed } {
+    let got = std.bytes.Bytes.new()
+    let _ = c.stream_read(id, mut got, 65_536)?
+    got.to_str()?
+}
+
+/// A client and a server that has its first packet.
+priv fn pair(client: bquic.ClientTlsCtx, server: bquic.ServerTlsCtx, cfg: bquic.TransportConfig, now: u64) -> (bquic.Connection, bquic.Connection) needs { bquic.native.Native } fails { std.Malformed, bquic.Error } {
+    let c = bquic.Connection.client_with_tls(client, "", cfg, at("[fd00::1]:1")?, at("[fd00::2]:1")?, now)?
+    errdefer c.destroy()
+    let first = std.bytes.Bytes.new()
+    let _ = c.write_packet(mut first, now)?
+    let s = bquic.Connection.server_with_tls(server, first.view_of(), cfg, at("[fd00::2]:1")?, at("[fd00::1]:1")?, now)?
+    errdefer s.destroy()
+    (move c, move s)
+}
+
+test "a connection moves to a direct path and back when that dies" {
+    provide { bquic.native.Native } {
+        let cfg = bquic.TransportConfig { allow_migration: true, keep_alive_ms: 5_000 }
+        let server = bquic.ServerTlsCtx.with_raw_key(raw_cfg(0x42, ""))?
+        defer server.close()
+        let client = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, ""), std.crypto.ed25519_public([0x42; 32]))?
+        defer client.close()
+        let now: u64 = 1_000_000_000
+        let (c, s) = pair(client, server, cfg, now)?
+        defer c.destroy()
+        defer s.destroy()
+        let p = Paths { relay: true, direct: false }
+        carry(mut c, mut s, mut p, mut now, 300)?
+        assert c.is_handshake_completed() && s.is_handshake_completed()
+        let id = c.open_bidi_stream()?
+        say(mut c, mut s, id, "one")?
+        carry(mut c, mut s, mut p, mut now, 100)?
+        assert heard(mut s, id)? == "one" && p.by_direct == 0
+
+        // A path that does not work leaves the connection where it is.
+        c.migrate(at("10.0.0.1:1")?, at("10.0.0.2:2")?, now)?
+        say(mut c, mut s, id, "two")?
+        carry(mut c, mut s, mut p, mut now, 3_000)?
+        assert heard(mut s, id)? == "two"
+        assert c.remote_addr() == .Some(at("[fd00::2]:1")?)
+
+        // Then it works, and both directions leave the relay.
+        p.direct = true
+        c.migrate(at("10.0.0.1:1")?, at("10.0.0.2:2")?, now)?
+        carry(mut c, mut s, mut p, mut now, 1_000)?
+        assert c.remote_addr() == .Some(at("10.0.0.2:2")?) && s.remote_addr() == .Some(at("10.0.0.1:1")?)
+        p.relay = false
+        say(mut c, mut s, id, "three")?
+        say(mut s, mut c, id, "four")?
+        carry(mut c, mut s, mut p, mut now, 100)?
+        assert heard(mut s, id)? == "three" && heard(mut c, id)? == "four"
+
+        p.relay = true
+        // It is cut with data under way, which arrives through the relay after the move back.
+        p.direct = false
+        say(mut c, mut s, id, "five")?
+        say(mut s, mut c, id, "six")?
+        carry(mut c, mut s, mut p, mut now, 2_000)?
+        assert heard(mut s, id)? == "" && heard(mut c, id)? == ""
+        c.migrate(at("[fd00::1]:1")?, at("[fd00::2]:1")?, now)?
+        carry(mut c, mut s, mut p, mut now, 3_000)?
+        assert heard(mut s, id)? == "five" && heard(mut c, id)? == "six"
+        assert c.remote_addr() == .Some(at("[fd00::2]:1")?) && s.remote_addr() == .Some(at("[fd00::1]:1")?)
+    }
+}
+
+/// Sends `n` bytes and answers how many of them arrived.
+priv fn bulk(mut from: bquic.Connection, mut to: bquic.Connection, id: bquic.wire.StreamId, n: u64, mut p: Paths, mut now: u64, client: bool) -> u64 needs { bquic.native.Native } fails { std.Malformed, bquic.Error } {
+    let (left, got) = (std.bytes.Bytes.zeroed(n), std.bytes.Bytes.new())
+    let sent: u64 = 0
+    for _ in 0..200 {
+        if sent < n { sent += from.stream_write(id, left.view_of()[sent..n], false)? }
+        if client { carry(mut from, mut to, mut p, mut now, 5)? } else { carry(mut to, mut from, mut p, mut now, 5)? }
+        let _ = to.stream_read(id, mut got, 1_000_000)?
+        if got.len() == n { break }
+    }
+    got.len()
+}
+
+test "packets are as long as the path takes, also after a move to one that takes less" {
+    provide { bquic.native.Native } {
+        let cfg = bquic.TransportConfig { allow_migration: true, keep_alive_ms: 5_000, max_udp_payload_size: bquic.JUMBO }
+        let server = bquic.ServerTlsCtx.with_raw_key(raw_cfg(0x42, ""))?
+        defer server.close()
+        let client = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, ""), std.crypto.ed25519_public([0x42; 32]))?
+        defer client.close()
+        let now: u64 = 1_000_000_000
+        let (c, s) = pair(client, server, cfg, now)?
+        defer c.destroy()
+        defer s.destroy()
+        let p = Paths { relay: true, direct: true, most: 1_452 }
+        carry(mut c, mut s, mut p, mut now, 1_000)?
+        let id = c.open_bidi_stream()?
+        assert bulk(mut c, mut s, id, 300_000, mut p, mut now, true)? == 300_000 && p.long_relay == bquic.JUMBO
+
+        c.migrate(at("10.0.0.1:1")?, at("10.0.0.2:2")?, now)?
+        carry(mut c, mut s, mut p, mut now, 1_000)?
+        assert c.remote_addr() == .Some(at("10.0.0.2:2")?) && s.remote_addr() == .Some(at("10.0.0.1:1")?)
+        p.relay = false
+        assert bulk(mut c, mut s, id, 300_000, mut p, mut now, true)? == 300_000
+        assert bulk(mut s, mut c, id, 300_000, mut p, mut now, false)? == 300_000
+        assert p.long_direct == 1_452
+    }
+}
+
+test "packets that come one by one are not answered one by one" {
+    provide { bquic.native.Native } {
+        let server = bquic.ServerTlsCtx.with_raw_key(raw_cfg(0x42, ""))?
+        defer server.close()
+        let client = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, ""), std.crypto.ed25519_public([0x42; 32]))?
+        defer client.close()
+        let now: u64 = 1_000_000_000
+        let (c, s) = pair(client, server, bquic.TransportConfig {}, now)?
+        defer c.destroy()
+        defer s.destroy()
+        let p = Paths { relay: true, direct: false }
+        carry(mut c, mut s, mut p, mut now, 1_000)?
+        let id = c.open_bidi_stream()?
+        let (out, back) = (bquic.Burst.new(), bquic.Burst.new())
+        // Ours answers after an eighth of a round trip at the latest, and `carry` takes no time at all. So first a line of 1 ms.
+        for _ in 0..40 {
+            let _ = c.stream_write(id, b"x", false)?
+            let _ = c.write_burst(mut out, now)?
+            now += 1_000_000
+            for i in 0..out.len() { s.read_packet(out.packet(i), at("[fd00::2]:1")?, at("[fd00::1]:1")?, now)? }
+            // Each side knows only the round trips of what it sent itself.
+            let _ = s.stream_write(id, b"y", false)?
+            let _ = s.write_burst(mut back, now)?
+            now += 1_000_000
+            for k in 0..back.len() { c.read_packet(back.packet(k), at("[fd00::1]:1")?, at("[fd00::2]:1")?, now)? }
+        }
+        let _ = c.stream_write(id, std.bytes.Bytes.zeroed(60_000), false)?
+        let (sent, answers) = (0u64, 0u64)
+        for _ in 0..20 {
+            let _ = c.write_burst(mut out, now)?
+            for i in 0..out.len() {
+                now += 1_000
+                s.read_packet(out.packet(i), at("[fd00::2]:1")?, at("[fd00::1]:1")?, now)?
+                let _ = s.write_burst(mut back, now)?
+                for k in 0..back.len() { c.read_packet(back.packet(k), at("[fd00::1]:1")?, at("[fd00::2]:1")?, now)? }
+                answers += back.len()
+            }
+            sent += out.len()
+            // The rest of an answer's time, or of the pace.
+            now += 1_000_000
+            let _ = s.write_burst(mut back, now)?
+            for k in 0..back.len() { c.read_packet(back.packet(k), at("[fd00::1]:1")?, at("[fd00::2]:1")?, now)? }
+            answers += back.len()
+        }
+        let got = std.bytes.Bytes.new()
+        let _ = s.stream_read(id, mut got, 100_000)?
+        assert got.len() == 60_040
+        assert sent > 40 && answers * 3 < sent
+    }
+}
+
+/// Ten minutes in which little happens.
+priv fn ten_minutes(mut c: bquic.Connection, mut s: bquic.Connection, mut p: Paths, mut now: u64) needs { bquic.native.Native } fails { std.Malformed, bquic.Error } {
+    for _ in 0..601 {
+        // Long enough for every answer, and keep-alives every 5.5 s fall between two of these. Otherwise one would seem
+        // to take a second there and back.
+        carry(mut c, mut s, mut p, mut now, 30)?
+        now += 970_000_000
+    }
+    // What waited for the end of that.
+    carry(mut c, mut s, mut p, mut now, 100)?
+}
+
+/// `n` bytes from `c` on `id` while somebody types on `keys`; the milliseconds until all are there, at most 20,000.
+priv fn beside_keys(mut c: bquic.Connection, mut s: bquic.Connection, id: bquic.wire.StreamId, keys: bquic.wire.StreamId, n: u64, mut p: Paths, mut now: u64) -> u64 needs { bquic.native.Native } fails { std.Malformed, bquic.Error } {
+    let (block, got, typed) = (std.bytes.Bytes.zeroed(n), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (sent, start) = (0u64, now)
+    while got.len() < n && now - start < 20_000_000_000 {
+        if sent < n { sent += c.stream_write(id, block.view_of()[sent..n], false)? }
+        say(mut c, mut s, keys, "k")?
+        carry(mut c, mut s, mut p, mut now, 20)?
+        let _ = s.stream_read(id, mut got, 1_000_000)?
+        let _ = s.stream_read(keys, mut typed, 1_000)?
+    }
+    (now - start) / 1_000_000
+}
+
+test "a path that takes only shorter packets from now on does not hold the connection up" {
+    provide { bquic.native.Native } {
+        for (before, after) in [(bquic.JUMBO, 1_452u64), (1_452, 1_252), (bquic.JUMBO, 1_252)] {
+            let cfg = bquic.TransportConfig { keep_alive_ms: 5_500, max_udp_payload_size: bquic.JUMBO }
+            let server = bquic.ServerTlsCtx.with_raw_key(raw_cfg(0x42, ""))?
+            defer server.close()
+            let client = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, ""), std.crypto.ed25519_public([0x42; 32]))?
+            defer client.close()
+            let now: u64 = 1_000_000_000
+            let (c, s) = pair(client, server, cfg, now)?
+            defer c.destroy()
+            defer s.destroy()
+            let p = Paths { relay: true, direct: false, relay_most: before }
+            carry(mut c, mut s, mut p, mut now, 2_000)?
+            let (id, keys) = (c.open_bidi_stream()?, c.open_bidi_stream()?)
+            assert beside_keys(mut c, mut s, id, keys, 300_000, mut p, mut now)? < 1_000 && p.long_relay == before
+
+            p.relay_most = after
+            assert beside_keys(mut c, mut s, id, keys, 300_000, mut p, mut now)? < 3_000
+            // It holds nothing up again.
+            p.long_relay = 0
+            assert beside_keys(mut c, mut s, id, keys, 300_000, mut p, mut now)? < 1_000 && p.long_relay == 1_200
+            // Ethernet's length is tried after ten minutes, and at most costs as much again.
+            ten_minutes(mut c, mut s, mut p, mut now)?
+            let took = beside_keys(mut c, mut s, id, keys, 300_000, mut p, mut now)?
+            assert took < if after == 1_452 { 1_000 } else { 3_000 }
+            assert p.long_relay == if after == 1_452 { 1_452 } else { 1_200 }
+
+            // Later the path takes long ones again.
+            p.relay_most = before
+            p.long_relay = 0
+            ten_minutes(mut c, mut s, mut p, mut now)?
+            ten_minutes(mut c, mut s, mut p, mut now)?
+            assert beside_keys(mut c, mut s, id, keys, 300_000, mut p, mut now)? < 1_000 && p.long_relay == before
+        }
+    }
+}
+
+test "after a second without a path packets are short, and long again ten minutes later" {
+    provide { bquic.native.Native } {
+        let server = bquic.ServerTlsCtx.with_raw_key(raw_cfg(0x42, ""))?
+        defer server.close()
+        let client = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, ""), std.crypto.ed25519_public([0x42; 32]))?
+        defer client.close()
+        let now: u64 = 1_000_000_000
+        let (c, s) = pair(client, server, bquic.TransportConfig { keep_alive_ms: 5_500 }, now)?
+        defer c.destroy()
+        defer s.destroy()
+        let p = Paths { relay: true, direct: false }
+        carry(mut c, mut s, mut p, mut now, 1_000)?
+        let (id, keys) = (c.open_bidi_stream()?, c.open_bidi_stream()?)
+        let _ = c.stream_write(id, std.bytes.Bytes.zeroed(5_000), false)?
+        p.relay = false
+        carry(mut c, mut s, mut p, mut now, 1_500)?
+        p.relay = true
+        let got = std.bytes.Bytes.new()
+        carry(mut c, mut s, mut p, mut now, 3_000)?
+        let _ = s.stream_read(id, mut got, 10_000)?
+        assert got.len() == 5_000
+        p.long_relay = 0
+        assert beside_keys(mut c, mut s, id, keys, 300_000, mut p, mut now)? < 1_000 && p.long_relay == 1_200
+        ten_minutes(mut c, mut s, mut p, mut now)?
+        assert beside_keys(mut c, mut s, id, keys, 300_000, mut p, mut now)? < 1_000 && p.long_relay == 1_452
+    }
+}
+
+test "what was lost in short packets and goes out again in long ones does not hold a stream up" {
+    provide { bquic.native.Native } {
+        // For so long the path is gone while `writes` of `size` bytes leave, then it is back and takes less. For 0 it
+        // takes less from the third packet on.
+        for (gone, writes, size) in [(100u64, 10u64, 900u64), (400, 10, 900), (900, 10, 900), (3_000, 10, 900), (100, 30, 300), (0, 1, 6_000)] {
+            let server = bquic.ServerTlsCtx.with_raw_key(raw_cfg(0x42, ""))?
+            defer server.close()
+            let client = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, ""), std.crypto.ed25519_public([0x42; 32]))?
+            defer client.close()
+            let now: u64 = 1_000_000_000
+            let (c, s) = pair(client, server, bquic.TransportConfig { keep_alive_ms: 5_500 }, now)?
+            defer c.destroy()
+            defer s.destroy()
+            let p = Paths { relay: true, direct: false }
+            carry(mut c, mut s, mut p, mut now, 2_000)?
+            let (id, keys) = (c.open_bidi_stream()?, c.open_bidi_stream()?)
+            assert beside_keys(mut c, mut s, id, keys, 300_000, mut p, mut now)? < 1_000 && p.long_relay == 1_452
+
+            p.relay = gone == 0
+            p.relay_most = 1_252
+            for _ in 0..writes {
+                let _ = c.stream_write(id, std.bytes.Bytes.zeroed(size), false)?
+                if gone == 0 {
+                    let b = bquic.Burst.new()
+                    let _ = c.write_burst(mut b, now)?
+                    assert b.len() > 3
+                    for i in 0..2 { s.read_packet(b.packet(i), at("[fd00::2]:1")?, at("[fd00::1]:1")?, now)? }
+                }
+                carry(mut c, mut s, mut p, mut now, 5)?
+            }
+            carry(mut c, mut s, mut p, mut now, gone)?
+            p.relay = true
+            // Nothing new to send, but somebody types.
+            let (got, typed, back) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), now)
+            while got.len() < writes * size && now - back < 20_000_000_000 {
+                say(mut c, mut s, keys, "k")?
+                carry(mut c, mut s, mut p, mut now, 20)?
+                let _ = s.stream_read(id, mut got, 100_000)?
+                let _ = s.stream_read(keys, mut typed, 1_000)?
+            }
+            assert got.len() == writes * size && (now - back) / 1_000_000 < 4_000
+        }
+    }
+}

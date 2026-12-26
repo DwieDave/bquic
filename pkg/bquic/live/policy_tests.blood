@@ -1,0 +1,52 @@
+/// What a `Server` and a `Client` allow: from `server_policy_tests.blood`.
+// From blood-iroh v0.2.1 (1a8c323), vendor/quic, which has it from Blood's pkg/quic: see LICENSE.quic in pkg/bquic/native. What
+// differs, and why, is in pkg/bquic/CONTRACT.md.
+namespace bquic.live
+
+test "a server takes 1024 connections if nobody says otherwise, and one at least" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let config = test_server_cfg(bquic.TransportConfig {}, ["h3"])
+        assert config.max_connections == 1_024
+        for (most, longest, good) in [(1u64, 1_200u64, true), (0, 1_200, false), (4, 1_199, false)] {
+            config.max_connections = most
+            config.transport.max_udp_payload_size = longest
+            match move (try Server.bind(std.sys.SocketAddr.localhost(0), config)) {
+                .Ok(s) => {
+                    s.close()
+                    assert good
+                },
+                .Err(e) => assert !good && e is .InvalidConfig { .. },
+            }
+        }
+    }
+}
+
+test "of too many events the oldest go" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = Server.bind(std.sys.SocketAddr.localhost(0), test_server_cfg(bquic.TransportConfig {}, ["h3"]))?
+        defer s.close()
+        for i in 0..MOST_EVENTS + 20 { s.tell(.DatagramReceived { conn_id: i }) }
+        assert s.events.len() == MOST_EVENTS
+        for want in 20..MOST_EVENTS + 20 { assert s.next_event() == .Some(.DatagramReceived { conn_id: want }) }
+        assert s.next_event() == .None
+    }
+}
+
+test "roots that are there and empty are refused" {
+    provide { bquic.native.Native } {
+        for (pem, good) in [("", false), (TEST_CA_PEM, true)] {
+            match move (try bquic.ClientTlsCtx.new(bquic.ClientConfig { alpn: ["h3"], ca_pem: .Some(bytes_from_str(pem)) })) {
+                .Ok(c) => {
+                    c.close()
+                    assert good
+                },
+                .Err(e) => assert !good && e is .InvalidConfig { .. },
+            }
+        }
+    }
+}
+
+test "a time beyond the end of time is the end of time" {
+    assert after(1_000, 5) == 5_001_000 && after(std.u64.MAX - 500_000, 1) == std.u64.MAX && after(std.u64.MAX, 0) == std.u64.MAX
+    assert after(1_000, std.u64.MAX) == std.u64.MAX && after(0, std.u64.MAX / 1_000_000 + 1) == std.u64.MAX
+}

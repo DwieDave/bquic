@@ -19,28 +19,81 @@ Names and shapes the three packages meet on. A shape may change when its owner s
 - No views in fields. A frame that carries data says where it lies in the packet, `at` and `len`.
 - A path is known by its number, `u32`. Path 0 is the one the handshake ran on. Without multipath it is the only one, and everything about it is as in RFC 9000.
 
-## What bquic offers: the functions iroh.live knows today
+## In place of quic
 
-The same names, arguments and meaning as `quic` in blood-iroh 0.1.1, so that `iroh.live` can take either. `needs { Native }` stays where TLS is touched.
+`quic` is the package in blood-iroh's `vendor/quic`, on ngtcp2. What it offers, bquic offers under the same name, with the same arguments and the same meaning, but for this table. It was compared with blood-iroh v0.2.1 (1a8c323), name by name, and by the tests named below it.
+
+To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and `bquic.live` instead of `quic`, and write each name with the package from the first rows.
+
+| Name | `quic` | bquic | Why |
+|---|---|---|---|
+| `Native` | `quic.Native` | `bquic.native.Native` | All C is in a package of its own |
+| `Client`, `Server`, `ServerEvent` | `quic` | `bquic.live` | Only they need sockets and a clock. `bquic` needs no capability |
+| `ConnectionId`, `StreamId`, `StreamDir`, `Role`, `PacketHeader`, `PacketKind`, `parse_packet_header` | `quic` | `bquic.wire` | `wire` cannot depend on `bquic`, and Blood has no second name for a type |
+| What those fail with | `quic.Error` | `bquic.wire.Error`: `Truncated`, `Malformed`, `Unsupported` | The same |
+| Capabilities | `.Clock`, `.Fs`, `.Net` | `bquic.live`: `.Clock`, `.Net`. The others none | No file is read. A workspace whose `http.tls` got `.Fs` by way of `quic` has to grant it itself |
+| `needs { Native }` | nearly every function | only where TLS or a cipher runs | A caller that names it too often is still right |
+| Length of our connection ids | 16 bytes | 8: `bquic.CID_LEN` | Eight bytes less in each packet to us. Pass `CID_LEN` to `parse_packet_header` |
+| `parse_packet_header` | reads as far as the token | also the length after it, and fails when that is wrong | One datagram can hold several packets: `end` says where this one stops |
+| `PacketHeader.token_offset` | `token_offset` | `token_at`; `pn_at` and `end` are new | The fields' names in `wire` |
+| Header of an unknown version | the kind that its bits would mean in version 1 | kind `.Unknown`, with both ids | Nobody knows the kinds of another version |
+| `encode_varint`, `decode_varint` | there | `bquic.wire.put_varint`, `take_varint` | They append and move on. `put_varint` asks for a number below 2^62 by `requires` |
+| `TransportConfig.address_discovery` | one switch: a client asks, a server tells | `take_observed` and `send_observed` | iroh's peers do either in both roles |
+| `Connection.report` | the server's application tells the client | none: `send_observed` tells by itself, also after a move | One call less to forget |
+| `Event` | 10 kinds | also `PathOpened`, `PathClosed`, `PathStatus`, `AddressAdded`, `AddressRemoved`, `ObservedAddress` | New abilities. A `match` needs an arm for them |
+| `Connection.write_packets_batch`, `PacketBatch` | there | none: `write_burst` | `write_burst` does the same, and marks for ECN |
+| `Connection.max_datagram_size` | the longest frame | the longest message: what `send_datagram` takes | The frame's head differs in length, and the caller has only the message |
+| `Connection.read_packet` when the connection is over | fails with `.Closed` | does nothing | A late packet is no error. `close_info` tells the reason |
+| When an ACK goes out | after ten packets or 25 ms | also after an eighth of the round trip | The sender hears sooner of what arrived. On a line without delay each packet is acknowledged |
+| `ClientConfig.ca_file` | there | none: read the file into `ca_pem` | It would need `.Fs` |
+| `ClientConfig.alpn`, `ServerConfig.alpn` | `["h3"]` unless set | has to be named | bquic knows no application |
+| Text in `TlsError` for a wrong raw key | `TLS 1.3 handshake or verification failed` | `the peer holds another key` | It says what is wrong. Compare the kind, not the text |
+| `CongestionControl.Reno` | there | none | CUBIC is no slower than it (RFC 9438, 4.3), and blood-iroh does not offer it |
+| Congestion control unless set | `.Cubic` | `.Cubic` | No difference. blood-iroh sets `Config.congestion` itself, and its default there is `.Bbr` |
+| BBR's measuring of the line, every ten seconds | halves its window each time | not while the round trip stays the shortest it has seen | Nothing new would be learned. A key pressed beside a stream does not wait for it |
+| `ConnStats` | | also `probe_rtts` | |
+| `ERR_*`, `VERSION_2`, `DEFAULT_MAX_CONNECTIONS` | constants | none; `max_connections` is 1,024 unless set | blood-iroh uses none of them. Codes are numbers as in RFC 9000, 20.1 |
+
+These tests came along from `vendor/quic`, 54 in all:
+
+| File | Tests | Here |
+|---|---|---|
+| `burst_tests` | 7 | `burst_tests`, word for word: 7 pass |
+| `conn_tests`, `discovery_tests`, `migrate_tests`, `pipe_tests`, `raw_key_tests`, `retry_tests`, `varint_tests` | 30 | `from_quic/`: 30 pass |
+| `endpoint_tests` | 10 | `live/endpoint_tests`: 10 pass |
+| `server_policy_tests` | 7 | `live/policy_tests` and `parts_tests`: 5 pass, written anew on public functions, as they called private ones. 2 do not apply |
+
+Changed in them, beyond the names of the first rows:
+
+- `varint_tests`: `wire`'s functions and errors, and headers that have a length.
+- `discovery_tests`: the server tells by itself. Instead of calling `report` a second time, the client moves.
+- `conn_tests`: the length of a datagram's message. The test that counts ACKs first gives both sides a round trip of a millisecond.
+- `endpoint_tests`: three look into the server and use its fields' names here.
+
+blood-iroh's own tests of `iroh` and `iroh.live` ran on bquic as well, in a copy, with iroh 1.7.0 as the other side: at 9b0aab2 all 140 pass, at 1257e38 143 of 144. Three things had to change there beyond the names: the text of a wrong key, an arm for the new events, and three tests that read a client's first packet a second time. The one that fails wants BBR to halve its window after nine seconds (the row above). Of the two tests of `iroh_speed` one passes. In the other, a CUBIC that joins our BBR gets 551 thousandths of the line where the test allows less than 550; with three other starting times it got 544 to 548.
+
+The two that do not apply: one splits an array of C addresses into runs for `write_packets_batch`, which `Burst.alike` does here, with its own tests. The other calls the function that checks the ALPN a server chose. OpenSSL refuses a wrong one, which "without a protocol in common both sides learn why" shows.
+
+## The functions of quic
+
+`needs { Native }` stays where TLS is touched.
 
 | Group | Functions |
 |---|---|
 | Contexts | `ClientTlsCtx.with_raw_key`, `.close`; `ServerTlsCtx.with_raw_key`, `.close` |
-| Making one | `Connection.client_with_tls`, `.server_with_tls`, `.server_after_retry`, `.destroy`; `write_retry`, `write_version_negotiation` |
+| Making one | `Connection.client_with_tls`, `.server_with_tls` (takes the client's first packet in by itself), `.server_marked` (the same with its ECN mark), `.server_after_retry`, `.destroy`; `write_retry`, `write_version_negotiation` |
 | Packets | `Connection.read_packet`, `.read_marked`, `.write_packet`, `.write_burst` |
 | Time | `Connection.next_expiry_ns`, `.handle_expiry` |
-| State | `Connection.role`, `.is_handshake_completed`, `.is_closing`, `.is_draining`, `.is_closed`, `.close_info`, `.negotiated_alpn`, `.peer_raw_key`, `.remote_params`, `.stats` |
+| State | `Connection.role`, `.is_handshake_completed`, `.is_closing`, `.is_draining`, `.is_closed`, `.close_info`, `.negotiated_alpn`, `.negotiated_group`, `.peer_raw_key`, `.remote_params`, `.stats` |
 | Streams | `Connection.open_bidi_stream`, `.open_uni_stream`, `.stream_write`, `.stream_finish`, `.stream_read`, `.stream_reset`, `.stream_stop_sending`, `.stream_state`, `.streams_bidi_left`, `.streams_uni_left`, `.max_data_left` |
 | Datagrams | `Connection.send_datagram`, `.recv_datagram`, `.max_datagram_size` |
-| Paths | `Connection.migrate`, `.remote_addr`, `.local_scids`, `.initiate_key_update` |
+| Paths | `Connection.migrate`, `.remote_addr`, `.local_scids`, `.initiate_key_update`, `.seen_at` |
 | Events and ending | `Connection.next_event`, `.close` |
 | Sockets | `Burst.new`, `.len`, `.packet`, `.addr`, `.ecn`, `.alike`, `.piece`, `.receive`, `.send`, `.send_on`; `tune`, `beside`, `peer_of` |
 
 Types: `TransportConfig`, `RawKeyConfig`, `Error`, `Event`, `CloseInfo`, `ConnStats`, `RemoteParams`, `StreamState`, `StreamRead`.
 
-`ConnectionId`, `StreamId`, `PacketHeader` and `parse_packet_header` are `bquic.wire`'s, because `wire` cannot depend on `bquic`. A caller names them there.
-
-**Not there yet:** nothing that this file names.
+`bquic.live` has `Client` and `Server` for programs without sockets of their own, with all the functions of `quic`'s.
 
 New, for multipath (`TransportConfig.max_paths` above 1, and the peer wants it too): `Connection.is_multipath`, `.open_path(local, remote, backup, now) -> u32` (client only), `.close_path(id, code, now)`, `.set_path_backup(id, backup)`, `.paths()`, `.addressed()` (from and to of the packet written last), and the events `PathOpened`, `PathClosed`, `PathStatus`. `migrate` stays: with a peer that has multipath it opens a path and moves there, with others it is RFC 9000's migration.
 

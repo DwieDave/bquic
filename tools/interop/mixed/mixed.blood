@@ -125,7 +125,6 @@ pub fn begin(we_ask: bool, retry: bool, a: bquic.TransportConfig, b: quic.Transp
     }
     let ours = if retry { bquic.Connection.server_after_retry(secret, ctx, first.view_of(), a, here(0), here(1), now)? } else { bquic.Connection.server_with_tls(ctx, first.view_of(), a, here(0), here(1), now)? }
     errdefer ours.destroy()
-    ours.read_packet(first.view_of(), here(0), here(1), now)?
     Mixed { ours: move ours, theirs: move theirs, now, line, dice: std.rand.seeded(seed), to: [[], []] }
 }
 

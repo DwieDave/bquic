@@ -1,0 +1,246 @@
+namespace bquic.live
+
+/// As many events wait for `next_event`. Then the oldest go, so that whoever does not ask is not buried.
+priv const MOST_EVENTS: u64 = 65_536
+
+/// What `Server.next_event` tells. `conn_id` is the server's number for the connection, never used twice.
+@derive(Copy, Eq, Show)
+pub enum ServerEvent {
+    PeerConnected { conn_id: u64, peer_addr: std.sys.SocketAddr },
+    StreamOpened { conn_id: u64, stream_id: bquic.wire.StreamId },
+    StreamReadable { conn_id: u64, stream_id: bquic.wire.StreamId, fin: bool },
+    StreamWritable { conn_id: u64, stream_id: bquic.wire.StreamId },
+    StreamReset { conn_id: u64, stream_id: bquic.wire.StreamId, error_code: u64 },
+    StreamStopSending { conn_id: u64, stream_id: bquic.wire.StreamId, error_code: u64 },
+    StreamClosed { conn_id: u64, stream_id: bquic.wire.StreamId, error_code: u64 },
+    DatagramReceived { conn_id: u64 },
+    PeerClosed { conn_id: u64, is_application: bool, code: u64 },
+}
+
+priv linear struct Peer {
+    id: u64,
+    conn: bquic.Connection,
+    /// Under what packets for it come.
+    cids: Vec<bquic.wire.ConnectionId>,
+    /// What the client made up for us. It counts until the handshake is complete.
+    first: Option<bquic.wire.ConnectionId>,
+    /// It may have something to send or to tell.
+    dirty: bool,
+}
+
+/// Many connections on one UDP socket. Linear: release it with `close`.
+// note: no Retry, so a flood of made-up addresses can take all places until their handshakes time out.
+pub linear struct Server {
+    priv port: Port,
+    priv tls: bquic.ServerTlsCtx,
+    priv transport: bquic.TransportConfig,
+    priv most: u64,
+    priv last_id: u64,
+    priv peers: Vec<Peer>,
+    /// Where in `peers` a connection is.
+    priv places: Map<u64, u64>,
+    /// The connection for an id, by `key`. Strangers choose some of the ids, and must not choose where in the map they are.
+    priv by_cid: Map<u64, u64>,
+    priv secret: [u8; 16],
+    priv events: std.VecDeque<ServerEvent>,
+}
+
+/// Port 0 in `local` takes a free one.
+pub fn Server.bind(local: std.sys.SocketAddr, config: bquic.ServerConfig) -> Server needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { bquic.Error } {
+    if config.max_connections == 0 { fail .InvalidConfig { detail: "max_connections has to be 1 at least" } }
+    let tls = bquic.ServerTlsCtx.new(config)?
+    errdefer tls.close()
+    let secret: [u8; 16] = [0; 16]
+    if bquic.native.Native.random(mut secret) != 0 { fail .InternalError { detail: "the system has no random numbers" } }
+    let port = Port.open(local)?
+    Server { port, tls, transport: config.transport.clone(), most: config.max_connections, last_id: 0, peers: Vec.new_linear(), places: Map.new(), by_cid: Map.new(), secret, events: std.VecDeque.new() }
+}
+
+pub fn Server.local_addr(s: Server) -> std.sys.SocketAddr { s.port.here }
+
+pub fn Server.next_event(mut s: Server) -> Option<ServerEvent> { s.events.pop_front() }
+
+fn Server.tell(mut s: Server, e: ServerEvent) {
+    if s.events.len() >= MOST_EVENTS { let _ = s.events.pop_front() }
+    s.events.push_back(e)
+}
+
+/// Sends, takes in what came, after waiting up to `timeout_ms` for something, and sends again. It fails only when our own
+/// socket or poller does, never for what a client sent or where it is.
+pub fn Server.drive_once(mut s: Server, timeout_ms: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+    s.flush_all()?
+    if !s.take_in()? {
+        // note: everybody is asked each time. With many thousand connections a heap of their times is better.
+        let due = std.u64.MAX
+        for p in s.peers.view_linear() { due = std.num.min(due, p.conn.next_expiry_ns() ?? std.u64.MAX) }
+        s.port.wait(std.num.min(std.u64.saturating_sub(due, std.sys.Clock.now()), std.u64.saturating_mul(timeout_ms, MS)))?
+        let _ = s.take_in()?
+    }
+    let now = std.sys.Clock.now()
+    for i in 0..s.peers.len_linear() {
+        if s.peers[i].conn.next_expiry_ns() is .Some(at) && at <= now {
+            // When that ends it, `flush_all` sees so.
+            let _ = try s.peers[i].conn.handle_expiry(now)
+            s.peers[i].dirty = true
+        }
+    }
+    s.flush_all()?
+}
+
+/// Sends what the connections have to send now, and lets go of those that are over.
+pub fn Server.flush_all(mut s: Server) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+    let (now, i) = (std.sys.Clock.now(), 0u64)
+    while i < s.peers.len_linear() {
+        if s.peers[i].dirty {
+            s.peers[i].dirty = false
+            let sent = try s.port.flush(mut s.peers[i].conn, now)
+            s.hear(i)
+            // While it is closing it stays: a client that missed our goodbye gets it again.
+            if sent is .Err(_) || s.peers[i].conn.is_closed() && !s.peers[i].conn.is_closing() {
+                // Whoever comes last takes its place, and then has its turn.
+                s.forget(i)
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Whether anything came.
+priv fn Server.take_in(mut s: Server) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Clock } fails { bquic.Error } {
+    for round in 0..ROUNDS {
+        // Out of the server while its packets change that.
+        let got = std.mem.replace(mut s.port.got, bquic.Burst.new())
+        let r = try got.receive(s.port.fd)
+        if r is .Ok(_) {
+            let now = std.sys.Clock.now()
+            for i in 0..got.len() { if got.addr(i) is .Some(from) { s.take_packet(got.packet(i), got.ecn(i), from, now) } }
+        }
+        let n = got.len()
+        s.port.got = move got
+        r?
+        if n < bquic.BURST { return round > 0 || n > 0 }
+    }
+    true
+}
+
+fn Server.take_packet(mut s: Server, packet: [u8], ecn: bquic.recovery.Ecn, from: std.sys.SocketAddr, now: u64) needs { bquic.native.Native, std.sys.Net } {
+    let .Ok(h) = try bquic.wire.parse_packet_header(packet, bquic.CID_LEN) else { return }
+    if s.by_cid.lookup(key(s.secret, h.dcid)) is .Some(id) && s.places.lookup(id) is .Some(i) {
+        // A client that breaks the rules is told so and let go of in `flush_all`.
+        let _ = try s.peers[i].conn.read_marked(packet, ecn, s.port.here, from, now)
+        s.peers[i].dirty = true
+        return
+    }
+    if packet.len() < bquic.MIN_INITIAL_UDP_PAYLOAD { return }
+    if h.kind is .Unknown {
+        let answer = std.bytes.Bytes.new()
+        if (try bquic.write_version_negotiation(h.scid.to_bytes(), h.dcid.to_bytes(), mut answer)) is .Ok(_) { let _ = try std.sys.Net.send_to(s.port.fd, from, answer.view_of()) }
+        return
+    }
+    if !(h.kind is .Initial) || s.peers.len_linear() >= s.most { return }
+    let made = try bquic.Connection.server_marked(s.tls, .None, packet, ecn, s.transport, s.port.here, from, now)
+    let .Ok(conn) = move made else { return }
+    s.last_id += 1
+    s.places.insert(s.last_id, s.peers.len_linear())
+    s.peers.push_linear(Peer { id: s.last_id, conn, cids: [], first: .Some(h.dcid), dirty: true })
+    s.learn(s.peers.len_linear() - 1)
+}
+
+priv fn key(secret: [u8; 16], cid: bquic.wire.ConnectionId) -> u64 { std.crypto.siphash13(std.bytes.load_u64_le(secret, 0), std.bytes.load_u64_le(secret, 8), cid.to_bytes()) }
+
+/// Brings `by_cid` to what the connection says.
+priv fn Server.learn(mut s: Server, i: u64) needs { bquic.native.Native } {
+    let (id, now) = (s.peers[i].id, s.peers[i].conn.local_scids())
+    if s.peers[i].first is .Some(f) { now.push(f) }
+    for old in s.peers[i].cids { if !now.contains(old) { let _ = s.by_cid.remove(key(s.secret, old)) } }
+    for c in now { s.by_cid.insert(key(s.secret, c), id) }
+    s.peers[i].cids = move now
+}
+
+/// Passes on what a connection tells.
+priv fn Server.hear(mut s: Server, i: u64) needs { bquic.native.Native } {
+    let (conn_id, stale) = (s.peers[i].id, false)
+    while s.peers[i].conn.next_event() is .Some(e) {
+        match e {
+            .HandshakeCompleted => {
+                s.peers[i].first = .None
+                stale = true
+                if s.peers[i].conn.remote_addr() is .Some(peer_addr) { s.tell(.PeerConnected { conn_id, peer_addr }) }
+            },
+            .ScidsChanged => stale = true,
+            .StreamOpened { id } => s.tell(.StreamOpened { conn_id, stream_id: id }),
+            .StreamReadable { id, fin } => s.tell(.StreamReadable { conn_id, stream_id: id, fin }),
+            .StreamWritable { id } => s.tell(.StreamWritable { conn_id, stream_id: id }),
+            .StreamReset { id, error_code } => s.tell(.StreamReset { conn_id, stream_id: id, error_code }),
+            .StreamStopSending { id, error_code } => s.tell(.StreamStopSending { conn_id, stream_id: id, error_code }),
+            .StreamClosed { id, error_code } => s.tell(.StreamClosed { conn_id, stream_id: id, error_code }),
+            .DatagramReceived => s.tell(.DatagramReceived { conn_id }),
+            .ConnectionClosed { is_application, code } => s.tell(.PeerClosed { conn_id, is_application, code }),
+            _ => {},
+        }
+    }
+    if stale { s.learn(i) }
+}
+
+/// Lets go of connection `i`.
+priv fn Server.forget(mut s: Server, i: u64) needs { bquic.native.Native } {
+    let gone = try s.peers.swap_remove(i)
+    let .Ok(p) = move gone else { return }
+    let Peer { id, conn, cids, .. } = move p
+    conn.destroy()
+    let _ = s.places.remove(id)
+    for c in cids { let _ = s.by_cid.remove(key(s.secret, c)) }
+    if i < s.peers.len_linear() { s.places.insert(s.peers[i].id, i) }
+}
+
+priv fn Server.find(s: Server, conn_id: u64) -> u64 fails { bquic.Error } {
+    let .Some(i) = s.places.lookup(conn_id) else { fail .InvalidState { detail: "no connection $conn_id" } }
+    i
+}
+
+/// Where connection `conn_id` is, for whoever is about to ask something of it.
+priv fn Server.place(mut s: Server, conn_id: u64) -> u64 fails { bquic.Error } {
+    let i = s.find(conn_id)?
+    s.peers[i].dirty = true
+    i
+}
+
+// As the functions of `bquic.Connection`. What these ask for goes out with the next `flush_all` or `drive_once`.
+
+pub fn Server.open_bidi_stream(mut s: Server, conn_id: u64) -> bquic.wire.StreamId fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.open_bidi_stream()? }
+pub fn Server.open_uni_stream(mut s: Server, conn_id: u64) -> bquic.wire.StreamId fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.open_uni_stream()? }
+pub fn Server.stream_write(mut s: Server, conn_id: u64, stream_id: bquic.wire.StreamId, data: [u8], fin: bool) -> u64 fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.stream_write(stream_id, data, fin)? }
+pub fn Server.stream_finish(mut s: Server, conn_id: u64, stream_id: bquic.wire.StreamId) fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.stream_finish(stream_id)? }
+pub fn Server.stream_read(mut s: Server, conn_id: u64, stream_id: bquic.wire.StreamId, mut out: std.bytes.Bytes, max_bytes: u64) -> bquic.StreamRead fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.stream_read(stream_id, mut out, max_bytes)? }
+pub fn Server.stream_reset(mut s: Server, conn_id: u64, stream_id: bquic.wire.StreamId, app_error_code: u64) fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.stream_reset(stream_id, app_error_code)? }
+pub fn Server.stream_stop_sending(mut s: Server, conn_id: u64, stream_id: bquic.wire.StreamId, app_error_code: u64) fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.stream_stop_sending(stream_id, app_error_code)? }
+pub fn Server.send_datagram(mut s: Server, conn_id: u64, data: [u8]) fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.send_datagram(data)? }
+pub fn Server.recv_datagram(mut s: Server, conn_id: u64, mut out: std.bytes.Bytes) -> Option<u64> fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.recv_datagram(mut out)? }
+pub fn Server.negotiated_alpn(s: Server, conn_id: u64) -> Option<str> needs { bquic.native.Native } fails { bquic.Error } { s.peers[s.find(conn_id)?].conn.negotiated_alpn() }
+pub fn Server.conn_stats(s: Server, conn_id: u64) -> bquic.ConnStats fails { bquic.Error } { s.peers[s.find(conn_id)?].conn.stats() }
+
+/// Says goodbye to one client and forgets it.
+pub fn Server.close_conn(mut s: Server, conn_id: u64, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } fails { bquic.Error } {
+    let i = s.place(conn_id)?
+    s.say_bye(i, app_error_code, reason)
+    s.forget(i)
+}
+
+priv fn Server.say_bye(mut s: Server, i: u64, code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
+    let bye = std.bytes.Bytes.new()
+    let n = try s.peers[i].conn.close(code, reason, mut bye, std.sys.Clock.now())
+    if n is .Ok(_) && !bye.is_empty() && s.peers[i].conn.remote_addr() is .Some(to) { let _ = try std.sys.Net.send_to(s.port.fd, to, bye.view_of()) }
+}
+
+/// Says goodbye to all, with the code 0.
+pub fn Server.close(move s: Server) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for i in 0..s.peers.len_linear() { s.say_bye(i, 0, "") }
+    let Server { port, tls, peers, .. } = move s
+    std.Vec.drain_with(move peers) { move p =>
+        let Peer { conn, .. } = move p
+        conn.destroy()
+    }
+    tls.close()
+    port.close()
+}

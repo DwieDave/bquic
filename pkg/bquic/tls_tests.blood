@@ -132,7 +132,7 @@ test "a client refuses a server that holds another key, and says so" {
         let client = ClientTlsCtx.with_raw_key(config(0x19, "raw/1", ""), std.crypto.ed25519_public([0x33; 32]))?
         defer client.close()
         let (near, far, server_key, client_key, _) = meet(client, server, 100_000)?
-        assert near.state == .Failed && near.trouble.contains("certificate verify failed") && far.state != .Done
+        assert near.state == .Failed && near.trouble.contains("holds another key") && far.state != .Done
         // Whatever alert it is, there is one to close with.
         assert near.alert != .None
         assert server_key == .None && client_key == .None
@@ -275,5 +275,104 @@ test "damaged tickets are as none" {
         // Not one of those has used it up.
         let (near, _, _, _, _) = meet_again(client, server, 100_000, "", ticket.view_of(), b"limits")?
         assert near.taken
+    }
+}
+
+/// Damages one of the `pieces`. True when something in it is wrong now, and not only behind it.
+fn hurt(mut pieces: Vec<(Level, std.bytes.Bytes)>, mut dice: std.rand.Rng) -> bool {
+    let i = dice.below(pieces.len())
+    let (len, how) = (pieces[i].1.len(), dice.below(4))
+    if len == 0 { return false }
+    let at = dice.below(len)
+    if how == 0 {
+        pieces[i].1.truncate(at)
+    } else if how == 1 {
+        for _ in 0..1 + dice.below(300) { pieces[i].1.push_byte(dice.below(256).to_u8()) }
+    } else {
+        // Often a length: those stand at the front.
+        let k = if how == 2 { at } else { dice.below(std.num.min(len, 8)) }
+        pieces[i].1.set(k, pieces[i].1.byte(k) ^ (1 + dice.below(255)).to_u8())
+    }
+    how != 1
+}
+
+/// A handshake one of whose flights is damaged. Nobody may take it for complete on both sides.
+fn meet_hurt(client: ClientTlsCtx, server: ServerTlsCtx, name: str, ticket: [u8], mut dice: std.rand.Rng) -> bool needs { bquic.native.Native } fails { Error } {
+    let c = Tls.client(client, name, b"from the client", ticket)?
+    defer c.close()
+    let s = Tls.server(server, b"from the server", b"limits")?
+    defer s.close()
+    let (near, far) = (Side.new(), Side.new())
+    let up: Vec<(Level, std.bytes.Bytes)> = []
+    turn(mut c, mut near, b"", mut up)
+    let (when, step, wrong) = (dice.below(6), 1 + dice.below(2_000), false)
+    for i in 0..6u64 {
+        if up.is_empty() { break }
+        if i == when {
+            let open = near.state != .Done || far.state != .Done
+            wrong = hurt(mut up, mut dice) && open
+        }
+        up = if i % 2 == 0 { feed(mut s, mut far, up, step) } else { feed(mut c, mut near, up, step) }
+    }
+    assert !(wrong && near.state == .Done && far.state == .Done)
+    // What failed stays so, whatever else comes.
+    for _ in 0..2u64 {
+        if near.state == .Failed { turn(mut c, mut near, b"more", mut up) }
+        if far.state == .Failed { turn(mut s, mut far, b"more", mut up) }
+    }
+    near.state == .Done && far.state == .Done
+}
+
+test "a damaged handshake does no harm and is never complete" {
+    provide { bquic.native.Native } {
+        let (dice, whole, not) = (std.rand.seeded(23), 0u64, 0u64)
+        // The last one asks for a second ClientHello.
+        for (theirs, ours) in [("", ""), ("P-256", "X25519:P-256")] {
+            let server = ServerTlsCtx.with_raw_key(config(0x42, "raw/1", theirs))?
+            defer server.close()
+            let client = ClientTlsCtx.with_raw_key(config(0x19, "raw/1", ours), std.crypto.ed25519_public([0x42; 32]))?
+            defer client.close()
+            for round in 0..150u64 {
+                let ticket = std.bytes.Bytes.new()
+                if round % 2 == 0 {
+                    let (first, _, _, _, _) = meet_again(client, server, 100_000, "", b"", b"limits")?
+                    ticket.push_bytes(first.tickets[0].view_of())
+                }
+                if meet_hurt(client, server, "", ticket.view_of(), mut dice)? { whole += 1 } else { not += 1 }
+            }
+        }
+        assert whole > 30 && not > 100
+    }
+}
+
+test "a ticket that somebody has changed and signed anew does no harm" {
+    provide { bquic.native.Native } {
+        let dice = std.rand.seeded(29)
+        let server = ServerTlsCtx.with_raw_key(config(0x42, "raw/1", ""))?
+        defer server.close()
+        let client = ClientTlsCtx.with_raw_key(config(0x19, "raw/1", ""), std.crypto.ed25519_public([0x42; 32]))?
+        defer client.close()
+        let (first, _, _, _, _) = meet_again(client, server, 100_000, "", b"", b"limits")?
+        for _ in 0..300u64 {
+            let inside = std.bytes.Bytes.new()
+            inside.push_bytes(first.tickets[0].view_of()[32..first.tickets[0].len()])
+            for _ in 0..1 + dice.below(3) { inside.set(dice.below(inside.len()), dice.below(256).to_u8()) }
+            if dice.below(4) == 0 { inside.truncate(dice.below(inside.len())) }
+            let bad = std.bytes.Bytes.new()
+            bad.push_bytes(std.crypto.sha256(inside.view_of()))
+            bad.push_bytes(inside.view_of())
+            let c = Tls.client(client, "", b"from the client", bad.view_of())?
+            defer c.close()
+            let s = Tls.server(server, b"from the server", b"limits")?
+            defer s.close()
+            let (near, far, up) = (Side.new(), Side.new(), Vec.new<(Level, std.bytes.Bytes)>())
+            turn(mut c, mut near, b"", mut up)
+            for _ in 0..3u64 {
+                let down = feed(mut s, mut far, up, 100_000)
+                up = feed(mut c, mut near, down, 100_000)
+            }
+            // Whoever is not the client of that session does not get in as that one.
+            assert far.state != .Done || s.peer_key() == key_of(0x19)
+        }
     }
 }

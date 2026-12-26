@@ -27,7 +27,6 @@ fn ours(size: u64, rounds: u64, each: u64) -> Cost needs { bquic.native.Native }
     let _ = cli.write_packet(mut out, now)?
     let srv = bquic.Connection.server_with_tls(ctx, out.view_of(), config, b, a, now)?
     defer srv.destroy()
-    srv.read_packet(out.view_of(), b, a, now)?
     for _ in 0..200u64 {
         now += 1_000_000
         loop {

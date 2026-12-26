@@ -114,6 +114,14 @@ fn Tls.alpn(t: Tls) -> Option<str> needs { bquic.native.Native } {
     (try std.bytes.to_str(name.view_of()[0..n])).ok()
 }
 
+/// The TLS name of the key exchange both agreed on.
+fn Tls.group(t: Tls) -> Option<str> needs { bquic.native.Native } {
+    let name: [u8; 64] = [0; 64]
+    let n = bquic.native.Native.tls_group(t.ptr, mut name).to_u64()
+    if n == 0 { return .None }
+    (try std.bytes.to_str(name[0..n])).ok()
+}
+
 /// The key the peer has proven, once the handshake is complete.
 fn Tls.peer_key(t: Tls) -> Option<[u8; 32]> needs { bquic.native.Native } {
     let key: [u8; 32] = [0; 32]
@@ -143,6 +151,9 @@ pub struct ClientConfig {
     /// The only roots to trust, in PEM. None: the system's.
     pub ca_pem: Option<std.bytes.Bytes> = .None,
     pub verify: VerifyMode = .VerifyPeer,
+    /// Whose certificate it has to be. This and the next only for `bquic.live.Client`: a `Connection` gets them itself.
+    pub server_name: str = "",
+    pub transport: TransportConfig = TransportConfig {},
 }
 
 /// A server with a certificate.
@@ -151,6 +162,10 @@ pub struct ServerConfig {
     pub cert_pem: std.bytes.Bytes,
     pub key_pem: std.bytes.Bytes,
     pub alpn: Vec<str>,
+    /// This and the next only for `bquic.live.Server`: a `Connection` gets it itself.
+    pub transport: TransportConfig = TransportConfig {},
+    /// Whoever comes when there are so many gets no answer.
+    pub max_connections: u64 = 1_024,
 }
 
 /// Linear: release it with `close`. Connections made with it may live on.
@@ -223,6 +238,7 @@ priv fn cert_ctx(is_server: u32, verify: u32, certs: [u8], key: [u8], alpn: Vec<
 
 /// A client that completes a handshake only with a server whose certificate is for the name it asks for.
 pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { bquic.native.Native } fails { Error } {
+    check_config(config.transport)?
     let (verify, none) = (config.verify is .VerifyPeer, std.bytes.Bytes.new())
     // Roots that are there and empty are a mistake, and not a wish for the system's.
     if config.ca_pem is .Some(pem) && pem.is_empty() { fail .InvalidConfig { detail: "no roots in ca_pem" } }
@@ -232,6 +248,7 @@ pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { bquic.nati
 }
 
 pub fn ServerTlsCtx.new(config: ServerConfig) -> ServerTlsCtx needs { bquic.native.Native } fails { Error } {
+    check_config(config.transport)?
     ServerTlsCtx { ptr: cert_ctx(1, 0, config.cert_pem.view_of(), config.key_pem.view_of(), config.alpn)? }
 }
 
@@ -249,6 +266,15 @@ fn words(why: std.bytes.Bytes) -> str {
     let n: u64 = 0
     while n < why.len() && why.byte(n) != 0 { n += 1 }
     (try std.bytes.to_str(why.view_of()[0..n])).ok() ?? "TLS failed"
+}
+
+/// Whether old functions for addresses read it as a number: `127`, `0x7f`, and also `0x`.
+priv fn is_number(part: str) -> bool {
+    let hex = part.starts_with("0x") || part.starts_with("0X")
+    for b in std.bytes.of_str(if hex { part[2..part.len()] } else { part }) {
+        if !(b >= 48 && b <= 57 || hex && (b >= 65 && b <= 70 || b >= 97 && b <= 102)) { return false }
+    }
+    true
 }
 
 /// A server's name as OpenSSL wants it: a host's name, or the bytes of an address, and then 1.
@@ -284,8 +310,8 @@ fn wire_name(ctx: ClientTlsCtx, name: str) -> (std.bytes.Bytes, u32) fails { Err
         digits = digits && is_digit
         if !fine || label > 63 { fail .InvalidConfig { detail: "not a host's name" } }
     }
-    // What ends in a number is an address that somebody wrote wrongly.
-    if label == 0 || digits || host.len() > 253 { fail .InvalidConfig { detail: "not a host's name" } }
+    // What ends in a number, or is made of nothing else, is an address that somebody wrote wrongly.
+    if label == 0 || digits || host.len() > 253 || host.split(".").all({ part => is_number(part) }) { fail .InvalidConfig { detail: "not a host's name" } }
     out.push_str(host)
     (move out, 0)
 }

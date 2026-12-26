@@ -1,0 +1,81 @@
+/// `TlsPipe` against itself in memory, with the certificates of `conn_tests.blood`.
+// From blood-iroh v0.2.1 (1a8c323), vendor/quic, which has it from Blood's pkg/quic: see LICENSE.quic in pkg/bquic/native. What
+// differs, and why, is in pkg/bquic/CONTRACT.md.
+namespace bquic.from_quic
+
+/// SHA-256 of `TEST_CA_PEM` in DER, from `openssl x509 -outform der | shasum -a 256`.
+priv const TEST_CA_SHA256: [u8; 32] = [
+    0xf5, 0xc8, 0xb7, 0xac, 0x5c, 0x32, 0x10, 0x68, 0x96, 0x29, 0xff, 0x75, 0xae, 0x6e, 0x93, 0x97,
+    0xcf, 0x9a, 0x67, 0x5b, 0x28, 0x2b, 0xb5, 0x01, 0x64, 0x5e, 0xc3, 0xbc, 0x31, 0x14, 0x5c, 0xe5,
+]
+
+/// Carries bytes both ways until the client's handshake is over or failed, then a long text each way.
+priv fn talk(mut cli: bquic.TlsPipe, mut srv: bquic.TlsPipe) -> bool needs { bquic.native.Native } fails { bquic.Error } {
+    let wire = std.bytes.Bytes.new()
+    let heard = std.bytes.Bytes.new()
+    let text = bytes_from_str(std.text.repeat("over the pipe ", 5_000))
+    let at_client = 0
+    let at_server = 0
+    // Nothing may leave before the server has proved itself.
+    if cli.seal(text, mut wire)? != 0 { return false }
+    let echoed = std.bytes.Bytes.new()
+    for i in 0..40 {
+        // In pieces, so that records come in parts.
+        let step: u64 = if i % 2 == 0 { 700 } else { 70_000 }
+        let at: u64 = 0
+        while at < wire.len() {
+            let _ = srv.open(wire.view_of()[at..std.num.min(at + step, wire.len())], mut heard)?
+            at += step
+        }
+        wire.clear()
+        at_server += srv.seal(heard.view_of()[at_server..heard.len()], mut wire)?
+        let _ = cli.open(wire, mut echoed)?
+        wire.clear()
+        at_client += cli.seal(text.view_of()[at_client..text.len()], mut wire)?
+    }
+    std.bytes.eq(heard.view_of(), text.view_of()) && std.bytes.eq(echoed.view_of(), text.view_of())
+}
+
+/// Connects to the test server under `name`; `trust_ca` gives the client its CA, `pin` pins one.
+/// `.None` when the data went both ways, else why not.
+priv fn attempt(name: str, trust_ca: bool, pin: Option<[u8; 32]>, sends_ca: bool) -> Option<str> needs { bquic.native.Native } fails { bquic.Error } {
+    let chain = TEST_SERVER_CERT_PEM.clone()
+    if sends_ca { chain.push("\n$TEST_CA_PEM") }
+    let srv_tls = bquic.ServerTlsCtx.new(bquic.ServerConfig { cert_pem: bytes_from_str(chain), key_pem: bytes_from_str(TEST_SERVER_KEY_PEM), alpn: ["http/1.1"] })?
+    defer srv_tls.close()
+    let config = bquic.ClientConfig { alpn: ["http/1.1"] }
+    if trust_ca { config.ca_pem = .Some(bytes_from_str(TEST_CA_PEM)) }
+    let cli_tls = bquic.ClientTlsCtx.new(config)?
+    defer cli_tls.close()
+    if pin is .Some(sha256) { cli_tls.pin_ca(sha256)? }
+    let srv = bquic.TlsPipe.server(srv_tls)?
+    defer srv.close()
+    let cli = bquic.TlsPipe.client(cli_tls, name)?
+    defer cli.close()
+    let went = talk(mut cli, mut srv) catch { bquic.Error.TlsError { detail } => { return .Some(detail.clone()) }, e => fail e }
+    if went { .None } else { .Some("nothing went through") }
+}
+
+test "a pipe carries data to a server its roots or its pin vouch for" {
+    provide { bquic.native.Native } {
+        assert attempt("localhost", true, .None, false)? == .None
+        assert attempt("127.0.0.1", false, .Some(TEST_CA_SHA256), true)? == .None
+    }
+}
+
+test "a pipe refuses a server that is unknown, not pinned, or somebody else" {
+    provide { bquic.native.Native } {
+        // The system's roots do not know the test CA.
+        assert attempt("localhost", false, .None, true)? == .Some("self-signed certificate in certificate chain")
+        assert attempt("localhost", false, .None, false)? == .Some("unable to get local issuer certificate")
+        // A pin is the only root, also when the client's own roots would do.
+        assert attempt("localhost", true, .Some([7u8; 32]), true)? == .Some("certificate not trusted")
+        // The pinned CA has to be sent.
+        assert attempt("localhost", true, .Some(TEST_CA_SHA256), false)? == .Some("certificate not trusted")
+        // The pin does not switch off the name.
+        assert attempt("relay.example", false, .Some(TEST_CA_SHA256), true)? == .Some("hostname mismatch")
+        assert attempt("127.0.0.2", false, .Some(TEST_CA_SHA256), true)? == .Some("IP address mismatch")
+        let nameless = try attempt("", false, .None, true)
+        assert nameless is .Err(.InvalidConfig { .. })
+    }
+}

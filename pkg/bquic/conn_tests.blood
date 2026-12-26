@@ -84,9 +84,10 @@ fn Pair.step(mut p: Pair) -> bool needs { bquic.native.Native } fails { Error } 
     for i in 0..2u64 {
         while p.land(i) is .Some(d) {
             if i == p.ends.len_linear() {
-                let made = try Connection.server_with_tls(p.ctx, d.view_of(), p.config, end_at(1), end_at(0), p.now)
+                let made = try Connection.server_marked(p.ctx, .None, d.view_of(), p.mark, p.config, end_at(1), end_at(0), p.now)
                 let .Ok(s) = move made else { continue }
                 p.ends.push_linear(move s)
+                continue
             }
             p.ends[i].read_marked(d.view_of(), p.mark, end_at(i), end_at(1 - i), p.now)?
         }
@@ -135,7 +136,7 @@ test "a handshake and an echo" {
         assert back.view_of() == b"hello" && p.now < 40_000_000
         // Then there is silence, until both give up.
         while (try p.step()).is_ok() {}
-        assert p.ends[0].is_closed() && p.now > 30_000_000_000 && p.now < 31_000_000_000
+        assert p.ends[0].life == .Closed && p.now > 30_000_000_000 && p.now < 31_000_000_000
     }
 }
 
@@ -169,7 +170,7 @@ test "without a protocol in common both sides learn why" {
         assert failed && !p.ends[0].is_handshake_completed()
         let .Some(why) = p.ends[0].close_info() else { assert false; return }
         assert why.code == 0x178 && !why.is_application
-        assert p.ends[0].is_draining() || p.ends[0].is_closed()
+        assert p.ends[0].is_draining() || p.ends[0].life == .Closed
     }
 }
 
@@ -286,7 +287,6 @@ test "a client comes back after a Retry, and only from where it was" {
         assert refused(p.ctx, [8; 32], first, 0, p.now)
         let s = Connection.server_after_retry(secret, p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now)?
         p.ends.push_linear(move s)
-        p.ends[1].read_packet(first.view_of(), end_at(1), end_at(0), p.now)?
         p.shake_hands()?
     }
 }
@@ -302,7 +302,7 @@ test "a server without our version ends it, anyone else does not" {
         p.ends[0].read_packet(packet.view_of(), end_at(0), end_at(1), p.now)?
         packet.set(packet.len() - 1, 9)
         let r = try p.ends[0].read_packet(packet.view_of(), end_at(0), end_at(1), p.now)
-        assert r.err() == .Some(Error.VersionNegotiation) && p.ends[0].is_closed()
+        assert r.err() == .Some(Error.VersionNegotiation) && p.ends[0].life == .Closed
     }
 }
 
@@ -323,6 +323,33 @@ test "ECN marks are used where the line leaves them, and given up where it wipes
                 assert got.ce == 0 && got.ect1 == 0 && (got.ect0 > 10) == marks
                 assert p.ends[i].ways[0].net.ecn() == (if marks { bquic.recovery.Ecn.Ect0 } else { bquic.recovery.Ecn.NotEct })
             }
+        }
+    }
+}
+
+test "a client's first packet that breaks the rules is answered, and one that nobody can open makes no connection" {
+    provide { bquic.native.Native } {
+        let ctx = ServerTlsCtx.with_raw_key(raw_key(2, "echo"))?
+        defer ctx.close()
+        let (dcid, scid, body) = (random_cid(), random_cid(), std.bytes.Bytes.zeroed(1_200))
+        // A PING, then PADDING.
+        body.set(0, 1)
+        // Reserved bits that are not 0 (RFC 9000, section 17.2), and keys of another connection.
+        for (bits, keys_of) in [(0x0cu8, dcid), (0u8, scid)] {
+            let packet = std.bytes.Bytes.new()
+            let _ = bquic.wire.put_long_header(mut packet, .Initial, dcid, scid, b"", 0, 1)
+            packet.set(0, packet.byte(0) | bits)
+            let keys = bquic.wire.Keys.initial(keys_of, true)
+            defer keys.wipe()
+            keys.seal(0, 0, 1, 0, body.view_of(), b"", b"", mut packet)
+            let made = try Connection.server_with_tls(ctx, packet.view_of(), TransportConfig {}, end_at(1), end_at(0), 1_000)
+            let .Ok(c) = move made else {
+                assert bits == 0
+                continue
+            }
+            defer c.destroy()
+            let out = std.bytes.Bytes.new()
+            assert bits != 0 && c.is_closing() && c.is_closed() && c.write_packet(mut out, 1_000)? > 0
         }
     }
 }

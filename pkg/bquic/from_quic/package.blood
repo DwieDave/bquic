@@ -1,0 +1,10 @@
+/// The tests of blood-iroh's package `quic`, on bquic.
+Package {
+    name: "bquic.from_quic"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bquic", allow_ffi: true }
+        Dep { name: "bquic.wire", allow_ffi: true }
+        Dep { name: "bquic.native", allow_ffi: true }
+    ]
+}

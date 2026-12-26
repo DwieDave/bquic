@@ -38,7 +38,7 @@ test "a client that nobody answers gives up when the handshake may take no longe
         defer p.part()
         assert p.wait(10_000) == .Some(.Timeout)
         assert p.now >= 3_000 * MS && p.now < 3_001 * MS
-        assert p.ends[0].is_closed() && p.ends[0].next_expiry_ns() == .None
+        assert p.ends[0].life == .Closed && p.ends[0].next_expiry_ns() == .None
         // It tried again and again, but ever more rarely.
         assert p.sent >= 4 && p.sent < 20
     }
@@ -52,7 +52,6 @@ test "a server whose client falls silent sends three times what came, and gives 
         let came = p.ends[0].write_packet(mut first, p.now)?
         let server = Connection.server_with_tls(p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now)?
         defer server.destroy()
-        server.read_packet(first.view_of(), end_at(1), end_at(0), p.now)?
         // A key exchange with ML-KEM takes the client two packets.
         first.clear()
         came += p.ends[0].write_packet(mut first, p.now)?
@@ -104,7 +103,7 @@ test "a client that leaves before the end of the handshake says so without its r
         // Neither says another word.
         assert !p.flush()
         assert p.wait(5_000) == .None
-        assert p.ends[0].is_closed() && p.ends[1].is_closed()
+        assert p.ends[0].life == .Closed && p.ends[1].life == .Closed
     }
 }
 
@@ -120,7 +119,7 @@ test "a server that leaves before the end of the handshake says so without its r
         p.put(0, bye)
         assert p.wait(5_000) == .None
         assert p.ends[0].close_info() == .Some(CloseInfo { is_application: false, code: 0x0c, frame_type: 0, reason: "" }) || p.ends[0].close_info() == .Some(CloseInfo { is_application: true, code: 7, frame_type: 0, reason: "a secret" })
-        assert p.ends[0].is_closed() && p.ends[1].is_closed()
+        assert p.ends[0].life == .Closed && p.ends[1].life == .Closed
     }
 }
 
@@ -294,7 +293,7 @@ test "a peer that has the keys and sends nonsense does no harm" {
                 let _ = try p.ends[victim].handle_expiry(p.now)
                 let _ = p.survives(victim, "")
             }
-            assert p.ends[victim].is_closed()
+            assert p.ends[victim].life == .Closed
         }
     }
     // Otherwise the packets were nothing worth.
@@ -411,7 +410,7 @@ test "nonsense about paths and addresses does no harm" {
                 let _ = try p.ends[victim].handle_expiry(p.now)
                 let _ = p.survives(victim, "")
             }
-            assert p.ends[victim].is_closed()
+            assert p.ends[victim].life == .Closed
         }
     }
     // Otherwise it never got far.
@@ -523,6 +522,7 @@ test "anybody can seal an Initial, and none of them does harm" {
             let h = bquic.wire.parse_packet_header(first.view_of(), CID_LEN)?
             let server = Connection.server_with_tls(p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now)?
             p.ends.push_linear(move server)
+            // Once more, or not.
             if round % 3 == 0 { let _ = p.survives(1, first.view_of()) }
             let victim = round % 2
             let keys = bquic.wire.Keys.initial(p.ends[0].first_dcid, victim == 1)
@@ -614,7 +614,10 @@ test "iroh comes back after our Retry and gets its echo" {
                 let now = std.sys.Clock.now()
                 if lines.len_linear() == 0 {
                     match try Connection.server_after_retry([9; 32], ctx, b.packet(i), TransportConfig {}, here, from, now) {
-                        .Ok(made) => lines.push_linear(move made),
+                        .Ok(made) => {
+                            lines.push_linear(move made)
+                            continue
+                        },
                         .Err(_) => {
                             retry.clear()
                             let _ = write_retry([9; 32], b.packet(i), from, now, mut retry)?
@@ -652,5 +655,18 @@ test "only so many resets go out in a second" {
             for _ in 0..10u64 { if r.answer(packet.view_of(), mut out, now) > 0 { given += 1 } }
             assert given == if now == 999_999_999 { 0 } else { 3 }
         }
+    }
+}
+
+// From blood-iroh v0.2.1 (1a8c323), vendor/quic/server_policy_tests.blood: see native/LICENSE.quic.
+test "a client's first packet goes to an id of eight bytes at least, and is 1,200 bytes long" {
+    for len in 0..21u64 {
+        let packet = std.bytes.Bytes.new()
+        let cid = bquic.wire.ConnectionId.from_bytes(std.bytes.Bytes.zeroed(len))?
+        let _ = bquic.wire.put_long_header(mut packet, .Initial, cid, bquic.wire.ConnectionId.from_bytes([7u8; 8])?, b"", 0, 1)
+        packet.resize(1_200, 0xaa)
+        assert (try first_packet(packet)).is_ok() == (len >= 8)
+        packet.truncate(1_199)
+        assert (try first_packet(packet)) is .Err(.ProtocolError { .. })
     }
 }

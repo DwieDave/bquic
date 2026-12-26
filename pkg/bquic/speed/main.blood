@@ -119,9 +119,9 @@ priv fn take(at: std.sys.SocketAddr, args: Vec<str>) needs { bquic.native.Native
         if e.burst.len() > 0 { first = e.burst.addr(0) }
     }
     let .Some(from) = first else { return }
-    let c = bquic.Connection.server_with_tls(ctx, e.burst.packet(0), config(args), at, from, std.sys.Clock.now())?
+    let c = bquic.Connection.server_marked(ctx, .None, e.burst.packet(0), e.burst.ecn(0), config(args), at, from, std.sys.Clock.now())?
     defer c.destroy()
-    for i in 0..e.burst.len() { c.read_marked(e.burst.packet(i), e.burst.ecn(i), at, from, std.sys.Clock.now())? }
+    for i in 1..e.burst.len() { c.read_marked(e.burst.packet(i), e.burst.ecn(i), at, from, std.sys.Clock.now())? }
     let got = std.bytes.Bytes.new()
     let (heard, start, early, since) = (0u64, 0u64, 0u64, 0u64)
     while !c.is_draining() && !c.is_closed() {

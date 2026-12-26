@@ -1,0 +1,203 @@
+/// A client and a server with a UDP socket, a poller and the system's clock. All they do goes through the public functions of
+/// `bquic`: whoever has sockets already takes a `bquic.Connection` itself.
+namespace bquic.live
+
+priv const MS: u64 = 1_000_000
+
+/// So many bursts are read before anything else has its turn.
+priv const ROUNDS: u64 = 8
+
+priv fn io(e: std.sys.IoError) -> bquic.Error { .IoError { detail: "network error (${e.kind})" } }
+
+linear struct Port {
+    fd: std.os.Fd,
+    here: std.sys.SocketAddr,
+    poller: std.sys.Poller,
+    ready: Vec<std.sys.PollEvent>,
+    out: bquic.Burst,
+    got: bquic.Burst,
+}
+
+fn Port.open(at: std.sys.SocketAddr) -> Port needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { bquic.Error } {
+    let fd = std.sys.bind_udp(at) catch { e => fail io(e) }
+    errdefer std.sys.Net.close_quiet(move fd)
+    if std.sys.Net.native_fd(fd) is .None { fail .IoError { detail: "this needs the system's own sockets" } }
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
+    bquic.tune(fd)
+    let here = at.with_port(std.sys.Net.local_port(fd) catch { e => fail io(e) })
+    let poller = std.sys.Poll.open() catch { e => fail io(e) }
+    errdefer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail io(e) }
+    Port { fd, here, poller, ready: [], out: bquic.Burst.new(), got: bquic.Burst.new() }
+}
+
+fn Port.close(move p: Port) needs { std.sys.Net, std.sys.Poll } {
+    let Port { fd, poller, .. } = move p
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends what `c` has to send now. What the socket has no room for is lost, as any packet can be.
+fn Port.flush(mut p: Port, mut c: bquic.Connection, now: u64) needs { bquic.native.Native } fails { bquic.Error } {
+    loop {
+        let more = c.write_burst(mut p.out, now)?
+        let i: u64 = 0
+        while i < p.out.len() {
+            let n = p.out.alike(i)
+            p.out.send(p.fd, i, n)
+            i += n
+        }
+        if !more { return }
+    }
+}
+
+/// Waits until something comes, or for `ns`.
+fn Port.wait(mut p: Port, ns: u64) needs { std.sys.Poll } fails { bquic.Error } {
+    if ns > 0 { let _ = std.sys.Poll.wait(mut p.poller, mut p.ready, .Some(ns)) catch { e => fail io(e) } }
+}
+
+/// One connection to a server. Linear: release it with `close`, or with `destroy`, which says nothing to the server.
+pub linear struct Client {
+    priv port: Port,
+    priv tls: bquic.ClientTlsCtx,
+    priv conn: bquic.Connection,
+    priv to: std.sys.SocketAddr,
+}
+
+/// Connects to `remote` and waits for the end of the handshake, as long as `handshake_timeout_ms` allows.
+pub fn Client.connect(remote: std.sys.SocketAddr, config: bquic.ClientConfig) -> Client needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+    let c = begin(remote, config)?
+    errdefer c.destroy()
+    while !c.conn.is_handshake_completed() { c.drive_once(50)? }
+    c
+}
+
+priv fn begin(remote: std.sys.SocketAddr, config: bquic.ClientConfig) -> Client needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+    let port = Port.open(if remote.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) })?
+    errdefer port.close()
+    let tls = bquic.ClientTlsCtx.new(config)?
+    errdefer tls.close()
+    let conn = bquic.Connection.client_with_tls(tls, config.server_name, config.transport, port.here, remote, std.sys.Clock.now())?
+    Client { port, tls, conn, to: remote }
+}
+
+pub fn Client.local_addr(c: Client) -> std.sys.SocketAddr { c.port.here }
+pub fn Client.remote_addr(c: Client) -> std.sys.SocketAddr { c.to }
+pub fn Client.negotiated_alpn(c: Client) -> Option<str> needs { bquic.native.Native } { c.conn.negotiated_alpn() }
+pub fn Client.stats(c: Client) -> bquic.ConnStats { c.conn.stats() }
+pub fn Client.remote_params(c: Client) -> Option<bquic.RemoteParams> { c.conn.remote_params() }
+pub fn Client.is_closed(c: Client) -> bool { c.conn.is_closed() }
+pub fn Client.close_info(c: Client) -> Option<bquic.CloseInfo> { c.conn.close_info() }
+pub fn Client.max_datagram_size(c: Client) -> u64 { c.conn.max_datagram_size() }
+pub fn Client.stream_state(c: Client, id: bquic.wire.StreamId) -> bquic.StreamState fails { bquic.Error } { c.conn.stream_state(id)? }
+pub fn Client.next_event(mut c: Client) -> Option<bquic.Event> { c.conn.next_event() }
+
+// What these ask for goes out with the next `flush` or `drive_once`.
+
+pub fn Client.open_bidi_stream(mut c: Client) -> bquic.wire.StreamId fails { bquic.Error } { c.conn.open_bidi_stream()? }
+pub fn Client.open_uni_stream(mut c: Client) -> bquic.wire.StreamId fails { bquic.Error } { c.conn.open_uni_stream()? }
+pub fn Client.stream_write(mut c: Client, id: bquic.wire.StreamId, data: [u8], fin: bool) -> u64 fails { bquic.Error } { c.conn.stream_write(id, data, fin)? }
+pub fn Client.stream_read(mut c: Client, id: bquic.wire.StreamId, mut out: std.bytes.Bytes, max_bytes: u64) -> bquic.StreamRead fails { bquic.Error } { c.conn.stream_read(id, mut out, max_bytes)? }
+pub fn Client.recv_datagram(mut c: Client, mut out: std.bytes.Bytes) -> Option<u64> fails { bquic.Error } { c.conn.recv_datagram(mut out)? }
+pub fn Client.initiate_key_update(mut c: Client) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } { c.conn.initiate_key_update(std.sys.Clock.now())? }
+
+// These send at once.
+
+pub fn Client.stream_finish(mut c: Client, id: bquic.wire.StreamId) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+    c.conn.stream_finish(id)?
+    c.flush()?
+}
+
+pub fn Client.stream_reset(mut c: Client, id: bquic.wire.StreamId, app_error_code: u64) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+    c.conn.stream_reset(id, app_error_code)?
+    c.flush()?
+}
+
+pub fn Client.stream_stop_sending(mut c: Client, id: bquic.wire.StreamId, app_error_code: u64) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+    c.conn.stream_stop_sending(id, app_error_code)?
+    c.flush()?
+}
+
+pub fn Client.send_datagram(mut c: Client, data: [u8]) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+    c.conn.send_datagram(data)?
+    c.flush()?
+}
+
+/// Writes all of `data`, and waits while there is no room for it.
+pub fn Client.stream_write_all(mut c: Client, id: bquic.wire.StreamId, data: [u8], fin: bool) needs { bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+    let at = c.conn.stream_write(id, data, fin)?
+    while at < data.len() {
+        c.drive_once(50)?
+        at += c.conn.stream_write(id, data[at..data.len()], fin)?
+    }
+    c.flush()?
+}
+
+/// Appends to `out` what comes on `id` until its end, or until it is `max_bytes`, and says how much it was.
+pub fn Client.stream_read_to_end(mut c: Client, id: bquic.wire.StreamId, mut out: std.bytes.Bytes, max_bytes: u64, timeout_ms: u64) -> u64 needs { bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+    let (got, until) = (0u64, after(std.sys.Clock.now(), timeout_ms))
+    loop {
+        let r = c.conn.stream_read(id, mut out, max_bytes - got)?
+        got += r.bytes_read
+        if r.fin || got >= max_bytes { return got }
+        let now = std.sys.Clock.now()
+        if now >= until { fail .Timeout }
+        c.drive_once((until - now) / MS + 1)?
+    }
+}
+
+pub fn Client.flush(mut c: Client) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } { c.port.flush(mut c.conn, std.sys.Clock.now())? }
+
+/// Sends, takes in what came, after waiting up to `timeout_ms` for something, and sends again. Fails when the connection is over.
+pub fn Client.drive_once(mut c: Client, timeout_ms: u64) needs { bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+    c.flush()?
+    if !c.take_in()? {
+        let now = std.sys.Clock.now()
+        let due = c.conn.next_expiry_ns() ?? std.u64.MAX
+        c.port.wait(std.num.min(std.u64.saturating_sub(due, now), std.u64.saturating_mul(timeout_ms, MS)))?
+        let _ = c.take_in()?
+    }
+    let now = std.sys.Clock.now()
+    if c.conn.next_expiry_ns() is .Some(at) && at <= now { c.conn.handle_expiry(now)? }
+    c.flush()?
+    if c.conn.close_info() is .Some(why) { fail .Closed { is_application: why.is_application, code: why.code, reason: why.reason } }
+    if c.conn.is_closed() { fail .Draining }
+}
+
+/// Whether anything came.
+priv fn Client.take_in(mut c: Client) -> bool needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+    for round in 0..ROUNDS {
+        c.port.got.receive(c.port.fd)?
+        let now = std.sys.Clock.now()
+        for i in 0..c.port.got.len() {
+            let r = try c.conn.read_marked(c.port.got.packet(i), c.port.got.ecn(i), c.port.here, c.to, now)
+            if r is .Err(e) {
+                // The server is told why.
+                let _ = try c.flush()
+                fail e
+            }
+        }
+        if c.port.got.len() < bquic.BURST { return round > 0 || c.port.got.len() > 0 }
+    }
+    true
+}
+
+/// Says goodbye. `c` still has to be released.
+pub fn Client.send_close(mut c: Client, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
+    let bye = std.bytes.Bytes.new()
+    if (try c.conn.close(app_error_code, reason, mut bye, std.sys.Clock.now())) is .Ok(n) && n > 0 { let _ = try std.sys.Net.send_to(c.port.fd, c.to, bye.view_of()) }
+}
+
+pub fn Client.close(move c: Client, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    c.send_close(app_error_code, reason)
+    c.destroy()
+}
+
+pub fn Client.destroy(move c: Client) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    let Client { port, tls, conn, .. } = move c
+    conn.destroy()
+    tls.close()
+    port.close()
+}
+
+priv fn after(now: u64, ms: u64) -> u64 { std.u64.saturating_add(now, std.u64.saturating_mul(ms, MS)) }

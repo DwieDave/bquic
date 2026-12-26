@@ -76,6 +76,7 @@ fn Web.step(mut p: Web) needs { bquic.native.Native } fails { Error } {
         if i == p.ends.len_linear() {
             let made = Connection.server_with_tls(p.ctx, f.bytes.view_of(), p.config, f.to, f.from, p.now)?
             p.ends.push_linear(move made)
+            continue
         }
         p.ends[i].read_packet(f.bytes.view_of(), f.to, f.from, p.now)?
     }
@@ -180,7 +181,7 @@ test "when a line is cut, everything goes over the other" {
         // And when that one is cut too, it is over for both.
         p.cut.push(end_at(2))
         while (try p.step()).is_ok() {}
-        assert p.ends[0].is_closed() || p.ends[1].is_closed()
+        assert p.ends[0].life == .Closed || p.ends[1].life == .Closed
     }
 }
 

@@ -467,7 +467,7 @@ static void say_why(SSL *ssl, uint8_t *why, size_t cap) {
         explain(why, cap, "TLS failed");
         return;
     }
-    snprintf((char *)why, cap, "certificate verify failed: %s", X509_verify_cert_error_string(verdict));
+    snprintf((char *)why, cap, "%s", verdict == X509_V_ERR_RPK_UNTRUSTED ? "the peer holds another key" : X509_verify_cert_error_string(verdict));
     ERR_clear_error();
 }
 
@@ -537,6 +537,15 @@ size_t bquic_tls_alpn(void *tls, uint8_t *out, size_t cap) {
     unsigned len = 0;
     SSL_get0_alpn_selected(((struct tls *)tls)->ssl, &name, &len);
     if (!name || len > cap) return 0;
+    memcpy(out, name, len);
+    return len;
+}
+
+/* The TLS name of the key exchange both agreed on; 0 before there is one, or without room for it. */
+size_t bquic_tls_group(void *tls, uint8_t *out, size_t cap) {
+    const char *name = SSL_get0_group_name(((struct tls *)tls)->ssl);
+    size_t len = name ? strlen(name) : 0;
+    if (len == 0 || len > cap) return 0;
     memcpy(out, name, len);
     return len;
 }

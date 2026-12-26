@@ -151,10 +151,11 @@ test "iroh takes our 0-RTT when we come back" {
     }
 }
 
-/// The caller's own id, if `packet` is an Initial of version 1. A new one is a new connection, which may well be here before
+/// The caller's own id, if `packet` is an Initial of version 1; its fixed bit may be 0, since we allow that (RFC 9287) and iroh
+/// remembers it with the ticket. A new one is a new connection, which may well be here before
 /// the last word of the one before.
 fn caller_of(packet: [u8]) -> Option<std.bytes.Bytes> {
-    if packet.len < 1_200 || packet[0] & 0xf0 != 0xc0 { return .None }
+    if packet.len < 1_200 || packet[0] & 0xb0 != 0x80 { return .None }
     let at = 6 + packet[5].to_u64()
     let id = std.bytes.Bytes.new()
     id.push_bytes(packet[at + 1..at + 1 + packet[at].to_u64()])
@@ -190,8 +191,10 @@ test "iroh comes back to us with 0-RTT, taken or not" {
                     let who = caller_of(b.packet(i)) ?? last_id.clone()
                     if n < 2 && who.view_of() != last_id.view_of() {
                         last_id = move who
-                        let made = if n == 0 || same { Connection.server_with_tls(ctx, b.packet(i), config, here, from, std.sys.Clock.now())? } else { Connection.server_with_tls(fresh, b.packet(i), config, here, from, std.sys.Clock.now())? }
+                        let now = std.sys.Clock.now()
+                        let made = if n == 0 || same { Connection.server_marked(ctx, .None, b.packet(i), b.ecn(i), config, here, from, now)? } else { Connection.server_marked(fresh, .None, b.packet(i), b.ecn(i), config, here, from, now)? }
                         lines.push_linear(move made)
+                        continue
                     }
                     if lines.len_linear() > 0 { lines[lines.len_linear() - 1].read_marked(b.packet(i), b.ecn(i), here, from, std.sys.Clock.now())? }
                 }
@@ -271,6 +274,7 @@ test "iroh connects to us and gets its echo" {
                 if lines.len_linear() == 0 {
                     let made = Connection.server_with_tls(ctx, b.packet(i), TransportConfig { max_paths: 8 }, here, from, std.sys.Clock.now())?
                     lines.push_linear(move made)
+                    continue
                 }
                 lines[0].read_packet(b.packet(i), here, from, std.sys.Clock.now())?
             }
@@ -451,6 +455,7 @@ test "iroh opens a direct path to us" {
                 if lines.len_linear() == 0 {
                     let made = Connection.server_with_tls(ctx, b.packet(i), TransportConfig { max_paths: 8, max_peer_addresses: 32 }, here, from, std.sys.Clock.now())?
                     lines.push_linear(move made)
+                    continue
                 }
                 lines[0].read_packet(b.packet(i), here, from, std.sys.Clock.now())?
             }

@@ -9,6 +9,7 @@ The source is written from the RFCs and drafts of the IETF. No code of another Q
 | What | From | License | Text |
 |---|---|---|---|
 | `pkg/bquic/native/udp.c`, `pkg/bquic/burst.blood` and its tests: UDP in bursts | the package `quic` of [Blood](https://github.com/anomalyco/blood), Copyright (c) 2026 Anomaly, as changed in blood-iroh | MIT | [`pkg/bquic/native/LICENSE.quic`](pkg/bquic/native/LICENSE.quic) |
+| Tests that show bquic can stand in for that package: `pkg/bquic/from_quic`, `pkg/bquic/live/endpoint_tests.blood`, `pkg/bquic/live/policy_tests.blood`, one in `pkg/bquic/parts_tests.blood` | the same package, as in blood-iroh v0.2.1 (1a8c323) | MIT | the same |
 
 ## In the built libraries, `pkg/bquic/native`
 
