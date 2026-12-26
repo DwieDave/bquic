@@ -540,6 +540,19 @@ pub fn Connection.set_path_backup(mut c: Connection, id: u32, backup: bool) fail
     c.owe(.Status { path: id })
 }
 
+/// Client only, for one that sends its first packets to several addresses of the server at once: the answer came from `remote`
+/// to `local`, and path 0 is there from now on. Nothing else changes: ids, window, round trip and timers stay, and nobody is
+/// asked. It may be called once a packet of the server was read, and until the handshake is confirmed, which takes a round trip
+/// more than its end. Later a path is opened, or `migrate` moves it.
+pub fn Connection.answered_from(mut c: Connection, local: std.sys.SocketAddr, remote: std.sys.SocketAddr) fails { Error } {
+    c.usable()?
+    let heard = c.met || c.retry_scid is .Some(_)
+    if c.role is .Server || c.confirmed || !heard { fail .InvalidState { detail: "only a client, between the first answer and the end of the handshake" } }
+    for i in 0..c.ways.len() { if c.ways[i].id != 0 && c.ways[i].stage != .Spare { fail .InvalidState { detail: "there is another path already" } } }
+    c.ways[0].local = local
+    c.ways[0].remote = remote
+}
+
 /// Client only: tests the way from `local` to `remote` and moves the path in use there once the peer answers. Until then,
 /// and if it never does, everything stays where it is. The server has to allow it (`TransportConfig.allow_migration`).
 pub fn Connection.migrate(mut c: Connection, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now_ns: u64) fails { Error } {

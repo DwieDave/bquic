@@ -280,3 +280,38 @@ test "datagrams go early too, and none is lost on the way out" {
         assert p.ends[0].early_taken() == .Some(true) && p.ends[1].datagrams_in.len() == 100
     }
 }
+
+test "a client that called several addresses stays where the answer came from" {
+    provide { bquic.native.Native } {
+        for early in [true, false] {
+            let p = if early { back_again(early_config(), Line {}, 1)? } else { pair_up(early_config(), Line {}, 1, "echo", "echo")? }
+            defer p.part()
+            assert p.ends[0].can_send_early() == early
+            let id: Option<bquic.wire.StreamId> = .None
+            if early {
+                let i = p.ends[0].open_bidi_stream()?
+                let _ = p.ends[0].stream_write(i, "early", true)?
+                id = .Some(i)
+            }
+            // Nobody has answered yet.
+            assert (try p.ends[0].answered_from(end_at(6), end_at(7))).is_err()
+            while !p.ends[0].met { let _ = p.step()? }
+            // With a first message this short the server's first packets end the handshake at once, and it still can be said.
+            let before = p.ends[0].stats()
+            p.ends[0].answered_from(end_at(6), end_at(7))?
+            let after = p.ends[0].stats()
+            assert p.ends[0].remote_addr() == .Some(end_at(7)) && after.smoothed_rtt_ns == before.smoothed_rtt_ns && after.cwnd == before.cwnd && after.bytes_in_flight == before.bytes_in_flight
+            assert (try p.ends[1].answered_from(end_at(6), end_at(7))).is_err()
+            p.shake_hands()?
+            p.run(300)?
+            assert p.ends[0].addressed() == (end_at(6), end_at(7)) && p.ends[0].confirmed && p.ends[0].stats().pkt_lost == 0
+            assert !early || p.ends[0].early_taken() == .Some(true)
+            if id is .Some(i) {
+                let got = std.bytes.Bytes.new()
+                assert p.ends[1].stream_read(i, mut got, 100)?.fin && got.view_of() == b"early"
+            }
+            // Now it is too late.
+            assert (try p.ends[0].answered_from(end_at(0), end_at(1))).is_err() && p.ends[0].remote_addr() == .Some(end_at(7))
+        }
+    }
+}
