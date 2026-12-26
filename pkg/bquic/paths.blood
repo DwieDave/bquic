@@ -378,7 +378,8 @@ fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic.native.Native
                 c.ways[w].net.amplification_blocked(false, now)
             } else if c.ways[w].asks >= TRIES {
                 c.ways[w].ask_at = NEVER
-                if !c.ways[w].proven && c.multi && c.has_other(w) { c.leave(w, POOR, now) }
+                // One that never opened too, though we know the address: whoever opens a path hears that it failed.
+                if (!c.ways[w].proven || !c.ways[w].told) && c.multi && c.has_other(w) { c.leave(w, POOR, now) }
             }
         }
     }

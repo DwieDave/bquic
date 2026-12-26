@@ -120,3 +120,15 @@ test "a client that only listens gets the output though somebody was quicker wit
 test "a client that only listens gets the output though its address has changed" {
     provide { bquic.native.Native } { for paths in [0u64, 8] { assert (printed_after(true, paths)? ?? 99_999) < 1_000 } }
 }
+
+test "a second path to the same address that never opens is given up, also without an idle time for paths" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(TransportConfig { path_idle_ms: 0, path_keep_alive_ms: 0, ..several() }, mut t)?
+        defer p.part()
+        p.deaf = .Some(end_at(2))
+        let id = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+        p.go(mut t, 60_000)?
+        assert !t.told[0].contains(.PathOpened { id }) && t.told[0].contains(.PathClosed { id, code: POOR })
+    }
+}
