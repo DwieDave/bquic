@@ -144,6 +144,15 @@ test "when long packets stop arriving, short ones are sent" {
     assert p.packet_size() == LEAST_PACKET
 }
 
+test "no packet is longer than the peer takes, after a move neither" {
+    let p = Path.new(Config { client: true, packet: 1_400, seed: 1 }, 0)
+    p.peer_max_payload(1_300)
+    assert p.packet_size() == 1_300
+    p.moved(MS)
+    p.confirmed()
+    assert p.packet_size() == 1_300 && p.packet_probe(MS) == .None
+}
+
 test "whatever a peer acknowledges fails or counts, and never traps" (seed: u64) {
     // Even seeds: a peer that names only what was sent, so every byte has to be accounted for at the end.
     let honest = seed % 2 == 0

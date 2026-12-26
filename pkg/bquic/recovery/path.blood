@@ -564,7 +564,7 @@ pub fn Path.amplification_blocked(mut p: Path, blocked: bool, now: u64) {
 
 /// The path leads another way now. Packet numbers go on; everything measured starts anew.
 pub fn Path.moved(mut p: Path, now: u64) {
-    let packet = std.num.max(p.config.packet, LEAST_PACKET)
+    let packet = std.num.min(std.num.max(p.config.packet, LEAST_PACKET), p.mtu.most)
     let window = first_window(packet)
     p.epoch = p.epoch.wrapping_add(1)
     p.in_flight = 0
