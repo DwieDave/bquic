@@ -160,12 +160,13 @@ priv fn port(args: Vec<str>, name: str, or: u16) -> u16 fails { std.Malformed, s
 
 /// `take` listens on [::1]:45002 and `keys` goes from 127.0.0.1:45001 to 127.0.0.1:45003, where `line.c` stands between them;
 /// `at=`, `from=` and `to=` name other ports. After that `long` (12 s beside the stream, not 5), `longer` (40 s), `seconds=N`, `plain` (the
-/// stream from the first moment and no keys), `cubic`, `window=BYTES` (a stream's may grow to that) and `each` (says every key).
+/// stream from the first moment and no keys), `direct` (nothing stands between them: `take direct`, `keys to=45002`), `cubic`, `window=BYTES` (a stream's may grow to that) and `each` (says every key).
 pub fn main() -> u8 fails { bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     provide { std.sys.Host, bquic.native.Native } {
         let args = std.os.args()
         if args.contains("take") {
-            take(std.sys.SocketAddr.localhost_v6(port(args, "at", 45_002)?), args)?
+            let at = port(args, "at", 45_002)?
+            take(if args.contains("direct") { std.sys.SocketAddr.localhost(at) } else { std.sys.SocketAddr.localhost_v6(at) }, args)?
         } else if args.contains("keys") {
             keys(std.sys.SocketAddr.localhost(port(args, "to", 45_003)?), port(args, "from", 45_001)?, args)?
         } else {
