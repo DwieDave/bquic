@@ -80,7 +80,7 @@ pub fn Server.drive_once(mut s: Server, timeout_ms: u64) needs { bquic.native.Na
     for i in 0..s.peers.len_linear() {
         if s.peers[i].conn.next_expiry_ns() is .Some(at) && at <= now {
             // When that ends it, `flush_all` sees so.
-            let _ = try s.peers[i].conn.handle_expiry(now)
+            s.peers[i].conn.handle_expiry(now) ?? ()
             s.peers[i].dirty = true
         }
     }
@@ -128,14 +128,14 @@ fn Server.take_packet(mut s: Server, packet: [u8], ecn: bquic.recovery.Ecn, from
     let .Ok(h) = try bquic.wire.parse_packet_header(packet, bquic.CID_LEN) else { return }
     if s.by_cid.lookup(key(s.secret, h.dcid)) is .Some(id) && s.places.lookup(id) is .Some(i) {
         // A client that breaks the rules is told so and let go of in `flush_all`.
-        let _ = try s.peers[i].conn.read_marked(packet, ecn, s.port.here, from, now)
+        s.peers[i].conn.read_marked(packet, ecn, s.port.here, from, now) ?? ()
         s.peers[i].dirty = true
         return
     }
     if packet.len() < bquic.MIN_INITIAL_UDP_PAYLOAD { return }
     if h.kind is .Unknown {
         let answer = std.bytes.Bytes.new()
-        if (try bquic.write_version_negotiation(h.scid.to_bytes(), h.dcid.to_bytes(), mut answer)) is .Ok(_) { let _ = try std.sys.Net.send_to(s.port.fd, from, answer.view_of()) }
+        if (try bquic.write_version_negotiation(h.scid.to_bytes(), h.dcid.to_bytes(), mut answer)) is .Ok(_) { let _ = std.sys.Net.send_to(s.port.fd, from, answer.view_of()) ?? 0 }
         return
     }
     if !(h.kind is .Initial) || s.peers.len_linear() >= s.most { return }
@@ -230,7 +230,7 @@ pub fn Server.close_conn(mut s: Server, conn_id: u64, app_error_code: u64, reaso
 priv fn Server.say_bye(mut s: Server, i: u64, code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
     let bye = std.bytes.Bytes.new()
     let n = try s.peers[i].conn.close(code, reason, mut bye, std.sys.Clock.now())
-    if n is .Ok(_) && !bye.is_empty() && s.peers[i].conn.remote_addr() is .Some(to) { let _ = try std.sys.Net.send_to(s.port.fd, to, bye.view_of()) }
+    if n is .Ok(_) && !bye.is_empty() && s.peers[i].conn.remote_addr() is .Some(to) { let _ = std.sys.Net.send_to(s.port.fd, to, bye.view_of()) ?? 0 }
 }
 
 /// Says goodbye to all, with the code 0.

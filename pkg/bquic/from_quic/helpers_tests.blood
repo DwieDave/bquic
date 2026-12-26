@@ -21,6 +21,7 @@ priv fn conn_read_packet_accepted(mut c: bquic.Connection, pkt: [u8], local_addr
     c.stats().pkt_recv > before
 }
 
+@derive(Copy)
 priv struct Decoded { value: u64, len: u64 }
 
 priv fn encode_varint(value: u64, mut out: std.bytes.Bytes) -> u64 {
