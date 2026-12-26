@@ -49,7 +49,7 @@ To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and
 | `ClientConfig.alpn`, `ServerConfig.alpn` | `["h3"]` unless set | has to be named | bquic knows no application |
 | Text in `TlsError` for a wrong raw key | `TLS 1.3 handshake or verification failed` | `the peer holds another key` | It says what is wrong. Compare the kind, not the text |
 | `CongestionControl.Reno` | there | none | CUBIC is no slower than it (RFC 9438, 4.3), and biroh does not offer it |
-| Congestion control unless set | `.Cubic` | `.Cubic` | No difference. biroh sets `Config.congestion` itself, and its default there is `.Bbr` |
+| Congestion control unless set | `.Cubic` | `.Cubic` | No difference. biroh sets `Config.congestion` itself |
 | BBR's measuring of the line, every ten seconds | halves its window each time | not while the round trip stays the shortest it has seen | Nothing new would be learned. A key pressed beside a stream does not wait for it |
 | `ConnStats` | | also `probe_rtts` | |
 | Keys for Wireshark (`SSLKEYLOGFILE`) | none | none, on purpose | It would write every connection's keys to a file, in programs whose users did not ask for it. Should debugging need it, then as a switch when building tests, never as an environment variable of a shipped program |
