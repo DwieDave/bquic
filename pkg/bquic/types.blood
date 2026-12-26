@@ -183,6 +183,8 @@ pub struct RemoteParams {
 @derive(Copy, Eq, Show)
 pub enum Event {
     HandshakeCompleted,
+    /// The peer knows that it is completed, too. A server learns both at once.
+    HandshakeConfirmed,
     StreamOpened { id: bquic.wire.StreamId },
     /// There is something to read, or the end. Told once until `stream_read` has taken all there is.
     StreamReadable { id: bquic.wire.StreamId, fin: bool },
@@ -203,7 +205,7 @@ pub enum Event {
     ScidsChanged,
     /// The peer has answered on this path.
     PathOpened { id: u32 },
-    /// One side gave the path up. The connection goes on over the others.
+    /// One side gave the path up. The connection goes on over the others. `Connection.path_stats` still answers for a while.
     PathClosed { id: u32, code: u64 },
     /// The peer says whether the path is only for when no other is left.
     PathStatus { id: u32, backup: bool },
