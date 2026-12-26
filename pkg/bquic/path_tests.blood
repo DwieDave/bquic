@@ -360,3 +360,122 @@ test "a stream that is held back leaves nothing behind when it is reset" {
         assert p.ends[0].streams.slots.len() < 100 && p.ends[0].streams.bound <= 64
     }
 }
+
+/// The draft, section 2.1: PROTOCOL_VIOLATION.
+test "several paths without connection ids are a violation of the protocol" {
+    provide { bquic.native.Native } {
+        let p = pair_up(several(), Line {}, 1, "echo", "echo")?
+        defer p.part()
+        // A client whose id has no bytes, and that says so.
+        let none = bquic.wire.ConnectionId.empty()
+        let params = std.bytes.Bytes.new()
+        bquic.wire.Params { initial_scid: .Some(none), initial_max_path_id: .Some(3) }.encode(mut params)
+        let ctx = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
+        defer ctx.close()
+        std.mem.replace(mut p.ends[0].tls, Tls.client(ctx, "", params.view_of(), "")?).close()
+        p.ends[0].ways[0].mine[0].cid = none
+        p.ends[0].crypto[INITIAL] = Crypto { out: Sending.new(NEVER), into: Receiving.new(65_536, 65_536, p.now) }
+        let state = p.ends[0].tls.step("")
+        assert (try p.ends[0].hear(state, p.now)).is_ok()
+        let all: Vec<std.bytes.Bytes> = []
+        for _ in 0..3u64 {
+            let out = std.bytes.Bytes.new()
+            if p.ends[0].write_packet(mut out, p.now)? == 0 { break }
+            // The packet counts on an id of eight bytes when it fills up to 1,200.
+            for _ in 0..8u64 { out.push_byte(0) }
+            all.push(move out)
+        }
+        let server = Connection.server_with_tls(p.ctx, all[0].view_of(), p.config, end_at(1), end_at(0), p.now)?
+        defer server.destroy()
+        for i in 1..all.len() { let _ = try server.read_packet(all[i].view_of(), end_at(1), end_at(0), p.now) }
+        let .Some(why) = server.bye else { assert false; return }
+        assert why.code == 0x0a
+    }
+}
+
+/// A stateless reset with `token`, as if from the server.
+fn reset_with(token: [u8; 16]) -> std.bytes.Bytes {
+    let reset = std.bytes.Bytes.zeroed(31)
+    reset.set(0, 0x40)
+    reset.push_bytes(token)
+    reset
+}
+
+/// RFC 9000, section 10.3.1: only a token of an id that is in use counts. Whoever saw a closed path's id on the wire can make the
+/// peer send its token, to any address.
+test "a stateless reset for a path that was closed does not end the connection" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(several(), false, mut t)?
+        defer p.part()
+        let .Some(token) = p.ends[0].ways[p.ends[0].at_path(1) ?? 0].theirs[0].token else { assert false; return }
+        p.ends[0].close_path(1, 0, p.now)?
+        p.go(mut t, 10)?
+        p.ends[0].read_packet(reset_with(token).view_of(), end_at(2), end_at(1), p.now)?
+        assert p.ends[0].life == .Open
+    }
+}
+
+test "nor does one for an id that was never used, but that of the id in use does" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(several(), false, mut t)?
+        defer p.part()
+        let tried: u64 = 0
+        for w in 0..p.ends[0].ways.len() {
+            for i in 0..p.ends[0].ways[w].theirs.len() {
+                if i == 0 && p.ends[0].ways[w].stage == .Open { continue }
+                let .Some(token) = p.ends[0].ways[w].theirs[i].token else { continue }
+                p.ends[0].read_packet(reset_with(token).view_of(), end_at(0), end_at(1), p.now)?
+                assert p.ends[0].life == .Open
+                tried += 1
+            }
+        }
+        let .Some(token) = p.ends[0].ways[0].theirs[0].token else { assert false; return }
+        p.ends[0].read_packet(reset_with(token).view_of(), end_at(0), end_at(1), p.now)?
+        assert tried > 1 && p.ends[0].is_draining()
+    }
+}
+
+test "of a closed path the application hears nothing more" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(several(), false, mut t)?
+        defer p.part()
+        p.ends[0].close_path(1, 0, p.now)?
+        p.go(mut t, 30)?
+        assert t.told[1].contains(.PathClosed { id: 1, code: 0 })
+        p.slip(0, 0, [.PathStatusBackup { path: 1, seq: 9 }])?
+        p.go(mut t, 100)?
+        assert !t.told[1].contains(.PathStatus { id: 1, backup: true })
+    }
+}
+
+/// RFC 9000, section 8: three times what came from that address.
+test "what comes from elsewhere during the handshake gives no room for the address that nobody has proven" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { handshake_timeout_ms: 25_000 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let (first, second, out, went) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), 0u64)
+        let came = p.ends[0].write_packet(mut first, p.now)?
+        let server = Connection.server_with_tls(p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now)?
+        defer server.destroy()
+        came += p.ends[0].write_packet(mut second, p.now)?
+        if !second.is_empty() { server.read_packet(second.view_of(), end_at(1), end_at(0), p.now)? }
+        let now = p.now
+        for _ in 0..200u64 {
+            loop {
+                out.clear()
+                let n = server.write_packet(mut out, now)?
+                if n == 0 { break }
+                assert server.addressed().1 == end_at(0)
+                went += n
+            }
+            assert went <= 3 * came
+            now = server.next_expiry_ns() ?? std.u64.MAX
+            if (try server.handle_expiry(now)).is_err() { return }
+            // The same bytes from somebody else.
+            server.read_packet(first.view_of(), end_at(1), end_at(5), now)?
+        }
+    }
+}

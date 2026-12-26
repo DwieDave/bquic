@@ -39,7 +39,8 @@ priv fn Connection.way_of(c: Connection, dcid: bquic.wire.ConnectionId, long: bo
 /// `fresh`: it has not waited for keys.
 priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now: u64) needs { bquic.native.Native } fails { Error } {
     let at: u64 = 0
-    while at < pkt.len() {
+    // A goodbye ends the datagram too.
+    while at < pkt.len() && c.life != .Draining && c.life != .Closed {
         let .Ok(h) = try bquic.wire.parse_packet_header(pkt[at..pkt.len()], CID_LEN) else { return }
         if h.kind is .VersionNegotiation {
             // Only an answer to our very first packets counts (RFC 9000, section 6.2).
@@ -54,8 +55,9 @@ priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now:
             fail .VersionNegotiation
         }
         let way = c.way_of(h.dcid, !(h.kind is .Short))
-        if at == 0 && fresh {
-            let w = way ?? 0
+        let w = way ?? 0
+        // Only what came from an address makes room for it (RFC 9000, section 8).
+        if at == 0 && fresh && c.there == c.ways[w].remote {
             c.ways[w].came += pkt.len()
             if c.ways[w].stuck {
                 c.ways[w].stuck = false
@@ -199,10 +201,11 @@ pub fn Connection.initiate_key_update(mut c: Connection, now_ns: u64) needs { bq
     c.turn_keys()
 }
 
-/// Whether it ends in a token that the peer named for an id we use (RFC 9000, section 10.3.1).
+/// Whether it ends in the token of an id that we send to (RFC 9000, section 10.3.1). Those of closed paths and those not used yet
+/// must not count.
 priv fn Connection.is_reset(c: Connection, pkt: [u8]) -> bool {
     if pkt.len() < 21 { return false }
-    for w in c.ways { for t in w.theirs { if t.token is .Some(token) && std.crypto.ct_eq(token, pkt[pkt.len() - 16..pkt.len()]) { return true } } }
+    for w in c.ways { if w.stage == .Open && !w.theirs.is_empty() && w.theirs[0].token is .Some(token) && std.crypto.ct_eq(token, pkt[pkt.len() - 16..pkt.len()]) { return true } }
     false
 }
 
@@ -254,7 +257,10 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
     c.heard_at = now
     c.asked_at = NEVER
     c.ways[w].heard_at = now
-    if c.ways[w].stage == .Spare { c.open_way(w, c.here, c.there, now) }
+    if c.ways[w].stage == .Spare {
+        c.open_way(w, c.here, c.there, now)
+        c.ways[w].came = whole
+    }
     if !c.met && l == INITIAL {
         // The server's own id, instead of the one we made up.
         c.met = true
