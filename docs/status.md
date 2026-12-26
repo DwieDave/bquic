@@ -38,6 +38,8 @@ Found by reading noq's tests and its functions.
 ## Where it leaves the RFCs
 
 - After a gap in the line a connection asks again every two seconds at the latest. RFC 9002, section 6.2.1, lets that time double without end, and then it can take as long again as the gap until it goes on. noq does the same.
+- A client that moves to another address of its own before it went to the one the server prefers asks at one place only. RFC 9000, section 9.6.3, would have it ask at the server's old and its preferred address at once (a SHOULD). It stays connected, and can go to the preferred one with `Connection.migrate`.
+- A server that has gone over to its preferred address still takes new packets at the old one. RFC 9000, section 9.6.2, would have it drop them (a SHOULD).
 
 ## Not verified
 
