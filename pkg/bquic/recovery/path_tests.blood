@@ -3,8 +3,10 @@ namespace bquic.recovery
 priv fn data(pn: u64) -> Packet { Packet { pn, bytes: 1_200, eliciting: true, in_flight: true } }
 
 /// A path past its handshake, with a round trip of `rtt` measured.
-priv fn ready(congestion: Congestion, rtt: u64) -> Path fails { Violation } {
-    let (p, news) = (Path.new(Config { client: true, congestion, seed: 7 }, 0), News {})
+priv fn ready(congestion: Congestion, rtt: u64) -> Path fails { Violation } { ready_with(Config { client: true, congestion, seed: 7 }, rtt)? }
+
+priv fn ready_with(config: Config, rtt: u64) -> Path fails { Violation } {
+    let (p, news) = (Path.new(config, 0), News {})
     p.on_sent(.Initial, data(0), 0)
     p.on_ack(.Initial, [Range { first: 0, last: 0 }], 0, .None, rtt, mut news)?
     p.discard(.Initial, rtt)
@@ -32,6 +34,24 @@ test "three packets later or 9/8 of a round trip later is lost" {
     p.on_ack(.App, [Range { first: 0, last: 4 }], 0, .None, 22 * MS, mut news)?
     assert news.acked.len() == 4
     assert p.stats().in_flight == 0 && p.timer() == NEVER
+}
+
+test "whoever wants it waits longer until a packet counts as lost" {
+    let (p, news) = (ready_with(Config { client: true, seed: 7, loss_packets: 5, loss_time: 2.0 }, 10 * MS)?, News {})
+    for pn in 0..7u64 { p.on_sent(.App, data(pn), 10 * MS) }
+    p.on_ack(.App, [Range { first: 4, last: 4 }], 0, .None, 20 * MS, mut news)?
+    assert news.lost.is_empty() && p.timer() == 30 * MS
+    p.on_ack(.App, [Range { first: 4, last: 5 }], 0, .None, 20 * MS, mut news)?
+    assert news.lost.view_of() == [0u64] && !p.was_late(.App, 0) && p.was_late(.App, 1)
+    p.on_timer(30 * MS, mut news)
+    assert news.lost.view_of() == [1u64, 2, 3]
+    // The largest numbers do no harm: then only time counts.
+    let q = ready_with(Config { client: true, seed: 7, loss_packets: NEVER, loss_time: 100.0, persistent: NEVER }, 10 * MS)?
+    for pn in 0..99u64 { q.on_sent(.App, data(pn), 10 * MS) }
+    q.on_ack(.App, [Range { first: 98, last: 98 }], 0, .None, 20 * MS, mut news)?
+    assert news.lost.is_empty() && q.timer() == 1_010 * MS
+    q.on_timer(1_010 * MS, mut news)
+    assert news.lost.len() == 98 && !news.persistent && q.was_late(.App, 0)
 }
 
 test "the probe timeout doubles, and an answer ends that" {
@@ -113,6 +133,11 @@ test "nothing for three timeouts and then an answer is persistent congestion" {
         p.on_ack(.App, [Range { first: 8, last: 8 }], 0, .None, 341 * MS, mut news)?
         assert news.lost.len() == 8 && news.persistent
         assert p.stats().window <= 5 * 1_200
+        // Not for whoever wants more timeouts for that.
+        let q = ready_with(Config { client: true, congestion: how, seed: 7, persistent: 20 }, 10 * MS)?
+        for pn in 0..9u64 { q.on_sent(.App, data(pn), 11 * MS + pn * 40 * MS) }
+        q.on_ack(.App, [Range { first: 8, last: 8 }], 0, .None, 341 * MS, mut news)?
+        assert news.lost.len() == 8 && !news.persistent
     }
 }
 

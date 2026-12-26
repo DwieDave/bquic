@@ -81,3 +81,37 @@ test "with padding all arrives over a bad line too" {
         for bad in [4_095u64, 16_777_217] { assert (try check_config(TransportConfig { handshake_buffer: bad })).is_err() }
     }
 }
+
+/// Whether a connection can begin with `config`.
+priv fn takes(config: TransportConfig) -> bool needs { bquic.native.Native } fails { Error } {
+    let p = pair_up(config, Line {}, 1, "echo", "echo") catch { Error.InvalidConfig { .. } => return false, _ => ? }
+    p.part()
+    true
+}
+
+test "thresholds for losses that break a connection are refused, others reach every path" {
+    provide { bquic.native.Native } {
+        for bad in [
+            TransportConfig { loss_packets: 2 }, TransportConfig { loss_round_trips: 0.99 }, TransportConfig { loss_round_trips: 101.0 }
+            TransportConfig { loss_round_trips: std.f64.NAN }, TransportConfig { persistent_timeouts: 0 }
+        ] { assert !takes(bad)? }
+        assert takes(TransportConfig { loss_packets: std.u64.MAX, loss_round_trips: 1.0, persistent_timeouts: std.u64.MAX })?
+        // A line that mixes packets up and loses none.
+        let lost: Vec<u64> = []
+        for config in [TransportConfig {}, TransportConfig { loss_packets: 1_000, loss_round_trips: 3.0 }] {
+            let p = pair_up(config, Line { shuffles: 100 }, 3, "echo", "echo")?
+            defer p.part()
+            p.shake_hands()?
+            let id = p.ends[0].open_uni_stream()?
+            let (block, sent, got) = (std.bytes.Bytes.zeroed(300_000), 0u64, std.bytes.Bytes.new())
+            while got.len() < 300_000 && p.now < 60_000 * MS {
+                if sent < 300_000 { sent += p.ends[0].stream_write(id, block.view_of()[sent..300_000], true) catch { Error.WouldBlock => 0, _ => ? } }
+                let _ = p.step()?
+                let _ = try p.ends[1].stream_read(id, mut got, 300_000)
+            }
+            assert got.len() == 300_000
+            lost.push(p.ends[0].stats().pkt_lost)
+        }
+        assert lost[0] > 0 && lost[1] == 0
+    }
+}

@@ -25,6 +25,11 @@ pub struct Config {
     pub packet_most: u64 = 1_452
     /// The round trip until one is measured.
     pub rtt: u64 = INITIAL_RTT
+    /// When a packet counts as lost: when one so many later was acknowledged, or after so many round trips (RFC 9002, section 6.1).
+    pub loss_packets: u64 = PACKET_THRESHOLD
+    pub loss_time: f64 = TIME_THRESHOLD
+    /// After so many timeouts without an answer in between the window begins anew (section 7.6).
+    pub persistent: u64 = PERSISTENT_PTOS
     /// Any number that other connections do not share.
     pub seed: u64
 }
@@ -105,7 +110,7 @@ pub struct Stats {
 
 /// After this many round-trip timeouts in a row nothing longer than every path carries is sent.
 const PTOS_TO_SHRINK: u64 = 3
-const PERSISTENT_PTOS: u64 = 3
+pub const PERSISTENT_PTOS: u64 = 3
 /// The longest wait between two timeouts, and when the connection does not outlive a short silence. noq has the same numbers.
 priv const WAIT_MOST: u64 = 2_000 * MS
 priv const WAIT_MOST_HASTY: u64 = 1_000 * MS
@@ -370,7 +375,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
         p.ptos = 0
     }
     p.waiting_from = now
-    p.spaces[i].trim(p.rtt.loss_delay() + p.pto(), now)
+    p.spaces[i].trim(p.rtt.loss_delay(p.config.loss_time) + p.pto(), now)
 }
 
 priv fn Path.start_recovery(mut p: Path, now: u64) {
@@ -408,10 +413,10 @@ priv fn Path.follow_cubic(mut p: Path, packet: u64) {
 
 /// Finds what is lost in space `i` and tells everyone.
 priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
-    p.spaces[i].find_lost(p.rtt.loss_delay(), now, mut news.lost)
+    p.spaces[i].find_lost(p.config.loss_packets, p.rtt.loss_delay(p.config.loss_time), now, mut news.lost)
     if news.lost.is_empty() { return }
     let (long, first, answered) = (false, NEVER, p.recovering)
-    let (last_pn, limit) = (0u64, PERSISTENT_PTOS * p.pto())
+    let (last_pn, limit) = (0u64, std.u64.saturating_mul(p.config.persistent, p.pto()))
     for pn in news.lost {
         let s = p.spaces[i].slots[p.spaces[i].at(pn)]
         if s.epoch != p.epoch || !s.in_flight { continue }
@@ -652,7 +657,7 @@ pub fn Path.moved(mut p: Path, now: u64) {
 /// Whether a packet given up now was so for the time it took, and not only for later ones that arrived.
 pub fn Path.was_late(p: Path, space: Space, pn: u64) -> bool {
     let i = space.index()
-    p.spaces[i].largest_acked == NEVER || p.spaces[i].largest_acked < pn + PACKET_THRESHOLD
+    p.spaces[i].largest_acked == NEVER || p.spaces[i].largest_acked < std.u64.saturating_add(pn, p.config.loss_packets)
 }
 
 /// Three probe timeouts in a row went by, and since then nothing that we sent here was acknowledged.

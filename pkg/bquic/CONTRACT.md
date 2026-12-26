@@ -161,6 +161,8 @@ When the peer says goodbye, one `write_packet` more has something to send: the a
 
 New, for settings: `TransportConfig.initial_rtt_ms`, `.initial_packet_size`, `.packet_size_search`, `.send_window` (all streams together), `.datagram_send_buffer` and `.datagram_receive_buffer` (bytes, each datagram counts 64 more than it is long). While connected: `Connection.set_max_streams(uni, n)`, `.set_receive_window(n)`, `.set_send_window(n)`; a limit that the peer was told is never taken back. `Connection.send_datagram(data, drop_oldest)`: without the second it fails with `WouldBlock` when full, and `Event.DatagramWritable` says when there is room. `TransportConfig.allow_spin` (the spin bit; off, where noq has it on), `.pad_packets` (each packet with more than an ACK as long as the path takes) and `.handshake_buffer`.
 
+New, for losses: `TransportConfig.loss_packets` (3) and `.loss_round_trips` (1.125) say when a packet counts as lost: when one so many later has arrived, or after so many round trips. `.persistent_timeouts` (3) says after how many timeouts without an answer sending begins anew. Below 3, below 1 or above 100, and 0 are `InvalidConfig`.
+
 New, to look at a connection: `Connection.path_stats(id)`. New, for the application's own keys: `Connection.export_keying_material(label, context, len)`.
 
 New, for ACKs (draft-ietf-quic-ack-frequency): `TransportConfig.ack_frequency`, an `AckFrequency { threshold, max_delay_ms, reorder }`, asks the peer how often to acknowledge, if it takes such wishes. Fewer ACKs cost both sides less, and a loss is noticed later. Without it nothing is asked. We always take the wishes of a peer, and then its word goes before our own rule: also the first ECN mark of a row is told at once, and not each one.

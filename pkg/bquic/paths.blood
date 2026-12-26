@@ -49,6 +49,7 @@ fn new_net(role: bquic.wire.Role, config: TransportConfig, now: u64) -> bquic.re
         packet: std.num.min(config.initial_packet_size, JUMBO)
         packet_most: std.num.min(if config.packet_size_search { config.max_udp_payload_size } else { config.initial_packet_size }, JUMBO)
         rtt: config.initial_rtt_ms * MS
+        loss_packets: config.loss_packets, loss_time: config.loss_round_trips, persistent: config.persistent_timeouts
         seed: std.bytes.load_u64_le(random16(), 0)
     }, now)
 }

@@ -45,6 +45,12 @@ pub struct TransportConfig {
     pub packet_size_search: bool = true,
     /// The round trip until one is measured: it says when what was sent first is sent again.
     pub initial_rtt_ms: u64 = 333,
+    /// When a packet counts as lost: when one so many later has arrived, or after so many round trips. More is for lines that mix
+    /// packets up, and finds real losses later. From 3, and from 1 to 100.
+    pub loss_packets: u64 = 3,
+    pub loss_round_trips: f64 = 1.125,
+    /// After so many timeouts in which nothing arrived, sending begins anew with the smallest window. From 1.
+    pub persistent_timeouts: u64 = 3,
     pub enable_datagrams: bool = false,
     pub max_datagram_frame_size: u64 = 65_536,
     /// How much may wait to be sent, and to be read. Each datagram counts as its length and 64 bytes.

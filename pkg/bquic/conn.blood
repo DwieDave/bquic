@@ -307,6 +307,9 @@ fn check_config(c: TransportConfig) fails { Error } {
     if c.max_udp_payload_size < 1_200 || c.max_udp_payload_size > 65_527 { fail .InvalidConfig { detail: "max_udp_payload_size has to be from 1200 to 65527" } }
     if c.initial_packet_size < 1_200 || c.initial_packet_size > c.max_udp_payload_size { fail .InvalidConfig { detail: "initial_packet_size has to be from 1200 to max_udp_payload_size" } }
     if c.handshake_buffer < 4_096 || c.handshake_buffer > 16_777_216 { fail .InvalidConfig { detail: "handshake_buffer has to be from 4096 to 16777216" } }
+    if c.loss_packets < 3 || !(c.loss_round_trips >= 1.0 && c.loss_round_trips <= 100.0) || c.persistent_timeouts == 0 {
+        fail .InvalidConfig { detail: "loss_packets has to be at least 3, loss_round_trips from 1 to 100, persistent_timeouts at least 1" }
+    }
     if c.initial_rtt_ms == 0 || c.initial_rtt_ms > 60_000 { fail .InvalidConfig { detail: "initial_rtt_ms has to be from 1 to 60000" } }
     let most = bquic.wire.MAX_VARINT
     if c.initial_max_data > most || c.initial_max_stream_data_bidi_local > most || c.initial_max_stream_data_bidi_remote > most || c.initial_max_stream_data_uni > most
