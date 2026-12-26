@@ -32,7 +32,6 @@ Measured at 0.1.0 on a busy Mac, over UDP on loopback through `line.c`: a stream
 Found by reading noq's tests and its functions.
 
 - Lists of certificates that were taken back, and a check of the application's own while the handshake runs. It can read `peer_certs` once a client is connected, and close.
-- Settings for when a packet counts as lost, for the length search beyond on and off, for a fixed top rate, and Reno.
 - A congestion control of the application's own, and a log of the keys, for Wireshark.
 
 ## Where it leaves the RFCs

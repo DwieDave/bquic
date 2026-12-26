@@ -31,9 +31,9 @@ A `Connection` has no socket and no clock: you move the packets. `bquic.live` (`
 | There | Not there |
 |---|---|
 | RFC 9000, 9001, 9002: streams, Retry, key updates, migration | QUIC version 2, HTTP/3 |
-| Datagrams, 0-RTT, stateless reset, ECN | qlog: later |
-| Certificates or raw public keys | Writing keys to a file (`SSLKEYLOGFILE`): on purpose, a program's users did not ask for it |
-| BBRv3 and CUBIC, the search for the longest packet | Reno: CUBIC is no slower |
+| Datagrams, 0-RTT, stateless reset, ECN, wishes for fewer ACKs, qlog | A congestion control of the application's own |
+| Certificates or raw public keys, also asked of clients | Writing keys to a file (`SSLKEYLOGFILE`): on purpose, a program's users did not ask for it |
+| BBRv3, CUBIC and Reno, the search for the longest packet, a top rate |  |
 | Several paths, address discovery and NAT traversal, as iroh has them | Sharing the load between equal paths |
 | macOS on Apple silicon, Linux | Windows |
 
