@@ -231,7 +231,8 @@ pub fn Received.round_trip(mut r, smoothed: u64)          // when it changed: an
 pub fn Received.forget(mut r, up_to: u64)                // the peer has our ACK up to there
 
 // Sending
-pub struct Config { client: bool, congestion: Congestion, packet: u64, packet_most: u64, seed: u64 }
+pub struct Config { client: bool, congestion: Congestion, packet: u64, packet_most: u64, rtt: u64, seed: u64 }
+    // rtt: the round trip until one is measured, 333 ms unless set
 pub fn Path.new(config: Config, now: u64) -> Path
 pub enum How { Bulk, Urgent, Probe }
 pub enum Verdict { Now, At(u64), Full }                  // Full: only an ACK helps
