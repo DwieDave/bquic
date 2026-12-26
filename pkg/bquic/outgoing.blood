@@ -131,15 +131,18 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
     c.sent_from = c.ways[w].local
     c.sent_to = c.ways[w].remote
     c.sent_mark = c.ways[w].net.ecn()
-    let size = c.ways[w].net.packet_size()
+    let (size, asking) = (c.ways[w].net.packet_size(), false)
     if !c.ways[w].proven && c.role is .Server {
         let room = bquic.wire.unvalidated_room(c.ways[w].came, c.ways[w].went)
         // In the handshake less than a whole packet is not worth it: the client's next one makes room for three. Later one who
-        // moved may send few and short ones, and has to be asked nevertheless.
-        if c.confirmed && room >= 100 { size = std.num.min(size, room) }
+        // moved may send few and short ones, and has to be asked nevertheless: even if it only listens, and all that came is an ACK.
+        asking = c.ways[w].before is .Some(_) && c.ways[w].ask_at <= now
+        if c.confirmed && room >= if asking { QUESTION + 9 } else { 100 } { size = std.num.min(size, room) }
         if room < size {
             c.ways[w].stuck = true
             c.ways[w].net.amplification_blocked(true, now)
+            // Nothing more can be asked there. So long an answer may take.
+            if c.ways[w].before is .Some(_) { c.ways[w].ask_at = now + 3 * c.ways[w].net.pto() }
             return 0
         }
     }
@@ -189,7 +192,8 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
     c.notes[APP].clear()
     c.wide = false
     let around = c.around(w, APP)
-    if c.can_write(APP) && used + around + 64 <= size { tail = c.gather_app(w, main, size - used - around, may, !first && !c.config.pad_packets, now) }
+    // A question, and an ACK in as much room again.
+    if c.can_write(APP) && used + around + if asking { 18 } else { 64 } <= size { tail = c.gather_app(w, main, size - used - around, may, !first && !c.config.pad_packets, now) }
     let has_app = !c.scraps[APP].is_empty()
     if has_app { used += around + c.scraps[APP].len() }
     if used == 0 { return 0 }

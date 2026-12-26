@@ -337,6 +337,8 @@ fn Connection.way_at(c: Connection, w: u64) -> u64 {
         .Open => {
             let at = std.num.min(std.num.min(c.ways[w].net.timer(), c.ways[w].pace_at), std.num.min(c.way_idle_at(w), c.way_ping_at(w)))
             // Nothing leaves while the peer first has to make room for it, or has given us no id, or before the handshake is over.
+            // Only the time to go back where the peer was before still counts then.
+            if c.ways[w].stuck && c.ways[w].before is .Some(_) { return std.num.min(at, c.ways[w].ask_at) }
             if c.ways[w].stuck || c.ways[w].theirs.is_empty() || !c.can_write(APP) { at } else { std.num.min(at, std.num.min(c.ways[w].nums.got.ack_at(), if c.ways[w].full { NEVER } else { c.ways[w].ask_at })) }
         },
     }
@@ -363,8 +365,8 @@ fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic.native.Native
             c.ways[w].kept_at = now
             c.ways[w].ping = true
         }
-        if now >= c.ways[w].ask_at && c.ways[w].asks > 0 {
-            if c.ways[w].before is .Some((local, remote)) && c.ways[w].asks >= 3 {
+        if now >= c.ways[w].ask_at && (c.ways[w].asks > 0 || c.ways[w].stuck) {
+            if c.ways[w].before is .Some((local, remote)) && (c.ways[w].asks >= 3 || c.ways[w].stuck) {
                 // Nobody is there (RFC 9000, section 9.3.2).
                 c.ways[w].local = local
                 c.ways[w].remote = remote
@@ -372,6 +374,8 @@ fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic.native.Native
                 c.ways[w].proven = true
                 c.ways[w].asked.clear()
                 c.ways[w].ask_at = NEVER
+                c.ways[w].stuck = false
+                c.ways[w].net.amplification_blocked(false, now)
             } else if c.ways[w].asks >= TRIES {
                 c.ways[w].ask_at = NEVER
                 if !c.ways[w].proven && c.multi && c.has_other(w) { c.leave(w, POOR, now) }
@@ -496,7 +500,7 @@ fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64)
 }
 
 /// The longest packet with nothing but a question in it.
-priv const QUESTION: u64 = 1 + bquic.wire.MAX_CID_LEN + 4 + 9 + bquic.wire.TAG_LEN
+const QUESTION: u64 = 1 + bquic.wire.MAX_CID_LEN + 4 + 9 + bquic.wire.TAG_LEN
 
 /// Whether an address can be asked by which nobody learns that it is this connection, or the peer has no ids at all.
 priv fn Connection.has_spare(c: Connection, w: u64) -> bool { c.ways[w].theirs.len() >= 2 || (c.ways[w].theirs.len() == 1 && c.ways[w].theirs[0].cid.is_empty()) }
