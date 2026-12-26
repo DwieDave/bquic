@@ -17,9 +17,8 @@ fn start(path: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process }
     std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
 }
 
-/// What a test waited for in vain, and what there was instead.
-@derive(Show)
-struct Missing { what: str, instead: str }
+/// For what an older peer does not know: it passes over a flag that is new to it.
+const OLD_PEER: str = "Is this iroh-interop older than PEER_COMMIT in .github/workflows/ci.yml?"
 
 /// The rest of the first line that begins with `word`, if the peer has printed it within `wait` ns.
 fn heard(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str, wait: u64) -> Option<str> fails { std.sys.IoError, std.Malformed } {
@@ -28,9 +27,10 @@ fn heard(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str, wait:
     .None
 }
 
-fn said(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str) -> str fails { std.sys.IoError, std.Malformed, Missing } {
+fn said(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str) -> str needs { std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
     for _ in 0..50 { if heard(mut child, mut seen, word, 200_000_000)? is .Some(text) { return text } }
-    fail Missing { what: "the peer's '$word'", instead: seen.to_str()? }
+    std.test.fail_msg("iroh's end did not say '$word' within 10 s, but: '${seen.to_str()?.trim()}'. $OLD_PEER")
+    ""
 }
 
 /// Reads what `fd` has. False when that is nothing.
@@ -42,11 +42,19 @@ fn take_from(mut c: Connection, fd: std.os.Fd, mut b: Burst) -> bool needs { bqu
 }
 
 fn send_from(mut c: Connection, fd: std.os.Fd, other: std.os.Fd) needs { bquic.native.Native, std.sys.Clock, std.sys.Net } fails { Error, std.sys.IoError } {
-    let out = std.bytes.Bytes.new()
-    while c.write_packet(mut out, std.sys.Clock.now())? > 0 {
+    // One packet at a time, since each may leave from another address, and with its ECN mark, which std's `send_to` has not.
+    let out = Burst.new()
+    loop {
+        out.turn(true)
+        let n = c.write_packet(mut out.bytes, std.sys.Clock.now())?
+        if n == 0 { return }
         let (from, to) = c.addressed()
-        let _ = if from == place(fd)? { std.sys.Net.send_to(fd, to, out.view_of())? } else { std.sys.Net.send_to(other, to, out.view_of())? }
-        out.clear()
+        out.addrs[0] = raw_addr_of(to)
+        out.addrs[0].ecn = ecn_bits(c.sent_mark)
+        out.starts[0] = 0
+        out.sizes[0] = n.to_u32()
+        out.len = 1
+        if from == place(fd)? { out.send(fd, 0, 1) } else { out.send(other, 0, 1) }
     }
 }
 
@@ -91,6 +99,10 @@ test "iroh takes our connection and echoes" {
             while c.next_event() is .Some(e) { if e is .StreamReadable { .. } { ended = c.stream_read(stream, mut back, 1_000)?.fin } }
         }
         assert ended && back.view_of() == b"hello from blood"
+        // Our packets were marked, and iroh has counted the marks: a path whose peer does not stops marking at its first ACK.
+        assert c.ways[0].net.stats().delivered_bytes > 0 && c.ways[0].net.ecn() is .Ect0
+        // iroh's own marks came, too.
+        assert c.ways[0].nums.got.counts() is .Some(_)
         let bye = std.bytes.Bytes.new()
         assert c.close(7, "done", mut bye, std.sys.Clock.now())? > 0
         let _ = std.sys.Net.send_to(fd, to, bye.view_of())?
@@ -228,6 +240,7 @@ test "iroh tells us where it sees us" {
         }
         // iroh's socket is for IPv6 as well, and to that our address is ::ffff:127.0.0.1.
         let mapped = std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1])
+        if told is .None { std.test.fail_msg("iroh did not tell us where it sees us within 5 s. $OLD_PEER") }
         assert told == .Some(here) || told == .Some(std.sys.SocketAddr.v6(mapped, here.port()))
     }
 }
@@ -273,6 +286,7 @@ test "iroh connects to us and gets its echo" {
         }
         assert said(mut child, mut seen, "echo")? == "hello from rust"
         assert lines[0].close_info() == .Some(CloseInfo { is_application: true, code: 0, frame_type: 0, reason: "done" })
+        assert lines[0].ways[0].net.stats().delivered_bytes > 0 && lines[0].ways[0].net.ecn() is .Ect0
     }
 }
 
@@ -328,6 +342,8 @@ test "our connection goes on over another path to iroh" {
             let old = c.paths()[0].id
             c.close_path(old, PATH_NOT_WANTED, std.sys.Clock.now())?
             assert answers(mut c, fd, other, mut b, "on another", mut told)?
+            // iroh counts our marks on every path by itself.
+            assert c.ways[c.chief()].net.stats().delivered_bytes > 0 && c.ways[c.chief()].net.ecn() is .Ect0
             assert c.paths().len() == 1 && c.paths()[0].local == from
         }
         // New keys on a path whose number is not 0, the second time once the old ones are gone. iroh changes them by itself,
