@@ -319,6 +319,7 @@ fn check_config(c: TransportConfig) fails { Error } {
         || c.max_idle_timeout_ms > most || c.max_datagram_frame_size > most || c.max_paths > 256 || c.max_peer_addresses > 255 {
         fail .InvalidConfig { detail: "a limit that QUIC cannot say" }
     }
+    if c.empty_cid && c.max_paths > 1 { fail .InvalidConfig { detail: "several paths need connection ids" } }
     let good = if c.preferred_v4 is .Some(a) { a.is_v4() && is_place(a) } else { true } && if c.preferred_v6 is .Some(a) { a.is_v6() && is_place(a) } else { true }
     if !good { fail .InvalidConfig { detail: "a preferred address has to be a whole one of its family" } }
 }
@@ -413,7 +414,7 @@ pub fn Connection.client_returning(
     if token.len() > TOKEN_MOST { fail .InvalidArgument { detail: "a token has 512 bytes at most" } }
     check_config(transport)?
     if transport.preferred_v4 is .Some(_) || transport.preferred_v6 is .Some(_) { fail .InvalidConfig { detail: "only a server prefers an address" } }
-    let (me, dcid) = (new_mine(transport.reset_key, 0), random_cid())
+    let (me, dcid) = (if transport.empty_cid { id_none() } else { new_mine(transport.reset_key, 0) }, random_cid())
     let params = std.bytes.Bytes.new()
     params_of(transport, me.cid).encode(mut params)
     let session = Tls.client(tls, server_name, params.view_of(), ticket)?
@@ -437,6 +438,7 @@ fn serve(
     tls: ServerTlsCtx, scid: bquic.wire.ConnectionId, dcid: bquic.wire.ConnectionId, original: Option<bquic.wire.ConnectionId>, proven: bool, transport: TransportConfig, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
     check_config(transport)?
+    if transport.empty_cid { fail .InvalidConfig { detail: "a server needs connection ids" } }
     let (me, second) = (new_mine(transport.reset_key, 0), new_mine(transport.reset_key, 1))
     let prefers = transport.preferred_v4 is .Some(_) || transport.preferred_v6 is .Some(_)
     let params = std.bytes.Bytes.new()
@@ -853,9 +855,13 @@ pub fn Connection.peer_certs(c: Connection) -> Vec<std.bytes.Bytes> needs { bqui
 
 pub fn Connection.remote_addr(c: Connection) -> Option<std.sys.SocketAddr> { .Some(c.ways[c.chief()].remote) }
 
+/// How long the id is by which packets come to us.
+fn Connection.cid_len(c: Connection) -> u64 { if c.config.empty_cid { 0 } else { CID_LEN } }
+
 /// The ids that packets for this connection carry.
 pub fn Connection.local_scids(c: Connection) -> Vec<bquic.wire.ConnectionId> {
     let all: Vec<bquic.wire.ConnectionId> = []
+    if c.config.empty_cid { return all }
     for w in c.ways { for m in w.mine { all.push(m.cid) } }
     if c.role is .Server && !c.confirmed { all.push(c.first_dcid) }
     all
@@ -983,7 +989,7 @@ pub fn Connection.max_datagram_size(c: Connection) -> u64 {
     // The frame's type and length, the packet's first byte, number and tag.
     let around = 3 + 1 + bquic.wire.MAX_CID_LEN + 4 + bquic.wire.TAG_LEN
     // In 0-RTT also the version, our id, and three lengths, one of them of two bytes.
-    if c.can_send_early() { around += 4 + CID_LEN + 4 }
+    if c.can_send_early() { around += 4 + c.cid_len() + 4 }
     let frame = std.u64.saturating_sub(c.peer.max_datagram_frame_size, 3)
     std.num.min(frame, c.ways[c.chief()].net.packet_size() - around)
 }

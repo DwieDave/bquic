@@ -69,10 +69,10 @@ pub fn Connection.write_burst(mut c: Connection, mut b: Burst, now_ns: u64) -> b
 /// How many bytes a packet at level `l` has around its frames.
 priv fn Connection.around(c: Connection, w: u64, l: u64) -> u64 {
     let dcid = c.ways[w].theirs[0].cid.len()
-    if l == APP && c.can_send_early() { return 1 + 4 + 1 + dcid + 1 + CID_LEN + 2 + bquic.wire.pn_len(c.ways[w].nums.log.next(), c.ways[w].nums.acked) + bquic.wire.TAG_LEN }
+    if l == APP && c.can_send_early() { return 1 + 4 + 1 + dcid + 1 + c.cid_len() + 2 + bquic.wire.pn_len(c.ways[w].nums.log.next(), c.ways[w].nums.acked) + bquic.wire.TAG_LEN }
     if l == APP { return 1 + dcid + bquic.wire.pn_len(c.ways[w].nums.log.next(), c.ways[w].nums.acked) + bquic.wire.TAG_LEN }
     let token = if l == INITIAL { bquic.wire.varint_len(c.token.len()) + c.token.len() } else { 0 }
-    1 + 4 + 1 + dcid + 1 + CID_LEN + token + 2 + bquic.wire.pn_len(c.early[l].log.next(), c.early[l].acked) + bquic.wire.TAG_LEN
+    1 + 4 + 1 + dcid + 1 + c.cid_len() + token + 2 + bquic.wire.pn_len(c.early[l].log.next(), c.early[l].acked) + bquic.wire.TAG_LEN
 }
 
 /// Nothing goes on way `w` though something could: what it carries is not all it can carry.

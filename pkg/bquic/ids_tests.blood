@@ -304,3 +304,128 @@ test "only a server prefers an address, and only a whole one" {
         ] { assert (try check_config(c)) is .Err(Error.InvalidConfig { .. }) }
     }
 }
+
+/// noq: zero_length_cid. Also with 0-RTT, whose packets have both ids in their heads.
+test "a client without ids of its own gets shorter packets, and all else as ever" {
+    provide { bquic.native.Native } {
+        let lens: Vec<u64> = []
+        for empty in [false, true] {
+            let p = pair_up(TransportConfig { empty_cid: empty, early_data: true, keep_alive_ms: 1_000 }, Line { loses: 5, shuffles: 10 }, 3, "echo", "echo")?
+            defer p.part()
+            p.config.empty_cid = false
+            p.shake_hands()?
+            p.run(500)?
+            assert p.ends[0].local_scids().is_empty() == empty && p.ends[1].ways[0].theirs[0].cid.is_empty() == empty
+            // The server says a word.
+            let (id, out) = (p.ends[1].open_uni_stream()?, std.bytes.Bytes.new())
+            let _ = p.ends[1].stream_write(id, "a word", true)?
+            lens.push(p.ends[1].write_packet(mut out, p.now)?)
+            p.put(0, out)
+            let (_, all) = pour_early(mut p, 200_000)?
+            p.run(500)?
+            p.ends[0].initiate_key_update(p.now)?
+            let (_, still) = pour_early(mut p, 20_000)?
+            assert all && still
+            // It comes back with a ticket.
+            p.config.empty_cid = empty
+            p.come_back()?
+            p.config.empty_cid = false
+            assert p.ends[0].can_send_early()
+            let (_, again) = pour_early(mut p, 50_000)?
+            assert again && p.ends[0].early_taken() == .Some(true)
+        }
+        assert lens[1] + CID_LEN == lens[0]
+    }
+}
+
+/// A connection whose client has no ids, at rest.
+priv fn nameless() -> Pair needs { bquic.native.Native } fails { Error } {
+    let p = pair_up(TransportConfig { empty_cid: true, keep_alive_ms: 1_000 }, Line {}, 1, "echo", "echo")?
+    errdefer p.part()
+    p.config.empty_cid = false
+    p.shake_hands()?
+    p.run(500)?
+    p
+}
+
+test "a client without ids knows a stateless reset by its token, from the server's address only" {
+    provide { bquic.native.Native } {
+        let p = nameless()?
+        defer p.part()
+        let .Some(token) = p.ends[0].ways[0].theirs[0].token else { fail wrong("no token") }
+        let reset = reset_with(token)
+        p.ends[0].read_packet(reset.view_of(), end_at(0), end_at(5), p.now)?
+        assert !p.ends[0].is_draining()
+        assert p.ends[0].is_reset(reset.view_of(), end_at(1))
+        p.ends[0].read_packet(reset.view_of(), end_at(0), end_at(1), p.now)?
+        assert p.ends[0].is_draining()
+    }
+}
+
+test "garbage from the server's address does a client without ids no harm" {
+    let dice = std.rand.seeded(23)
+    provide { bquic.native.Native } {
+        let p = nameless()?
+        defer p.part()
+        for n in 0..3_000u64 {
+            let junk = std.bytes.Bytes.new()
+            // Every other one looks like a packet of the connection.
+            if n % 2 == 0 { junk.push_byte(0x40 | dice.below(64).to_u8()) }
+            for _ in 0..(if n < 100 { n } else { dice.below(1_500) }) { junk.push_byte(dice.below(256).to_u8()) }
+            p.ends[0].read_packet(junk.view_of(), end_at(0), end_at(1), p.now)?
+        }
+        assert p.ends[0].life == .Open
+        let (_, all) = pour_early(mut p, 20_000)?
+        assert all
+    }
+}
+
+test "a server cannot give back ids that a client never had" {
+    provide { bquic.native.Native } {
+        for seq in 0..3u64 {
+            let t = tap()
+            let p = web(TransportConfig { empty_cid: true })?
+            defer p.part()
+            p.config.empty_cid = false
+            p.go(mut t, 500)?
+            assert (try p.slip(1, 0, [.RetireConnectionId { path: .None, seq }])) is .Err(Error.ProtocolError { .. })
+            assert p.ends[0].life == .Closing
+        }
+    }
+}
+
+test "a client without ids moves, behind a router too, and goes where the server prefers" {
+    provide { bquic.native.Native } {
+        for apart in [false, true] {
+            let t = tap()
+            let p = web(TransportConfig { empty_cid: true, follow_preferred: true, keep_alive_ms: 1_000 })?
+            defer p.part()
+            p.config.empty_cid = false
+            p.config.preferred_v4 = .Some(end_at(60))
+            if apart { p.apart = .Some(end_at(7)) }
+            p.go(mut t, 1_000)?
+            assert p.ends[0].ways[0].remote == end_at(60) && p.ends[1].ways[0].local == end_at(60)
+            assert p.ends[1].ways[0].remote == (if apart { end_at(7) } else { end_at(0) })
+            assert p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+            p.apart = .None
+            p.ends[0].migrate(end_at(2), end_at(60), p.now)?
+            p.go(mut t, 1_000)?
+            assert p.ends[1].ways[0].remote == end_at(2) && p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+        }
+    }
+}
+
+test "only a client can do without ids, and only on one path" {
+    provide { bquic.native.Native } {
+        assert (try check_config(TransportConfig { empty_cid: true, max_paths: 2 })) is .Err(Error.InvalidConfig { .. })
+        let p = pair_up(TransportConfig { empty_cid: true }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        // The server has the same settings here.
+        let first = std.bytes.Bytes.new()
+        let _ = p.ends[0].write_packet(mut first, p.now)?
+        match try Connection.server_with_tls(p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now) {
+            .Ok(c) => { c.destroy(); assert false },
+            .Err(e) => { assert e is .InvalidConfig { .. } },
+        }
+    }
+}

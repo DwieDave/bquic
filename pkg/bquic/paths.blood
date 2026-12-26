@@ -119,7 +119,7 @@ fn Connection.add_way(mut c: Connection, id: u32, now: u64) needs { bquic.native
 
 /// How many of our ids the peer gets for way `w`.
 priv fn Connection.ids_for(c: Connection, w: u64) -> u64 {
-    if c.ways[w].stage == .Left || c.ways[w].id > c.paths_theirs { return 0 }
+    if c.ways[w].stage == .Left || c.ways[w].id > c.paths_theirs || c.config.empty_cid { return 0 }
     std.num.min(if c.ways[w].id == 0 { CIDS } else { SPARE_CIDS }, c.peer.active_connection_id_limit)
 }
 
@@ -139,7 +139,7 @@ fn Connection.give_ids(mut c: Connection, w: u64) needs { bquic.native.Native } 
 /// Replaces the ids that are too old. The old ones count until the peer has given them back, and until it has given back
 /// all of them it is not asked again (RFC 9000, section 5.1.2).
 fn Connection.renew_ids(mut c: Connection, now: u64) needs { bquic.native.Native } {
-    if c.config.cid_lifetime_ms == 0 || !c.confirmed { return }
+    if c.config.cid_lifetime_ms == 0 || c.config.empty_cid || !c.confirmed { return }
     // That we give ids back is no reason: two ends that both do this would keep each other awake.
     for x in c.owed { if x is .RetireId { .. } { return } }
     for w in 0..c.ways.len() {
@@ -481,7 +481,8 @@ fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64)
         bquic.wire.put_frame(mut c.scraps[APP], .PathChallenge { data })
         c.sent_from = c.probes[i].local
         c.sent_to = c.probes[i].remote
-        let sent = c.seal_aside(w, 1, std.num.min(bquic.wire.MIN_INITIAL_DATAGRAM, c.probes[i].room), mut out, now)
+        // A client without ids is asked with none.
+        let sent = c.seal_aside(w, if c.ways[w].theirs.len() < 2 { 0 } else { 1 }, std.num.min(bquic.wire.MIN_INITIAL_DATAGRAM, c.probes[i].room), mut out, now)
         if c.probes[i].room != NEVER { c.probes[i].room -= sent }
         return sent
     }
@@ -491,10 +492,13 @@ fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64)
 /// The longest packet with nothing but a question in it.
 priv const QUESTION: u64 = 1 + bquic.wire.MAX_CID_LEN + 4 + 9 + bquic.wire.TAG_LEN
 
+/// Whether an address can be asked by which nobody learns that it is this connection, or the peer has no ids at all.
+priv fn Connection.has_spare(c: Connection, w: u64) -> bool { c.ways[w].theirs.len() >= 2 || (c.ways[w].theirs.len() == 1 && c.ways[w].theirs[0].cid.is_empty()) }
+
 /// The way that `p` asks for, if it can ask.
 priv fn Connection.probe_way(c: Connection, p: Probe) -> Option<u64> {
     let .Some(w) = c.at_path(p.path) else { return .None }
-    if p.tries < TRIES && p.room >= QUESTION && c.ways[w].stage == .Open && c.ways[w].theirs.len() >= 2 { .Some(w) } else { .None }
+    if p.tries < TRIES && p.room >= QUESTION && c.ways[w].stage == .Open && c.has_spare(w) { .Some(w) } else { .None }
 }
 
 /// Whether a path to there is open and proven.

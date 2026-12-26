@@ -105,6 +105,9 @@ pub struct TransportConfig {
     pub reset_key: Option<[u8; 32]> = .None,
     /// How often the peer is asked to acknowledge, if it takes such wishes. None: as it likes. We always take them.
     pub ack_frequency: Option<AckFrequency> = .None,
+    /// Client: gives itself no id, which saves 8 bytes in each packet that comes. Then the socket has to be this connection's alone, and
+    /// all that comes to it goes to `read_packet`: nothing in a packet says whose it is, and `local_scids` is empty. Not with `max_paths`.
+    pub empty_cid: bool = false,
     /// How old an id of ours may get, on every path. Then the peer gets others, along with the next packet that has something to
     /// say, and gives the old ones back. Nothing is sent only for that. 0: they stay.
     pub cid_lifetime_ms: u64 = 0,

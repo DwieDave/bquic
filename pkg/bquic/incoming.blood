@@ -54,7 +54,7 @@ priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now:
     let at: u64 = 0
     // A goodbye ends the datagram too.
     while at < pkt.len() && c.life != .Draining && c.life != .Closed {
-        let .Ok(h) = try bquic.wire.parse_packet_header(pkt[at..pkt.len()], CID_LEN) else { return }
+        let .Ok(h) = try bquic.wire.parse_packet_header(pkt[at..pkt.len()], c.cid_len()) else { return }
         let way = c.way_of(h.dcid, !(h.kind is .Short))
         if fresh && c.is_stranger(way) { return }
         if h.kind is .VersionNegotiation {
@@ -448,7 +448,7 @@ fn Connection.take_new_id(mut c: Connection, w: u64, id: Theirs, retire_to: u64)
     if c.role is .Server && c.confirmed && c.ways[w].theirs[0].token is .None { c.fresh_cid(w) }
 }
 
-priv fn id_none() -> Mine { Mine { seq: 0, cid: bquic.wire.ConnectionId.empty(), token: [0; 16] } }
+fn id_none() -> Mine { Mine { seq: 0, cid: bquic.wire.ConnectionId.empty(), token: [0; 16] } }
 
 /// The peer gives an id of ours back and gets another.
 priv fn Connection.take_retired(mut c: Connection, w: u64, seq: u64, used: bquic.wire.ConnectionId) needs { bquic.native.Native } fails { Violation } {
