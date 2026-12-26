@@ -56,6 +56,8 @@ linear struct Wild {
     /// By the end that writes and by stream: how much was written, and how much of it the other has read.
     wrote: [Map<u64, u64>; 2],
     read: [Map<u64, u64>; 2],
+    /// What was not taken yet, by stream: how much, and whether that is the end.
+    rest: [Map<u64, (u64, bool)>; 2],
     /// Streams of which the rest need not arrive.
     cut: Set<u64>,
     /// Which of the peer's streams an end has heard of.
@@ -71,7 +73,7 @@ fn wild(s: Start) -> Wild needs { bquic.native.Native } fails { Error } {
     let m = maze_of(s.config, s.links)?
     let w = Wild {
         m: move m, dice: Dice { state: s.seed * 104_729 + 7 }, lines: [[fair, fair, fair], [fair, fair, fair]], wakes: [0, 0], fast: [0, 0]
-        mute: [false, false], wrote: [Map.new(), Map.new()], read: [Map.new(), Map.new()], cut: Set.new(), known: [Set.new(), Set.new()], over: [0, 0], shook: [0, 0]
+        mute: [false, false], wrote: [Map.new(), Map.new()], read: [Map.new(), Map.new()], rest: [Map.new(), Map.new()], cut: Set.new(), known: [Set.new(), Set.new()], over: [0, 0], shook: [0, 0]
     }
     errdefer w.part()
     if !s.early {
@@ -89,7 +91,7 @@ fn Wild.part(move w: Wild) needs { bquic.native.Native } {
 fn Wild.here(w: Wild, by: u64) -> bool { by < w.m.ends.len_linear() && w.wakes[by] <= w.m.now }
 
 /// A datagram from end `by` goes on its way.
-priv fn Wild.fly(mut w: Wild, by: u64, out: std.bytes.Bytes) {
+fn Wild.fly(mut w: Wild, by: u64, out: std.bytes.Bytes) {
     let (peer, sent_to) = (1 - by, w.m.ends[by].addressed().1)
     let .Some((to, from)) = w.m.route(by, sent_to) else { return }
     let k: u64 = 0
@@ -102,7 +104,7 @@ priv fn Wild.fly(mut w: Wild, by: u64, out: std.bytes.Bytes) {
 }
 
 /// What has arrived at end `by`, the first first.
-priv fn Wild.listen(mut w: Wild, by: u64) needs { bquic.native.Native } fails { Error } {
+fn Wild.listen(mut w: Wild, by: u64) needs { bquic.native.Native } fails { Error } {
     loop {
         let (first, at): (u64, u64) = (0, std.u64.MAX)
         for k in 0..w.m.air[by].len() {
@@ -127,14 +129,16 @@ priv fn Wild.listen(mut w: Wild, by: u64) needs { bquic.native.Native } fails { 
 }
 
 /// What an application does with its news.
-priv fn Wild.attend(mut w: Wild, by: u64) fails { Error } {
+fn Wild.attend(mut w: Wild, by: u64) fails { Error } {
     while w.m.ends[by].next_event() is .Some(e) {
         if e is .StreamReadable { id, .. } | .StreamReset { id, .. } | .StreamStopSending { id, .. } | .StreamClosed { id, .. } {
             if id.raw() & 1 != by && !w.known[by].contains(id.raw()) { fail wrong("news of a stream of which it never heard: $e") }
         }
         match e {
             .StreamOpened { id } => { if !w.known[by].insert(id.raw()) { fail wrong("a stream is opened twice") } },
-            .StreamReadable { id, .. } => w.hear(by, id)?,
+            .StreamReadable { id, .. } => { if w.hear(by, id)? { w.answer(by, id) } },
+            .StreamReset { id, .. } => w.answer(by, id),
+            .StreamWritable { id } => { if w.rest[by].lookup(id.raw()) is .Some((len, fin)) { w.say(by, id, len, fin) } },
             .DatagramReceived => {
                 let got = std.bytes.Bytes.new()
                 while w.m.ends[by].recv_datagram(mut got)? is .Some(_) { got.clear() }
@@ -152,24 +156,32 @@ priv fn Wild.attend(mut w: Wild, by: u64) fails { Error } {
     }
 }
 
-/// Reads all there is, and looks whether it is what was written.
-priv fn Wild.hear(mut w: Wild, by: u64, id: bquic.wire.StreamId) fails { Error } {
-    let got = std.bytes.Bytes.new()
+/// Nothing more comes on this stream: if it is one of the peer's with two directions, our side of it ends too.
+fn Wild.answer(mut w: Wild, by: u64, id: bquic.wire.StreamId) { if id.raw() & 1 != by && id.raw() & 2 == 0 { w.say(by, id, 0, true) } }
+
+/// Reads all there is, and looks whether it is what was written. Gives whether that was the end.
+fn Wild.hear(mut w: Wild, by: u64, id: bquic.wire.StreamId) -> bool fails { Error } {
+    let (got, end) = (std.bytes.Bytes.new(), false)
     let from = w.read[1 - by].lookup(id.raw()) ?? 0
     loop {
         let .Ok(r) = try w.m.ends[by].stream_read(id, mut got, 50_000) else { break }
+        end = r.fin
         if r.fin || r.bytes_read == 0 { break }
     }
     for i in 0..got.len() { if got.byte(i) != ((from + i) % 251).to_u8() { fail wrong("other bytes arrive than were written") } }
     if from + got.len() > (w.wrote[1 - by].lookup(id.raw()) ?? 0) { fail wrong("more arrives than was written") }
     w.read[1 - by].insert(id.raw(), from + got.len())
+    end
 }
 
-/// Writes `len` more bytes, or as many of them as are taken.
-priv fn Wild.say(mut w: Wild, by: u64, id: bquic.wire.StreamId, len: u64, fin: bool) {
+/// Writes `len` more bytes. What is not taken goes when there is room.
+fn Wild.say(mut w: Wild, by: u64, id: bquic.wire.StreamId, len: u64, fin: bool) {
     let (bytes, from) = (std.bytes.Bytes.with_capacity(len), w.wrote[by].lookup(id.raw()) ?? 0)
+    let _ = w.rest[by].remove(id.raw())
     for i in 0..len { bytes.push_byte(((from + i) % 251).to_u8()) }
-    if (try w.m.ends[by].stream_write(id, bytes.view_of(), fin)) is .Ok(n) { w.wrote[by].insert(id.raw(), from + n) }
+    let .Ok(n) = try w.m.ends[by].stream_write(id, bytes.view_of(), fin) else { return }
+    w.wrote[by].insert(id.raw(), from + n)
+    if n < len { w.rest[by].insert(id.raw(), (len - n, fin)) }
 }
 
 /// One end's turn, as in a program's loop. Fails when it wants to be called again at once and then has nothing to do.
@@ -218,7 +230,7 @@ priv fn Connection.due(c: Connection, now: u64) -> str {
 }
 
 /// When something happens next.
-priv fn Wild.next(w: Wild) -> u64 {
+fn Wild.next(w: Wild) -> u64 {
     let at = std.u64.MAX
     for by in 0..2u64 {
         let mine = std.u64.MAX
@@ -244,7 +256,7 @@ fn Wild.rest(mut w: Wild, ms: u64) needs { bquic.native.Native } fails { Error }
 }
 
 /// Lets end `by` do a step. That it may be told no is part of it.
-priv fn Wild.step(mut w: Wild, by: u64, step: Step) needs { bquic.native.Native } fails { Error } {
+fn Wild.step(mut w: Wild, by: u64, step: Step) needs { bquic.native.Native } fails { Error } {
     if !w.here(by) { return }
     match step {
         .Say { uni, len, fin, .. } => {
@@ -324,13 +336,20 @@ fn Wild.act(mut w: Wild, a: Act) needs { bquic.native.Native } fails { Error } {
     }
 }
 
-/// How many things a connection remembers.
+/// How many things a connection remembers, but for those of which it keeps a fixed number: `Connection.is_bounded`.
 fn Connection.weight(c: Connection) -> u64 {
     let n = c.held.len() + c.strays.len() + c.probes.len() + c.owed.len() + c.tickets.len() + c.tokens.len() + c.given.len() + c.datagrams_in.len() + c.datagrams_out.len()
     n += c.nat.own.len() + c.nat.candidates.len() + c.nat.todo.len() + c.nat.asked.len() + c.nat.found.len()
-    n += c.streams.by_id.len() + c.streams.slots.len() + c.streams.small.len() + c.streams.bulk.len() + c.streams.dry.len() + c.streams.owed.len() + c.streams.events.len() + c.streams.tombs.len()
-    for w in c.ways { n += 1 + w.mine.len() + w.theirs.len() + w.asked.len() + w.nums.got.ranges().len() + (w.nums.log.entries.next - w.nums.log.entries.base) + (w.nums.log.items.next - w.nums.log.items.base) }
+    n += c.streams.by_id.len() - c.streams.tombs.len() + c.streams.small.len() + c.streams.bulk.len() + c.streams.dry.len() + c.streams.owed.len() + c.streams.events.len()
+    for w in c.ways { n += 1 + w.mine.len() + w.theirs.len() + w.asked.len() }
     n
+}
+
+/// Of each path the last 1,024 packets, should a lost one only be late, and 64 stretches of what came; and the last 64 streams that were
+/// reset. Streams that are over leave their place to others.
+fn Connection.is_bounded(c: Connection) -> bool {
+    for w in c.ways { if w.nums.log.entries.next - w.nums.log.entries.base > 1_100 || w.nums.got.ranges().len() > 64 { return false } }
+    c.streams.tombs.len() <= 64 && c.streams.slots.len() <= 4 * 128 + 65
 }
 
 /// The weather is fair again, everybody is awake and reads.
@@ -347,9 +366,10 @@ fn Wild.calm(mut w: Wild) {
 fn Wild.holds(mut w: Wild) -> bool needs { bquic.native.Native } fails { Error } {
     w.calm()
     w.rest(60_000)?
+    // NO_ERROR only says that a goodbye was heard, and APPLICATION_ERROR hides from a stranger why the application left.
     for i in 0..w.m.ends.len_linear() {
-        if w.m.ends[i].close_info() is .Some(why) && !why.is_application && why.code != 0x0c { fail wrong("one end takes the other for a liar: $why") }
-        if w.m.ends[i].bye is .Some(why) && !why.is_application && why.code != 0x0c { fail wrong("end $i takes the other for a liar: $why") }
+        if w.m.ends[i].close_info() is .Some(why) && !why.is_application && why.code != 0 && why.code != 0x0c { fail wrong("one end takes the other for a liar: $why") }
+        if w.m.ends[i].bye is .Some(why) && !why.is_application && why.code != 0 && why.code != 0x0c { fail wrong("end $i takes the other for a liar: $why") }
     }
     if w.m.ends.len_linear() < 2 {
         if !w.m.ends[0].is_closed() { fail wrong("the client waits for a server that never was") }
@@ -361,8 +381,7 @@ fn Wild.holds(mut w: Wild) -> bool needs { bquic.native.Native } fails { Error }
     for i in 0..2u64 { most += 24 * w.m.ends[i].paths().len() }
     if w.m.sent - before > most { fail wrong("they do not come to rest: ${w.m.sent - before} packets") }
     if w.m.ends[0].is_closed() || w.m.ends[1].is_closed() {
-        // An end waits for three timeouts at least, and one late answer makes those long.
-        w.rest(60_000 + 3 * std.num.max(w.m.ends[0].longest_pto(), w.m.ends[1].longest_pto()) / MS)?
+        w.rest(60_000)?
         for i in 0..2u64 {
             if !w.m.ends[i].is_closed() { fail wrong("end $i does not notice that the other is gone") }
             if w.m.ends[i].next_expiry_ns() is .Some(_) { fail wrong("end $i still waits for something") }
@@ -371,6 +390,7 @@ fn Wild.holds(mut w: Wild) -> bool needs { bquic.native.Native } fails { Error }
     }
     for by in 0..2u64 {
         for id in w.wrote[by].keys_view() {
+            if !w.cut.contains(id) && w.rest[by].contains(id) { fail wrong("end $by never hears that there is room on stream $id again") }
             if !w.cut.contains(id) && (w.wrote[by].lookup(id) ?? 0) != (w.read[by].lookup(id) ?? 0) { fail wrong("of stream $id ${w.wrote[by].lookup(id) ?? 0} bytes were written and ${w.read[by].lookup(id) ?? 0} read") }
         }
         let id = w.m.ends[by].open_uni_stream()?
@@ -474,6 +494,45 @@ fn by_luck(seed: u64) -> (Start, Vec<Act>) {
     (s, move acts)
 }
 
+/// Whether `a` may happen again and again without an end to the connection, and leaves nothing open that somebody would have to close.
+fn Act.lasts(a: Act) -> bool {
+    match a {
+        .Do { step } => !(step is .Bye { .. } | .Shut { .. } | .Move { by: 1, .. } | .Name { .. }),
+        .Both { step } => !(step is .Bye { .. } | .Shut { .. }),
+        .Nap { ms, .. } | .Skip { ms } | .Fast { ms, .. } | .Pass { ms } => ms <= 10_000,
+        .Line { sky, .. } => !(sky is .Dark | .LosesMore | .Slower),
+        _ => true,
+    }
+}
+
+/// The same with the end of what is written, so that no stream stays open.
+fn Act.whole(a: Act) -> Act {
+    match a {
+        .Do { step } | .Both { step } => {
+            let s: Step = if step is .Say { by, uni, len, .. } { .Say { by, uni, len, fin: true } } else { step }
+            if a is .Do { .. } { .Do { step: s } } else { .Both { step: s } }
+        },
+        _ => a,
+    }
+}
+
+/// How much both ends remember after each `every` rounds of the same `acts`, once they are at rest. Empty when the connection is over.
+fn weights(s: Start, acts: [Act], every: u64) -> Vec<u64> needs { bquic.native.Native } fails { Error } {
+    let w = wild(s)?
+    defer w.part()
+    let all: Vec<u64> = []
+    for round in 1..=4 * every {
+        for a in acts { if a.lasts() { w.act(a.whole())? } }
+        if round % every != 0 { continue }
+        w.calm()
+        w.rest(40_000)?
+        if w.m.ends.len_linear() < 2 || w.m.ends[0].is_closed() || w.m.ends[1].is_closed() { return [] }
+        for i in 0..2u64 { if !w.m.ends[i].is_bounded() { fail wrong("end $i remembers ever more") } }
+        all.push(w.m.ends[0].weight() + w.m.ends[1].weight())
+    }
+    all
+}
+
 test "whatever the lines, the clocks and the applications do, both ends talk on or both come to an end" {
     provide { bquic.native.Native } {
         for seed in 0..40u64 {
@@ -484,5 +543,34 @@ test "whatever the lines, the clocks and the applications do, both ends talk on 
             } }
             assert goes_on || may_part(s, acts)
         }
+    }
+}
+
+test "what a connection remembers does not grow with what happened on it" {
+    provide { bquic.native.Native } {
+        let lived: u64 = 0
+        for seed in 0..20u64 {
+            let (s, acts) = by_luck(seed)
+            let all = weights(s, acts, 6) catch { e => {
+                dbg("seed $seed")
+                fail e
+            } }
+            if all.is_empty() { continue }
+            lived += 1
+            if all[0] < all[1] && all[1] < all[2] && all[2] < all[3] { dbg("seed $seed: $all") }
+            assert all[0] >= all[1] || all[1] >= all[2] || all[2] >= all[3]
+        }
+        assert lived > 10
+    }
+}
+
+/// Found by the steps above. While the program stands still and its clock goes on, an ACK waits in the socket. It counts as a round trip of an
+/// hour, and three timeouts of that length must not be how long the connection is kept.
+test "a client that stood still for an hour finds out within two minutes that the server is gone" {
+    provide { bquic.native.Native } {
+        let w = wild(Start { config: TransportConfig {}, links: .Pairs, early: false, seed: 1 })?
+        defer w.part()
+        for a in [Act.Line { by: 0, at: 0, sky: .Slow }, .Do { step: .Say { by: 0, uni: true, len: 10, fin: true } }, .Pass { ms: 10 }, .Skip { ms: 3_600_000 }, .Pass { ms: 120_000 }] { w.act(a)? }
+        assert w.m.ends[1].is_closed() && w.m.ends[0].is_closed()
     }
 }
