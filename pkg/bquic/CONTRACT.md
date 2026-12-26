@@ -101,6 +101,8 @@ New, for direct paths (`max_peer_addresses` above 0 on both sides, needs multipa
 
 New, for address discovery: `send_observed` and `take_observed`, each on its own, and the event `ObservedAddress { path, addr }`: where the peer sees us.
 
+New, for the order of streams: `Connection.set_stream_priority(id, priority)`, higher first and 0 to begin with, and `.set_stream_incremental(id, incremental)`: whether the stream takes turns with those of its priority or goes before them as a whole. `TransportConfig.send_fairness` is what a new stream begins with, and `StreamState` says both. Among streams that take turns, one with at most 1,000 bytes to send does not wait behind those with more. noq's `set_affinity`, which binds a stream to a path, is not there.
+
 New, for ECN: `Burst.ecn(i)` gives the mark a packet came with, and `Connection.read_marked(packet, ecn, local, remote, now)` takes it. `write_burst` marks what goes out and `Burst.send` puts it on the wire. `read_packet` is `read_marked` without a mark: then the peer hears of none and stops marking, and nothing else changes.
 
 New, for a server that has lost its connections: with `TransportConfig.reset_key` set, `Resets.new(key, per_second, now)` and `.answer(packet, mut out, now)` answer a packet that belongs to no connection, and the peer ends its side at once. Keep one for each socket: it gives no more than `per_second` answers, whoever asks.

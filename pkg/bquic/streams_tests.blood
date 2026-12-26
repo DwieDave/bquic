@@ -247,3 +247,48 @@ test "whoever has written all of a stream hears once that the peer has it, also 
         assert b.read(id, mut got, 10_000, 0, 0)?.fin && got.len() == 5_000
     }
 }
+
+/// Whose data goes, piece by piece, until nothing is left: each stream named once for as long as it is its turn.
+priv fn turns_of(mut s: Streams) -> Vec<bquic.wire.StreamId> {
+    let all: Vec<bquic.wire.StreamId> = []
+    while s.next(1_200, true) is .Some((i, p)) {
+        s.took(i, p)
+        if all.is_empty() || all[all.len() - 1] != s.slots[i].id { all.push(s.slots[i].id) }
+    }
+    all
+}
+
+test "a higher priority goes first, and equals take turns unless they are to go as a whole" {
+    let block = std.bytes.Bytes.zeroed(3_000)
+    for little in [false, true] {
+        let (s, _) = pair()
+        let (a, b, c) = (s.open(false, 0)?, s.open(false, 0)?, s.open(false, 0)?)
+        let _ = s.write(a, block.view_of(), true)? + s.write(b, block.view_of(), true)?
+        // What was written before counts as well, and little of a lower priority waits.
+        s.rank(b, .Some(1), .None)?
+        s.rank(c, .Some(-1), .None)?
+        let n: u64 = if little { 10 } else { 3_000 }
+        let _ = s.write(c, block.view_of()[0..n], true)?
+        assert s.state(b)?.priority == 1 && s.has_small() == false && s.next(1_200, false) == .None
+        assert turns_of(mut s) == [b, a, c]
+    }
+    let (s, _) = pair()
+    let (a, b, c) = (s.open(false, 0)?, s.open(false, 0)?, s.open(false, 0)?)
+    for id in [a, b, c] { let _ = s.write(id, block.view_of(), false)? }
+    let fair = turns_of(mut s)
+    assert fair.len() > 6 && fair.slice(0, 4) == [a, b, c, a]
+    // As a whole, and before those that take turns.
+    s.rank(c, .None, .Some(false))?
+    for id in [a, b, c] { let _ = s.write(id, block.view_of(), true)? }
+    let mixed = turns_of(mut s)
+    assert mixed.slice(0, 4) == [c, a, b, a] && !s.state(c)?.incremental
+    let (s, peer) = pair()
+    s.fair = false
+    let (a, b) = (s.open(false, 0)?, s.open(false, 0)?)
+    for id in [b, a] { let _ = s.write(id, block.view_of(), true)? }
+    assert turns_of(mut s) == [a, b]
+    // Nothing is sent on a stream that only the peer writes.
+    let theirs = peer.open(true, 0)?
+    s.on_stream(theirs, 0, b"x", false, 0)?
+    assert (try s.rank(theirs, .Some(1), .None)) is .Err(Error.StreamState { .. })
+}

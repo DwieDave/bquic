@@ -45,6 +45,9 @@ pub struct TransportConfig {
     pub handshake_timeout_ms: u64 = 10_000,
     pub congestion_control: CongestionControl = .Cubic,
     pub grease_quic_bit: bool = true,
+    /// Streams of the same priority take turns. If not, each is sent as a whole, the one opened first before the others.
+    /// `Connection.set_stream_incremental` says otherwise for one stream.
+    pub send_fairness: bool = true,
     /// Server: lets the client move the connection to another path (`Connection.migrate`).
     pub allow_migration: bool = false,
     /// How far a stream's room to receive may grow from what it starts with. It doubles as long as the peer uses it up
@@ -90,7 +93,7 @@ pub struct StreamRead {
     pub fin: bool,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct StreamState {
     pub readable_bytes: u64,
     pub tx_queued_bytes: u64,
@@ -101,6 +104,8 @@ pub struct StreamState {
     pub peer_reset: Option<u64>,
     pub peer_stop_sending: Option<u64>,
     pub closed: bool,
+    pub priority: i32,
+    pub incremental: bool,
 }
 
 @derive(Eq, Show)
