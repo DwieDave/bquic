@@ -68,7 +68,7 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 - **Real networks:** every packet so far stayed on one machine. No real router and no real relay was in between.
 - **Other peers:** it has met iroh 1.7.0, ngtcp2 (`tools/interop`) and itself, no other QUIC implementation.
 - **Congestion marks** (ECN): `bquic.recovery` has the rules, tested by themselves, between two sockets on one machine each packet kept its mark, and iroh counted ours rightly. No router has set one.
-- **The C** was run under the address and the undefined behaviour sanitizer with all these tests (`blood test --asan pkg/bquic`, `--ubsan`), on macOS only: what it does on Linux alone was not. The OpenSSL in it was not built for them, so only what bquic's own C does is watched in full. **The script** that builds OpenSSL has run in this repository's form on Linux on arm64 only. The libraries in the repository are blood-iroh's, to the byte.
+- **The C** was run under the address and the undefined behaviour sanitizer with all these tests (`blood test --asan pkg/bquic`, `--ubsan`), on macOS and on Linux on arm64. The OpenSSL in it was not built for them, so only what bquic's own C does is watched in full. **The script** that builds OpenSSL has run in this repository's form on Linux on arm64 only. The libraries in the repository are blood-iroh's, to the byte.
 
 ## Licence
 
