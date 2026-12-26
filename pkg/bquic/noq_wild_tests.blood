@@ -21,6 +21,9 @@ enum Act {
     Mute { by: u64, yes: bool }
     Many { by: u64, n: u64, len: u64 }
     Gram { by: u64, len: u64 }
+    /// This end's application says that the network has changed, and that none of its paths is lost, one, or all. `moves`: its addresses are
+    /// others too, as the peer sees them.
+    Net { by: u64, lost: u64, moves: bool }
 }
 
 @derive(Copy, Eq, Show)
@@ -337,6 +340,13 @@ fn Wild.act(mut w: Wild, a: Act) needs { bquic.native.Native } fails { Error } {
         .Gram { by, len } => {
             if w.here(by) { let _ = try w.m.ends[by].send_datagram(std.bytes.Bytes.zeroed(len).view_of()) }
         },
+        .Net { by, lost, moves } => {
+            if !w.here(by) { return }
+            if moves { for at in 0..w.m.shown[by].len() { w.m.take(.Move { by, at })? } }
+            let gone: Vec<u32> = []
+            for x in w.m.ends[by].paths() { if gone.len() < lost { gone.push(x.id) } }
+            let _ = try w.m.ends[by].network_changed(gone, w.m.now + w.fast[by])
+        },
     }
 }
 
@@ -425,6 +435,7 @@ fn may_part(s: Start, acts: [Act]) -> bool {
             .Both { step } => { if step is .Bye { .. } | .Shut { .. } | .Move { .. } { return true } },
             .Nap { ms, .. } | .Skip { ms } | .Fast { ms, .. } => still += ms,
             .Line { sky, .. } => { if sky == .Dark || sky == .LosesMore || sky == .Slower { return true } },
+            .Net { by, lost, .. } => { if lost > 0 { shut[by] = true } },
             _ => {},
         }
     }
@@ -498,6 +509,45 @@ fn by_luck(seed: u64) -> (Start, Vec<Act>) {
     (s, move acts)
 }
 
+/// Only the client's addresses change: nobody else could tell it where the server is.
+priv fn Dice.net(mut d: Dice) -> Act {
+    let by = d.below(2)
+    .Net { by, lost: d.of([0, 1, 100]), moves: by == 0 && d.below(2) == 0 }
+}
+
+/// The same with networks that change in between, often before the handshake is over.
+fn with_nets(seed: u64) -> (Start, Vec<Act>) {
+    let ((s, acts), d, all) = (by_luck(seed), Dice { state: seed * 6_007 + 11 }, Vec.new<Act>())
+    s.early = d.below(3) == 0
+    all.push(d.net())
+    for a in acts {
+        all.push(a)
+        if d.below(8) == 0 { all.push(d.net()) }
+    }
+    (s, move all)
+}
+
+/// Nothing but networks that change, time and streams, every second time from before the handshake: no reason for an end.
+fn only_nets(seed: u64) -> (Start, Vec<Act>) {
+    let ((s, _), d, all) = (by_luck(seed), Dice { state: seed * 6_007 + 13 }, Vec.new<Act>())
+    s.early = seed & 1 == 0
+    let went: u64 = 0
+    for _ in 0..1 + d.below(12) {
+        let ms = d.of([0, 1, 2, 3, 10, 500, 3_000])
+        went += ms
+        all.push(.Pass { ms })
+        // The server says at most that something has changed: if both gave up what the other keeps, nothing would be left. And as long as
+        // the client has heard nothing, its answer goes to where the first packet came from, and to nowhere if that is no longer true.
+        let a = d.net()
+        all.push(match a {
+            .Net { by: 0, lost, moves } => .Net { by: 0, lost, moves: moves && !(s.early && went == 0) },
+            _ => .Net { by: 1, lost: 0, moves: false },
+        })
+        if d.below(3) == 0 { all.push(.Do { step: .Say { by: d.below(2), uni: true, len: d.of([1, 5_000, 100_000]), fin: true } }) }
+    }
+    (s, move all)
+}
+
 /// Whether `a` may happen again and again without an end to the connection, and leaves nothing open that somebody would have to close.
 fn Act.lasts(a: Act) -> bool {
     match a {
@@ -546,6 +596,32 @@ test "whatever the lines, the clocks and the applications do, both ends talk on 
                 fail e
             } }
             assert goes_on || may_part(s, acts)
+        }
+    }
+}
+
+test "networks that change in between, at either end and during the handshake, spin nothing and lose nothing" {
+    provide { bquic.native.Native } {
+        for seed in 0..40u64 {
+            let (s, acts) = with_nets(seed)
+            let goes_on = survive(s, acts) catch { e => {
+                dbg("seed $seed")
+                fail e
+            } }
+            assert goes_on || may_part(s, acts)
+        }
+    }
+}
+
+test "where only networks change the connection goes on, whichever paths are said to be lost" {
+    provide { bquic.native.Native } {
+        for seed in 0..40u64 {
+            let (s, acts) = only_nets(seed)
+            let goes_on = survive(s, acts) catch { e => {
+                dbg("seed $seed")
+                fail e
+            } }
+            assert goes_on
         }
     }
 }
