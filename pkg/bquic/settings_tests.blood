@@ -115,3 +115,35 @@ test "thresholds for losses that break a connection are refused, others reach ev
         assert lost[0] > 0 && lost[1] == 0
     }
 }
+
+test "settings for the length search that break a connection are refused, others reach every path" {
+    provide { bquic.native.Native } {
+        for bad in [
+            TransportConfig { packet_size_least: 1_199 }, TransportConfig { packet_size_least: 1_201 }, TransportConfig { initial_packet_size: 1_300, packet_size_most: 1_299 }
+            TransportConfig { packet_size_most: 65_528 }, TransportConfig { packet_size_step: 1 }, TransportConfig { packet_size_again_ms: 999 }, TransportConfig { packet_size_black_hole_ms: 0 }
+        ] { assert !takes(bad)? }
+        // The line carries 1,400 bytes, and from the second on 1,420.
+        let config = TransportConfig {
+            initial_packet_size: 1_300, packet_size_least: 1_250, packet_size_most: 1_410, packet_size_step: 2, packet_size_again_ms: 4_000
+            packet_size_black_hole_ms: 2_000, keep_alive_ms: 100, max_paths: 4
+        }
+        let p = pair_up(config, Line { longest: 1_400 }, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        assert p.wait(3_000) == .None
+        assert p.ends[0].path_stats(0) is .Some(a) && a.packet_size >= 1_399 && a.packet_size <= 1_400
+        p.line.longest = 1_420
+        assert p.wait(5_000) == .None
+        assert p.ends[0].path_stats(0) is .Some(b) && b.packet_size == 1_410
+        // Long ones stop arriving: down to 1,250, and up again two seconds later.
+        p.line.longest = 1_260
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(20_000).view_of(), true)?
+        assert p.wait(1_500) == .None
+        assert p.ends[0].path_stats(0) is .Some(d) && d.packet_size >= 1_250 && d.packet_size <= 1_260 && d.black_holes == 1
+        p.line.longest = 1_500
+        assert p.wait(3_000) == .None
+        assert p.ends[0].path_stats(0) is .Some(e) && e.packet_size == 1_410
+        for way in p.ends[0].ways { assert way.net.packet_size() == if way.id == 0 { 1_410 } else { 1_300 } }
+    }
+}

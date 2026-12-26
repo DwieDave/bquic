@@ -15,7 +15,6 @@ fn Space.index(s: Space) -> u64 {
 @derive(Copy, Eq, Show)
 pub enum Congestion { Bbr, Cubic }
 
-@derive(Copy)
 pub struct Config {
     /// Whether this end began the connection: a client has to keep the server from waiting for ever.
     pub client: bool
@@ -23,6 +22,7 @@ pub struct Config {
     /// How long packets are at first, and at most once longer ones were seen to arrive.
     pub packet: u64 = LEAST_PACKET
     pub packet_most: u64 = 1_452
+    pub search: Search = Search {}
     /// The round trip until one is measured.
     pub rtt: u64 = INITIAL_RTT
     /// When a packet counts as lost: when one so many later was acknowledged, or after so many round trips (RFC 9002, section 6.1).
@@ -174,11 +174,11 @@ priv const LEAST_URGENT: u64 = 128
 /// RFC 9002, section 7.2.
 priv fn first_window(packet: u64) -> u64 { std.num.min(10 * packet, std.num.max(14_720, 2 * packet)) }
 
-pub fn Path.new(config: Config, now: u64) -> Path {
-    let packet = std.num.max(config.packet, LEAST_PACKET)
+pub fn Path.new(move config: Config, now: u64) -> Path {
+    let packet = std.num.max(config.packet, config.search.least)
     let window = first_window(packet)
     Path {
-        config: config
+        config: move config
         spaces: [Sent.new(), Sent.new(), Sent.new()]
         validated: !config.client
         waiting_from: now
@@ -186,7 +186,7 @@ pub fn Path.new(config: Config, now: u64) -> Path {
         bbr: Bbr.new(window, config.seed, now)
         cubic: Cubic.new(window)
         orders: Orders { window, rate: first_rate(window, MS), quantum: window }
-        mtu: Mtu.new(packet, config.packet_most)
+        mtu: Mtu.new(config.search, packet, config.packet_most)
     }
 }
 
@@ -309,7 +309,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
             if p.recovering { recovered = true }
         }
         if s.mtu_probe { p.mtu.on_probe_acked(bytes) }
-        if s.bytes > LEAST_PACKET { p.mtu.suspect = 0 }
+        if s.bytes.to_u64() > p.mtu.how.least { p.mtu.suspect = 0 }
         if !a.has || s.time > best_time || (s.time == best_time && pn > best) {
             a.has = true
             best = pn
@@ -430,7 +430,7 @@ priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
         }
         p.lost += bytes
         p.lost_packets += 1
-        if s.bytes > LEAST_PACKET { long = true }
+        if bytes > p.mtu.how.least { long = true }
         if s.time > p.recovery_from || p.recovery_from == 0 {
             if p.config.congestion is .Cubic { p.cubic.on_congestion(p.mtu.size, now) }
             p.start_recovery(now)
@@ -456,7 +456,7 @@ priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
         p.recovering = false
     }
     if p.config.congestion is .Cubic { p.follow_cubic(p.mtu.size) }
-    if long && p.mtu.size > LEAST_PACKET {
+    if long && p.mtu.size > p.mtu.how.least {
         p.mtu.suspect += 1
         if p.mtu.suspect >= MTU_SUSPECTS { p.on_black_hole(now) }
     }
@@ -539,7 +539,7 @@ priv fn Path.next_probe(p: Path) -> Due {
 }
 
 priv fn Path.long_out(p: Path) -> bool {
-    for i in 0..3u64 { if p.spaces[i].any_longer(LEAST_PACKET, p.epoch) { return true } }
+    for i in 0..3u64 { if p.spaces[i].any_longer(p.mtu.how.least, p.epoch) { return true } }
     false
 }
 
@@ -567,7 +567,7 @@ pub fn Path.on_timer(mut p: Path, now: u64, mut news: News) {
     p.waiting_from = now
     if p.ptos >= PTOS_TO_SHRINK {
         // Only an unanswered long packet says something about long ones. It may have left after the third timeout.
-        if p.mtu.size > LEAST_PACKET && p.long_out() { p.on_black_hole(now) }
+        if p.mtu.size > p.mtu.how.least && p.long_out() { p.on_black_hole(now) }
         // Nothing marked has arrived yet: maybe because it was marked.
         if p.marking is .Testing { p.marking = .Failed }
     }
@@ -632,7 +632,7 @@ pub fn Path.wake(mut p: Path, now: u64) {
 
 /// The path leads another way now. Packet numbers go on; everything measured starts anew.
 pub fn Path.moved(mut p: Path, now: u64) {
-    let packet = std.num.min(std.num.max(p.config.packet, LEAST_PACKET), p.mtu.most)
+    let packet = std.num.min(std.num.max(p.config.packet, p.mtu.how.least), p.mtu.most)
     let window = first_window(packet)
     p.epoch = p.epoch.wrapping_add(1)
     p.in_flight = 0
@@ -649,7 +649,7 @@ pub fn Path.moved(mut p: Path, now: u64) {
     p.orders = Orders { window, rate: first_rate(window, MS), quantum: window }
     p.pace_at = 0
     p.held = false
-    p.mtu = Mtu.new(packet, p.mtu.most)
+    p.mtu = Mtu.new(p.mtu.how, packet, p.mtu.most)
     // Counts go on over all ways, so what the old one did to the marks would be held against the new one.
     p.marking = .Failed
 }
@@ -676,12 +676,7 @@ pub fn Path.packet_probe(p: Path, now: u64) -> Option<u64> {
 }
 
 /// The peer's max_udp_payload_size.
-pub fn Path.peer_max_payload(mut p: Path, bytes: u64) {
-    let most = std.num.max(bytes, LEAST_PACKET)
-    p.mtu.most = std.num.min(p.mtu.most, most)
-    p.mtu.high = std.num.min(p.mtu.high, most)
-    p.mtu.size = std.num.min(p.mtu.size, most)
-}
+pub fn Path.peer_max_payload(mut p: Path, bytes: u64) { p.mtu.hold(std.num.max(bytes, LEAST_PACKET)) }
 
 /// What to mark packets with.
 pub fn Path.ecn(p: Path) -> Ecn { if p.marking is .Failed { .NotEct } else { .Ect0 } }
