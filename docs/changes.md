@@ -27,6 +27,7 @@ Most of what noq 1.7.0 gives its applications and bquic did not. What is still m
 ### Mended
 
 - After a long gap in the line a connection goes on within about two seconds. Before, it could take as long again as the gap.
+- A server that has heard only an ACK from a client's new address can ask there more than once. In 0.1.2 one lost packet was enough for it to go back to the old address, and a client that only listens and has no keep-alive then got nothing more. It can still happen when that ACK itself is lost: on a line that may lose packets, give such a client a keep-alive.
 - 0-RTT that nobody answered could fill the window, so that the handshake's last message did not leave.
 - On Linux an IPv4 packet lost its ECN mark at a socket for both families.
 - An end that only receives keeps its ACKs short on a line with losses.
