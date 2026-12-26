@@ -22,11 +22,12 @@ pub enum Error {
     InternalError { detail: str },
 }
 
-/// Congestion control algorithm: RFC 9438's, or BBRv3.
+/// Congestion control algorithm: RFC 9438's, BBRv3, or the plain one of RFC 9002. CUBIC is never slower than that.
 @derive(Copy, Eq, Hash, Show)
 pub enum CongestionControl {
     Cubic,
     Bbr,
+    Reno,
 }
 
 /// What we tell the peer it may do, and how we send.

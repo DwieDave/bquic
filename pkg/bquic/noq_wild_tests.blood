@@ -448,7 +448,7 @@ fn by_luck(seed: u64) -> (Start, Vec<Act>) {
         enable_datagrams: d.below(2) == 0
         initial_max_data: d.of([3_000, 20_000, 16_777_216])
         initial_max_streams_bidi: d.of([3, 128])
-        congestion_control: if d.below(3) == 0 { .Bbr } else { .Cubic }
+        congestion_control: match d.below(3) { 0 => .Bbr, 1 => .Reno, _ => .Cubic }
         pad_packets: d.below(4) == 0
         allow_spin: d.below(2) == 0
         send_observed: d.below(2) == 0

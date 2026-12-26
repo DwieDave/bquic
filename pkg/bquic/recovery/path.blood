@@ -13,7 +13,7 @@ fn Space.index(s: Space) -> u64 {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Congestion { Bbr, Cubic }
+pub enum Congestion { Bbr, Cubic, Reno }
 
 pub struct Config {
     /// Whether this end began the connection: a client has to keep the server from waiting for ever.
@@ -99,7 +99,7 @@ pub struct Stats {
     pub length_probes_lost: u64
     /// How many times long packets stopped arriving.
     pub black_holes: u64
-    /// What the line delivers, in bytes a second, as BBR measures it. None with CUBIC.
+    /// What the line delivers, in bytes a second, as BBR measures it. None with CUBIC and Reno.
     pub delivery_rate: Option<u64>
     /// How many times BBR emptied the line to see the shortest round trip.
     pub probe_rtts: u64
@@ -176,6 +176,7 @@ priv fn first_window(packet: u64) -> u64 { std.num.min(10 * packet, std.num.max(
 
 pub fn Path.new(move config: Config, now: u64) -> Path {
     let packet = std.num.max(config.packet, config.search.least)
+    let plain = config.congestion is .Reno
     let window = first_window(packet)
     Path {
         config: move config
@@ -184,7 +185,7 @@ pub fn Path.new(move config: Config, now: u64) -> Path {
         waiting_from: now
         rtt: Rtt.new(config.rtt)
         bbr: Bbr.new(window, config.seed, now)
-        cubic: Cubic.new(window)
+        cubic: Cubic.new(plain, window)
         orders: Orders { window, rate: first_rate(window, MS), quantum: window }
         mtu: Mtu.new(config.search, packet, config.packet_most)
     }
@@ -352,7 +353,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
         a.recovering = p.recovering
         match p.config.congestion {
             .Bbr => p.bbr.on_marked(a, p.orders),
-            .Cubic => {
+            _ => {
                 if best_time > p.recovery_from { p.cubic.on_congestion(a.packet, now) }
             },
         }
@@ -362,7 +363,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
         p.taken_back += 1
         match p.config.congestion {
             .Bbr => p.bbr.on_spurious(a, mut p.orders),
-            .Cubic => p.cubic.on_spurious(),
+            _ => p.cubic.on_spurious(),
         }
     } else if recovered && news.lost.is_empty() {
         p.recovering = false
@@ -393,7 +394,7 @@ priv fn Path.steer(mut p: Path, a: Ack) {
             // As the sampler's own mark: until what is under way now has been delivered.
             if p.bbr.wants_app_limited() { p.app_limited = std.num.max(p.delivered + p.in_flight, 1) }
         },
-        .Cubic => {
+        _ => {
             p.cubic.on_ack(a)
             p.follow_cubic(a.packet)
         },
@@ -432,7 +433,7 @@ priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
         p.lost_packets += 1
         if bytes > p.mtu.how.least { long = true }
         if s.time > p.recovery_from || p.recovery_from == 0 {
-            if p.config.congestion is .Cubic { p.cubic.on_congestion(p.mtu.size, now) }
+            if !(p.config.congestion is .Bbr) { p.cubic.on_congestion(p.mtu.size, now) }
             p.start_recovery(now)
         }
         p.episode += 1
@@ -450,12 +451,12 @@ priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
     if news.persistent {
         match p.config.congestion {
             .Bbr => p.bbr.on_persistent(p.plain(now), mut p.orders),
-            .Cubic => p.cubic.on_persistent(p.mtu.size),
+            _ => p.cubic.on_persistent(p.mtu.size),
         }
         p.recovery_from = 0
         p.recovering = false
     }
-    if p.config.congestion is .Cubic { p.follow_cubic(p.mtu.size) }
+    if !(p.config.congestion is .Bbr) { p.follow_cubic(p.mtu.size) }
     if long && p.mtu.size > p.mtu.how.least {
         p.mtu.suspect += 1
         if p.mtu.suspect >= MTU_SUSPECTS { p.on_black_hole(now) }
@@ -645,7 +646,7 @@ pub fn Path.moved(mut p: Path, now: u64) {
     p.recovery_from = 0
     p.episode = 0
     p.bbr = Bbr.new(window, p.config.seed ^ now, now)
-    p.cubic = Cubic.new(window)
+    p.cubic = Cubic.new(p.config.congestion is .Reno, window)
     p.orders = Orders { window, rate: first_rate(window, MS), quantum: window }
     p.pace_at = 0
     p.held = false

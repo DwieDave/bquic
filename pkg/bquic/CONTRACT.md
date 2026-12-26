@@ -51,7 +51,6 @@ To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and
 | `ClientConfig.ca_file` | there | none: read the file into `ca_pem` | It would need `.Fs` |
 | `ClientConfig.alpn`, `ServerConfig.alpn` | `["h3"]` unless set | has to be named | bquic knows no application |
 | Text in `TlsError` for a wrong raw key | `TLS 1.3 handshake or verification failed` | `the peer holds another key` | It says what is wrong. Compare the kind, not the text |
-| `CongestionControl.Reno` | there | none | CUBIC is no slower than it (RFC 9438, 4.3), and biroh does not offer it |
 | Congestion control unless set | `.Cubic` | `.Cubic` | No difference. biroh sets `Config.congestion` itself |
 | BBR's measuring of the line, every ten seconds | halves its window each time | not while the round trip stays the shortest it has seen | Nothing new would be learned. A key pressed beside a stream does not wait for it |
 | `ConnStats` | | also `probe_rtts`, `udp_recv`, `udp_bytes_recv`, `frames_sent`, `frames_recv` | The frames by kind (`FrameStats`), as noq counts them; `PathStats` has them for one path. What was lost is of all paths, those that are over too |
@@ -166,6 +165,8 @@ New, for losses: `TransportConfig.loss_packets` (3) and `.loss_round_trips` (1.1
 New, for the length search: `TransportConfig.packet_size_most` (0: up to `max_udp_payload_size`), `.packet_size_least` (1,200: what every path here is known to carry, and never doubted), `.packet_size_step` (20: how close is close enough), `.packet_size_again_ms` and `.packet_size_black_hole_ms` (600,000 each; noq waits 60,000 after long packets stopped arriving). A least length that a path does not carry ends the connection there: nothing shorter is tried.
 
 New, for a top rate: `TransportConfig.max_send_rate`, bytes a second for the whole connection, over all paths together (0: none, else from 1,200). noq's `max_outgoing_bytes_per_second` holds for each path by itself. Packets that only acknowledge neither count nor wait, those after a timeout count and do not wait, and a small packet still goes before bulk. Paths that have something to send take turns.
+
+`CongestionControl.Reno` is there for whoever wants the plain one of RFC 9002, section 7. It ends its first slow start as CUBIC does (RFC 9406). CUBIC is no slower (RFC 9438, 4.3).
 
 New, to look at a connection: `Connection.path_stats(id)`. New, for the application's own keys: `Connection.export_keying_material(label, context, len)`.
 

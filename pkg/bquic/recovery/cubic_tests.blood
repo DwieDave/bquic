@@ -18,7 +18,7 @@ priv fn round(mut c: Cubic, mut got: u64, rtt: u64, acks: u64, limited: bool) ->
 
 /// Two round trips of 40 ms, in which the window grows with every packet.
 priv fn begun() -> (Cubic, u64) needs { std.test.Asserts } {
-    let (c, got) = (Cubic.new(10 * ONE), 0u64)
+    let (c, got) = (Cubic.new(false, 10 * ONE), 0u64)
     for _ in 0..2u64 { assert round(mut c, mut got, 40 * MS, 20, true) == 20 }
     (move c, got)
 }
@@ -37,13 +37,13 @@ test "round trips that become longer end slow start after five gentle rounds" {
 
 test "a rise of less than an eighth, of less than 4 ms, or seen by seven ACKs only does not end slow start" {
     for (base, more, acks) in [(40 * MS, 4 * MS, 20u64), (10 * MS, 3 * MS, 20), (40 * MS, 20 * MS, 7)] {
-        let (c, got) = (Cubic.new(10 * ONE), 0u64)
+        let (c, got) = (Cubic.new(false, 10 * ONE), 0u64)
         let _ = round(mut c, mut got, base, 20, true)
         for i in 0..8u64 { assert round(mut c, mut got, base + if i == 0 { more } else { more + 1 }, acks, true) == acks }
         assert c.in_slow_start()
     }
     // On a long way 16 ms are enough.
-    let (c, got) = (Cubic.new(10 * ONE), 0u64)
+    let (c, got) = (Cubic.new(false, 10 * ONE), 0u64)
     let _ = round(mut c, mut got, 400 * MS, 20, true)
     assert round(mut c, mut got, 417 * MS, 20, true) < 20
 }
@@ -71,4 +71,19 @@ test "after nothing got through, slow start goes to what is known and does not l
     assert round(mut c, mut got, 40 * MS, 10, true) == 10
     assert round(mut c, mut got, 80 * MS, 10, true) == 10
     assert c.window() < known
+}
+
+test "Reno: half after a loss, then a packet more in each round trip, and back if there was no loss" {
+    let (c, got) = (Cubic.new(true, 100 * ONE), 0u64)
+    c.on_congestion(ONE, 1_000 * MS)
+    assert c.window() == 50 * ONE && !c.in_slow_start()
+    for k in 1..21u64 {
+        let _ = round(mut c, mut got, 20 * MS, 49 + k, true)
+        assert c.window() > (50 + k) * ONE - ONE / 2 && c.window() <= (50 + k) * ONE
+    }
+    c.on_spurious()
+    assert c.window() == 100 * ONE
+    // No less than two packets.
+    for _ in 0..20u64 { c.on_congestion(ONE, 2_000 * MS) }
+    assert c.window() == 2 * ONE
 }

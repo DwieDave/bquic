@@ -279,6 +279,10 @@ test "20 Mbit/s and 40 ms: CUBIC fills the queue and the line" {
     assert short.slowest_us < 165_000 && short.dropped > 0 && short.late_bytes > 2_390_000
 }
 
+test "20 Mbit/s and 40 ms: Reno fills the line, with a long queue, and with one of a tenth of a second" {
+    for queue in [1_250_000u64, 250_000] { assert run(Trial { congestion: .Reno, delay: 20 * MS, rate: 2_500_000, queue })?.bytes > 28_000_000 }
+}
+
 test "20 Mbit/s and 40 ms: CUBIC ends its first slow start before a queue of half a second is full" {
     // Without HyStart++ it loses 900 packets in the first two seconds, and carries 2.6 MB.
     let o = run(Trial { congestion: .Cubic, delay: 20 * MS, rate: 2_500_000, queue: 1_250_000, window: 10_000_000, seconds: 2, from: 1 })?
