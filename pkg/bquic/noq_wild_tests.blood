@@ -95,10 +95,7 @@ fn Wild.fly(mut w: Wild, by: u64, out: std.bytes.Bytes) fails { Error } {
     let (peer, sent_to) = (1 - by, w.m.ends[by].addressed().1)
     if w.m.ends[by].life == .Open && peer < w.m.ends.len_linear() && w.m.ends[peer].life == .Open {
         let .Ok(h) = try bquic.wire.parse_packet_header(out.view_of(), CID_LEN) else { fail wrong("a packet without a head") }
-        // One of a path that the other end has closed may be forgotten there.
-        let over = false
-        for x in w.m.ends[by].ways { if x.stage == .Open && !x.theirs.is_empty() && x.theirs[0].cid == h.dcid && !w.m.ends[peer].is_way(x.id) { over = true } }
-        if !over && !w.m.ends[peer].local_scids().contains(h.dcid) { fail wrong("end $by sends to an id that end $peer does not name") }
+        if !w.m.ends[peer].local_scids().contains(h.dcid) { fail wrong("end $by sends to an id that end $peer does not name") }
     }
     let .Some((to, from)) = w.m.route(by, sent_to) else { return }
     let k: u64 = 0
@@ -108,12 +105,6 @@ fn Wild.fly(mut w: Wild, by: u64, out: std.bytes.Bytes) fails { Error } {
     let late = if w.dice.below(100) < line.shuffles { w.dice.below(line.delay) } else { 0 }
     w.m.air[peer].push(Parcel { at: w.m.now + line.delay + late, from, to, bytes: out.clone() })
     if w.dice.below(100) < line.doubles { w.m.air[peer].push(Parcel { at: w.m.now + line.delay + w.dice.below(line.delay), from, to, bytes: out.clone() }) }
-}
-
-/// Whether path `id` is not over.
-fn Connection.is_way(c: Connection, id: u32) -> bool {
-    for w in c.ways { if w.id == id && w.stage != .Left { return true } }
-    false
 }
 
 /// What has arrived at end `by`, the first first.
