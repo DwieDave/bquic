@@ -1,0 +1,74 @@
+/// The end of CUBIC's first slow start (RFC 9406), ACK by ACK.
+namespace bquic.recovery
+
+priv const ONE: u64 = 1_200
+
+/// One round trip of `acks` ACKs, each for one packet. Gives by how many packets the window grew.
+priv fn round(mut c: Cubic, mut got: u64, rtt: u64, acks: u64, limited: bool) -> u64 {
+    let (before, begin) = (c.window(), got)
+    for i in 0..acks {
+        got += ONE
+        c.on_ack(Ack {
+            now: (got / ONE) * MS, acked: ONE, fresh: ONE, has: true, rtt: rtt + i * 1_000, rate: 0.0, over: 0, prior_delivered: begin, flight_then: 0, lost: 0
+            app_limited: false, delivered: got, in_flight: 0, limited, recovering: false, smoothed: rtt, packet: ONE
+        })
+    }
+    (c.window() - before) / ONE
+}
+
+/// Two round trips of 40 ms, in which the window grows with every packet.
+priv fn begun() -> (Cubic, u64) needs { std.test.Asserts } {
+    let (c, got) = (Cubic.new(10 * ONE), 0u64)
+    for _ in 0..2u64 { assert round(mut c, mut got, 40 * MS, 20, true) == 20 }
+    (move c, got)
+}
+
+test "round trips that become longer end slow start after five gentle rounds" {
+    let (c, got) = begun()
+    // An eighth of 40 ms is 5. The eighth ACK shows it, and from then on four packets count as one.
+    assert round(mut c, mut got, 45 * MS, 20, true) == 7 + 13 / 4
+    for _ in 0..4u64 {
+        assert round(mut c, mut got, 46 * MS, 20, true) == 5
+        assert c.in_slow_start()
+    }
+    let _ = round(mut c, mut got, 46 * MS, 20, true)
+    assert !c.in_slow_start()
+}
+
+test "a rise of less than an eighth, of less than 4 ms, or seen by seven ACKs only does not end slow start" {
+    for (base, more, acks) in [(40 * MS, 4 * MS, 20u64), (10 * MS, 3 * MS, 20), (40 * MS, 20 * MS, 7)] {
+        let (c, got) = (Cubic.new(10 * ONE), 0u64)
+        let _ = round(mut c, mut got, base, 20, true)
+        for i in 0..8u64 { assert round(mut c, mut got, base + if i == 0 { more } else { more + 1 }, acks, true) == acks }
+        assert c.in_slow_start()
+    }
+    // On a long way 16 ms are enough.
+    let (c, got) = (Cubic.new(10 * ONE), 0u64)
+    let _ = round(mut c, mut got, 400 * MS, 20, true)
+    assert round(mut c, mut got, 417 * MS, 20, true) < 20
+}
+
+test "round trips that become shorter again were no queue: slow start goes on" {
+    let (c, got) = begun()
+    let _ = round(mut c, mut got, 60 * MS, 20, true)
+    assert round(mut c, mut got, 60 * MS, 20, true) == 5
+    let _ = round(mut c, mut got, 40 * MS, 20, true)
+    for _ in 0..8u64 { assert round(mut c, mut got, 40 * MS, 20, true) == 20 }
+    assert c.in_slow_start()
+}
+
+test "while the window is not what limits, longer round trips say nothing about it" {
+    let (c, got) = begun()
+    for i in 0..10u64 { assert round(mut c, mut got, (50 + 10 * i) * MS, 20, false) == 0 }
+    assert c.in_slow_start() && round(mut c, mut got, 40 * MS, 20, true) == 20
+}
+
+test "after nothing got through, slow start goes to what is known and does not look for a rise" {
+    let (c, got) = begun()
+    c.on_congestion(ONE, 1_000 * MS)
+    let known = c.window()
+    c.on_persistent(ONE)
+    assert round(mut c, mut got, 40 * MS, 10, true) == 10
+    assert round(mut c, mut got, 80 * MS, 10, true) == 10
+    assert c.window() < known
+}

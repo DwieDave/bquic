@@ -238,6 +238,12 @@ test "20 Mbit/s and 40 ms: CUBIC fills the queue and the line" {
     assert short.slowest_us < 165_000 && short.dropped > 0 && short.late_bytes > 2_390_000
 }
 
+test "20 Mbit/s and 40 ms: CUBIC ends its first slow start before a queue of half a second is full" {
+    // Without HyStart++ it loses 900 packets in the first two seconds, and carries 2.6 MB.
+    let o = run(Trial { congestion: .Cubic, delay: 20 * MS, rate: 2_500_000, queue: 1_250_000, window: 10_000_000, seconds: 2, from: 1 })?
+    assert o.lost == 0 && o.bytes > 4_400_000
+}
+
 test "a queue of 12 ms on a line of 100 ms is not flooded at the start" {
     // With the draft's guess of 1 ms for the first round trip this was 4.5 MB in 5 s.
     let o = run(Trial { rate: 2_500_000, queue: 30_000, seconds: 5 })?
