@@ -1,0 +1,144 @@
+/// What noq's tests of callers, tokens, losses in the log and pieces are for, asked of bquic with steps of our own.
+namespace bquic
+
+/// noq: validate_then_reject_manually.
+test "a caller can be refused after it came back from a Retry, and its connection is over at once" {
+    provide { bquic.native.Native } {
+        let p = call_with("X25519MLKEM768", ["echo"], TransportConfig {}, Line {})?
+        defer p.part()
+        let (first, out) = (p.caller(p.flight()?[0], 0)?, std.bytes.Bytes.new())
+        assert !first.is_proven() && first.retry(rules(), WALL, mut out)? > 0
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        let back = p.caller(p.flight()?[0], 0)?
+        assert back.check(rules(), WALL)? == .Retried && back.is_proven()
+        out.clear()
+        assert back.refuse(mut out) > 0
+        let _ = try p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)
+        let .Some(why) = p.ends[0].close_info() else { assert false; return }
+        assert why.code == REFUSED && !why.is_application && p.news(0) == [.ConnectionClosed { is_application: false, code: REFUSED }]
+        let at = p.ends[0].next_expiry_ns() ?? { assert false; return }
+        p.ends[0].handle_expiry(at)?
+        assert p.ends[0].next_expiry_ns() == .None && p.flight()?.is_empty()
+    }
+}
+
+/// noq: retry_then_use_token, use_token_then_retry.
+test "a token counts that was given after a Retry, and whoever shows one can still be sent back once" {
+    provide { bquic.native.Native } {
+        let p = call_with("X25519", ["echo"], TransportConfig { keep_alive_ms: 100 }, Line {})?
+        defer p.part()
+        // Twice: without a token, and with the one that the first connection brought.
+        for round in 0..2u64 {
+            let (c, out) = (p.caller(p.flight()?[0], 0)?, std.bytes.Bytes.new())
+            assert (c.check(rules(), WALL)? is .Token { .. }) == (round == 1) && c.may_retry()
+            assert c.retry(rules(), WALL, mut out)? > 0
+            p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+            let back = p.caller(p.flight()?[0], 0)?
+            assert back.check(rules(), WALL)? == .Retried && back.is_proven() && !back.may_retry()
+            let s = back.accept(p.ctx, p.config, p.now)?
+            p.ends.push_linear(move s)
+            p.shake_hands()?
+            p.ends[1].give_token(address_token(rules(), end_at(0), WALL)?.view_of())?
+            p.run(200)?
+            let token = p.ends[0].next_token() ?? { assert false; return }
+            let tls = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
+            defer tls.close()
+            let next = Connection.client_returning(tls, "", p.config, end_at(0), end_at(1), p.now, b"", token.view_of())?
+            std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+            p.ends.push_linear(move next)
+            p.ways = [[], []]
+        }
+    }
+}
+
+/// noq: zero_rtt_incoming_buffer_size, zero_rtt_incoming_buffer_size_total.
+test "what a caller sends early beyond the room for it is taken all the same, only later" {
+    provide { bquic.native.Native } {
+        let p = back_again(early_config(), Line {}, 1)?
+        defer p.part()
+        let (id, block, got) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for i in 0..8_500u64 { block.push_byte((i % 251).to_u8()) }
+        assert p.ends[0].stream_write(id, block.view_of(), true)? == 8_500
+        let sent = p.flight()?
+        let (c, left_out) = (p.caller(sent[0], 0)?, 0u64)
+        for i in 1..sent.len() { if !c.add(sent[i].view_of(), .NotEct, end_at(0), 4_500) { left_out += 1 } }
+        assert left_out > 2 && c.size() <= 4_500
+        let s = c.accept(p.ctx, p.config, p.now)?
+        p.ends.push_linear(move s)
+        let _ = p.ends[1].stream_read(id, mut got, 10_000)?
+        assert !p.ends[1].is_handshake_completed() && !got.is_empty() && got.len() < 8_500
+        p.shake_hands()?
+        for _ in 0..20u64 {
+            p.run(100)?
+            if got.len() < 8_500 { let _ = p.ends[1].stream_read(id, mut got, 10_000)? }
+        }
+        assert got.view_of() == block.view_of() && p.ends[0].early_taken() == .Some(true)
+    }
+}
+
+/// noq: qlog_packet_lost_trigger.
+test "the log says whether a packet was lost for its age or for those that came after it" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { qlog: .Some(Qlog {}) })?
+        defer p.part()
+        let log = std.bytes.Bytes.new()
+        let _ = p.ends[0].take_qlog(mut log)
+        let before = p.ends[0].stats().pkt_lost
+        for later in [1u64, 3] {
+            log.clear()
+            for i in 0..later + 1 {
+                let (id, out) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.new())
+                let _ = p.ends[0].stream_write(id, "a word", true)?
+                assert p.ends[0].write_packet(mut out, p.now)? > 0
+                if i > 0 { p.put(1, out) }
+            }
+            assert p.wait(500) == .None
+            let _ = p.ends[0].take_qlog(mut log)
+            let told = log.to_str()?.split("quic:packet_lost")
+            assert told.len() == 2 && told[1].contains("\"trigger\":\"time_threshold\"") == (later == 1) && told[1].contains("\"trigger\":\"reordering_threshold\"") == (later == 3)
+        }
+        assert p.ends[0].stats().pkt_lost == before + 2
+    }
+}
+
+/// How many pieces a burst makes for the system.
+fn Burst.pieces(b: Burst) -> u64 {
+    let (n, i) = (0u64, 0u64)
+    while i < b.len() {
+        i += b.alike(i)
+        n += 1
+    }
+    n
+}
+
+/// noq: stream_gso, datagram_gso, gso_truncation. Which pieces the system takes at once is tested with `Burst.send`.
+test "what goes at once makes as few pieces as its lengths allow" {
+    provide { bquic.native.Native } {
+        let config = TransportConfig { enable_datagrams: true }
+        // No more than may leave at once after a rest.
+        let same: Vec<u64> = [1_000, 1_000, 1_000, 1_000, 1_000]
+        for (lens, pieces) in [(same, 1u64), ([1_000, 800, 800], 2), ([800, 1_000, 1_000, 1_000], 2)] {
+            let p = at_rest(config)?
+            defer p.part()
+            let (b, got) = (Burst.new(), std.bytes.Bytes.new())
+            for len in lens { p.ends[0].send_datagram(std.bytes.Bytes.zeroed(len).view_of())? }
+            assert !p.ends[0].write_burst(mut b, p.now)? && b.len() == lens.len() && b.pieces() == pieces
+            for i in 0..b.len() { p.ends[1].read_packet(b.packet(i), end_at(1), end_at(0), p.now)? }
+            for len in lens { assert p.ends[1].recv_datagram(mut got)? == .Some(len) }
+        }
+        // A stream fills its packets, but for the last.
+        let p = at_rest(config)?
+        defer p.part()
+        let (b, id, got, most) = (Burst.new(), p.ends[0].open_uni_stream()?, std.bytes.Bytes.new(), 0u64)
+        let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(20_000).view_of(), true)?
+        for _ in 0..200u64 {
+            let _ = p.ends[0].write_burst(mut b, p.now)?
+            assert b.len() == 0 || b.pieces() == 1
+            most = std.num.max(most, b.len())
+            for i in 0..b.len() { p.ends[1].read_packet(b.packet(i), end_at(1), end_at(0), p.now)? }
+            assert p.wait(1) == .None
+            if got.len() < 20_000 { let _ = p.ends[1].stream_read(id, mut got, 100_000)? }
+        }
+        assert got.len() == 20_000 && most > 1
+    }
+}
