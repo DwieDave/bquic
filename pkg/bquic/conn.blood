@@ -592,11 +592,16 @@ fn Connection.forget_sent(mut c: Connection, now: u64) {
 }
 
 /// Takes the peer's transport parameters.
-priv fn Connection.meet(mut c: Connection, move p: bquic.wire.Params, now: u64) needs { bquic.native.Native } fails { Violation } {
+fn Connection.meet(mut c: Connection, move p: bquic.wire.Params, now: u64) needs { bquic.native.Native } fails { Violation } {
     // RFC 9000, section 7.3: nobody on the way changed the ids.
     if p.initial_scid != .Some(c.ways[0].theirs[0].cid) { fail Violation { code: 0x08, why: "another connection id than in the packets" } }
     if c.role is .Client && (p.original_dcid != .Some(c.first_dcid) || p.retry_scid != c.retry_scid) { fail Violation { code: 0x08, why: "the server answers another packet" } }
     if p.reset_token is .Some(t) { c.ways[0].theirs[0].token = .Some(t) }
+    if p.preferred_address is .Some(there) {
+        // It counts as the second id that the server gave (RFC 9000, section 5.1.1), whether we go there or not.
+        if c.ways[0].theirs[0].cid.is_empty() { fail Violation { code: 0x08, why: "a preferred address without connection ids" } }
+        c.take_new_id(0, Theirs { seq: 1, cid: there.cid, token: .Some(there.reset_token) }, 0)?
+    }
     c.streams.set_peer(limits_in(p))
     c.ways[0].net.peer_ack_delay(p.max_ack_delay * MS)
     c.ways[0].net.peer_max_payload(p.max_udp_payload_size)

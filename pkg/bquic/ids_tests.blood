@@ -1,0 +1,36 @@
+/// Ids and addresses that change: what a server gives along with the address it prefers.
+namespace bquic
+
+/// What the server of `c` would say of itself, and that it prefers another address, with `cid`.
+priv fn told_by_server(c: Connection, cid: bquic.wire.ConnectionId) -> bquic.wire.Params {
+    let there = bquic.wire.PreferredAddress { v4: end_at(6), v6: std.sys.SocketAddr.unspecified_v6(0), cid, reset_token: [2; 16] }
+    bquic.wire.Params {
+        initial_scid: .Some(c.ways[0].theirs[0].cid), original_dcid: .Some(c.first_dcid), reset_token: .Some([1; 16]), active_connection_id_limit: 8
+        preferred_address: .Some(move there)
+    }
+}
+
+test "the id that comes with a preferred address is one of the server's, and is given back like the others" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let (second, third) = (random_cid(), random_cid())
+        p.ends[0].meet(told_by_server(p.ends[0], second), p.now) catch { _ => assert false }
+        assert [t.seq for t in p.ends[0].ways[0].theirs] == [0, 1] && p.ends[0].ways[0].theirs[1].cid == second && p.ends[0].ways[0].theirs[1].token == .Some([2; 16])
+        // The server wants both back.
+        p.ends[0].take_new_id(0, Theirs { seq: 2, cid: third, token: .Some([3; 16]) }, 2) catch { _ => assert false }
+        assert [t.seq for t in p.ends[0].ways[0].theirs] == [2]
+        for seq in 0..2u64 { assert p.ends[0].owed.contains(.RetireId { path: 0, seq }) }
+    }
+}
+
+test "a server without ids cannot prefer an address" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.ends[0].ways[0].theirs[0].cid = bquic.wire.ConnectionId.empty()
+        let said = told_by_server(p.ends[0], random_cid())
+        let r = try p.ends[0].meet(move said, p.now)
+        assert r is .Err(v) && v.code == 0x08
+    }
+}

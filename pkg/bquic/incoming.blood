@@ -420,7 +420,7 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.F
 
 priv fn text_of(b: [u8]) -> str { std.text.from_utf8_slice(b) ?? "" }
 
-priv fn Connection.take_new_id(mut c: Connection, w: u64, id: Theirs, retire_to: u64) fails { Violation } {
+fn Connection.take_new_id(mut c: Connection, w: u64, id: Theirs, retire_to: u64) fails { Violation } {
     if c.ways[w].stage == .Left { return }
     if !c.ways[w].theirs.is_empty() && c.ways[w].theirs[0].cid.is_empty() { fail Violation { code: 0x0a, why: "a new id from a peer that has none" } }
     if retire_to > id.seq { fail Violation { code: 0x07, why: "an id that retires itself" } }
