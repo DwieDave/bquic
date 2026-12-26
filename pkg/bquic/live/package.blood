@@ -1,7 +1,7 @@
 /// A client and a server for programs that have no sockets of their own.
 Package {
     name: "bquic.live"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: [.Clock, .Net]
     test_caps: [.Scheduler]
     ffi: Ffi {}
