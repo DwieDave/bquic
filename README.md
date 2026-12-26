@@ -26,7 +26,7 @@ A `Connection` has no socket and no clock. The program gives it the packets that
 
 BBR differs from its draft in five places. Four are marked "Not in the draft" in [`bbr.blood`](pkg/bquic/recovery/bbr.blood). The fifth is what a mark of congestion (ECN CE) does, which the draft leaves open: here it counts as a loss.
 
-BBR does not share a line evenly with CUBIC. In our simulation it takes most of it where the queue is short, and about half where the queue is deep. The draft without our changes does nearly the same there. **One fault is known:** a CUBIC that joined a line of 100 Mbit/s 30 to 40 seconds after a BBR got 2 % of it in one of 24 simulated runs, where the draft leaves it 27 % at the least. BBR measures the empty line too seldom there.
+BBR does not share a line evenly with CUBIC. In our simulation it takes most of it where the queue is short, and about half where the queue is deep. The draft without our changes does nearly the same there. **One fault is known:** a CUBIC that joined a line of 100 Mbit/s 30 to 40 seconds after a BBR got 2 % of it in one of 24 simulated runs. With the draft's own rule and other starts it was two of 24. BBR can take somebody else's queue for a longer line there, and then it does not find back.
 
 ## Building
 
