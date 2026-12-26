@@ -27,6 +27,8 @@ pub fn Connection.write_packet(mut c: Connection, mut out: std.bytes.Bytes, now_
     for w in 0..c.ways.len() {
         if main == .Some(w) { continue }
         if !c.has_due(w, now) {
+            let n = c.search_length(w, mut out, now)
+            if n > 0 { return n }
             if c.streams.bound > 0 && c.ways[w].stage == .Open { c.rest(w, now) }
             continue
         }
@@ -153,7 +155,8 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
             c.ways[w].full = !may.small && !probing
         }
     } else if main && c.confirmed && !probing {
-        if c.ways[w].net.packet_probe(now) is .Some(len) && c.ways[w].net.may_send(len, .Bulk, now) is .Now { return c.write_mtu_probe(w, len, mut out, now) }
+        let n = c.search_length(w, mut out, now)
+        if n > 0 { return n }
         c.rest(w, now)
     }
 
@@ -522,6 +525,14 @@ fn Connection.seal_aside(mut c: Connection, w: u64, cid: u64, len: u64, mut out:
     c.pkt_sent += 1
     c.bytes_sent += sent
     sent
+}
+
+/// The next packet of the search for the longest one that way `w` carries, when that has nothing else to send. As in noq every
+/// way is searched that is proven and not being asked, a backup too: it should not have to begin when it is needed.
+priv fn Connection.search_length(mut c: Connection, w: u64, mut out: std.bytes.Bytes, now: u64) -> u64 needs { bquic.native.Native } {
+    if !c.confirmed || c.ways[w].stage != .Open || !c.ways[w].proven || c.ways[w].ask_at != NEVER || c.ways[w].theirs.is_empty() || c.ways[w].nums.probes > 0 { return 0 }
+    let .Some(len) = c.ways[w].net.packet_probe(now) else { return 0 }
+    if c.ways[w].net.may_send(len, .Bulk, now) is .Now { c.write_mtu_probe(w, len, mut out, now) } else { 0 }
 }
 
 /// A packet of `len` bytes that only finds out whether such a one arrives.

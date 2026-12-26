@@ -269,10 +269,11 @@ test "a path that is closed does not open any more, when the answer comes late" 
         let id = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
         for _ in 0..100u64 { if !t.told[0].contains(.PathOpened { id }) { p.go(mut t, 1)? } }
         t.hold = .Some(0)
+        let before = t.packets
         let _ = p.say(mut t)?
         t.hold = .None
         let late: u64 = 0
-        for s in t.said { if s.by == 0 && s.packet == t.packets && s.frame is .PathResponse { .. } { late += 1 } }
+        for s in t.said { if s.by == 0 && s.packet > before && s.frame is .PathResponse { .. } { late += 1 } }
         assert t.held.len() > 0 && late == 1
         p.ends[0].close_path(id, 0, p.now)?
         p.go(mut t, 30)?
@@ -708,5 +709,20 @@ test "a client takes nothing from an address of the server that it does not know
         // From the right one it is taken.
         p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
         assert p.ends[0].stream_read(id, mut got, 100)?.fin
+    }
+}
+
+/// noq: mtud_on_two_paths.
+test "the longest packet is searched for on every path" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        // A backup too, before anything needs it.
+        let p = at_ease_on_two(several(), true, mut t)?
+        defer p.part()
+        p.go(mut t, 5_000)?
+        for i in 0..2u64 {
+            for path in 0..2u32 { assert (p.ends[i].path_stats(path) ?? { assert false; return }).packet_size > 1_400 }
+            assert !p.ends[i].paths()[1].in_use
+        }
     }
 }

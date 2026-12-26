@@ -2,7 +2,6 @@
 ///
 /// Every path number up to our limit has a `Way` from the start, so that ids can be given for it. One way at a time carries
 /// what belongs to no path: `Connection.main`.
-// note: the longest packet is searched for on that way only; another one that carries bound streams keeps the length it has.
 // note: several ways that are equally good do not share the load; iroh never has more than one that is not a backup.
 namespace bquic
 
