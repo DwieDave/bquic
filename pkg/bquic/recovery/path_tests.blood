@@ -246,6 +246,20 @@ test "time in which the pacer held nothing back is not made up" {
     }
 }
 
+test "timeouts while the length search is out do not make packets shorter" {
+    let (p, news) = (Path.new(Config { client: false, packet: 1_452, packet_most: 8_940, seed: 1 }, 0), News {})
+    p.confirmed()
+    let .Some(longer) = p.packet_probe(0) else { fail Violation {} }
+    p.on_sent(.App, Packet { pn: 0, bytes: longer, eliciting: true, in_flight: true, mtu_probe: true }, 0)
+    p.on_sent(.App, data(1), 0)
+    for _ in 0..4u64 { p.on_timer(p.timer(), mut news) }
+    assert longer > 1_452 && p.packet_size() == 1_452
+    // One of the usual length that gets no answer either does.
+    p.on_sent(.App, Packet { pn: 2, bytes: 1_452, eliciting: true, in_flight: true }, p.timer())
+    p.on_timer(p.timer(), mut news)
+    assert p.packet_size() == LEAST_PACKET
+}
+
 test "no packet is longer than the peer takes, after a move neither" {
     let p = Path.new(Config { client: true, packet: 1_400, seed: 1 }, 0)
     p.peer_max_payload(1_300)

@@ -118,11 +118,12 @@ fn Sent.take(mut s: Sent, ranges: [Range], mut acked: Vec<u64>) -> bool fails { 
     newest
 }
 
-/// Whether a packet of more than `bytes` that went out on this way waits for its answer.
+/// Whether a packet of more than `bytes` that went out on this way waits for its answer. One of the length search does not count:
+/// it says something about a length that nothing else uses yet.
 fn Sent.any_longer(s: Sent, bytes: u64, epoch: u8) -> bool {
     for pn in s.oldest..s.next {
         let slot = s.slots[s.at(pn)]
-        if slot.fate is .Out && slot.in_flight && slot.epoch == epoch && slot.bytes.to_u64() > bytes { return true }
+        if slot.fate is .Out && slot.in_flight && slot.epoch == epoch && !slot.mtu_probe && slot.bytes.to_u64() > bytes { return true }
     }
     false
 }
