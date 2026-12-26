@@ -63,7 +63,7 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 ## Not verified
 
 - **Linux on x86-64:** nothing here has been built or run on it. The [CI](.github/workflows/ci.yml) is written to do that and has not run yet.
-- **Speed:** measured on one Mac only, and only from memory to memory: one stream, no sockets, against blood-iroh's binding of ngtcp2 (`tools/interop/run.sh … speed`). Nobody has measured it over a network under controlled conditions. The numbers in the tests come from a simulation.
+- **Speed:** measured on one Mac only: from memory to memory, one stream without sockets, against blood-iroh's binding of ngtcp2 (`tools/interop/run.sh … speed`), and over UDP on 127.0.0.1 through `line.c`, against iroh 1.7.0 and that binding. The numbers are not here yet, because nobody but us has read the program that measures. Nothing was measured over a real network. The numbers in the tests come from a simulation.
 - **Certificates of the system:** when no roots are given, the system's are taken. That they refuse a certificate of ours is tested, that they take a real server's is not.
 - **Real networks:** every packet so far stayed on one machine. No real router and no real relay was in between.
 - **Other peers:** it has met iroh 1.7.0, ngtcp2 (`tools/interop`) and itself, no other QUIC implementation.
