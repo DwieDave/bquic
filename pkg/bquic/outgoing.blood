@@ -355,11 +355,11 @@ priv fn Connection.gather_shared(mut c: Connection, room: u64, may: Leave, last:
         let left = room - c.scraps[APP].len()
         if left < 24 { break }
         // With a length, whose two bytes have to fit, unless nothing comes behind it.
-        let .Some((i, p)) = c.streams.next(left - 2, may.bulk || (probe && !c.streams.has_small())) else { break }
+        let .Some((i, p)) = c.streams.next(if last { left } else { left - 2 }, may.bulk || (probe && !c.streams.has_small())) else { break }
         let id = c.streams.slots[i].id
         c.streams.took(i, p)
         c.notes[APP].push(.Stream { id: id.raw(), at: p.at, len: p.len, fin: p.fin })
-        if last && p.len > COPIED {
+        if last && (p.len > COPIED || bquic.wire.stream_head_len(id, p.at, .None) + p.len + 2 > left) {
             bquic.wire.put_stream_head(mut c.scraps[APP], id, p.at, .None, p.fin)
             return .Some((i, p))
         }

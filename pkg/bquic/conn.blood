@@ -1,8 +1,9 @@
 /// A QUIC connection without sockets and clocks: packets go in and come out, and the caller says what time it is.
 namespace bquic
 
-/// How long the ids are that we give out.
-pub const CID_LEN: u64 = 16
+/// How long the ids are that we give out. Each packet to us has one in it. RFC 9000, section 7.2, asks for 8 at least where a
+/// client makes up the server's first.
+pub const CID_LEN: u64 = 8
 /// How many ids of ours the peer may hold, and how many of the peer's we hold.
 const CIDS: u64 = 4
 const NEVER: u64 = std.u64.MAX
@@ -262,7 +263,7 @@ fn new_mine(key: Option<[u8; 32]>, seq: u64) -> Mine needs { bquic.native.Native
     Mine { seq, cid, token: if key is .Some(k) { reset_token(k, cid) } else { random16() } }
 }
 
-fn random_cid() -> bquic.wire.ConnectionId needs { bquic.native.Native } { bquic.wire.ConnectionId.from_bytes(random16()) ?? bquic.wire.ConnectionId.empty() }
+fn random_cid() -> bquic.wire.ConnectionId needs { bquic.native.Native } { bquic.wire.ConnectionId.from_bytes(random16()[0..CID_LEN]) ?? bquic.wire.ConnectionId.empty() }
 
 priv fn check_config(c: TransportConfig) fails { Error } {
     if c.max_udp_payload_size < 1_200 || c.max_udp_payload_size > 65_527 { fail .InvalidConfig { detail: "max_udp_payload_size has to be from 1200 to 65527" } }

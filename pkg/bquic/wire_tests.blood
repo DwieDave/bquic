@@ -140,3 +140,29 @@ test "how fast a slow app reads is not taken for the line's rate" {
         assert n.after > 18_000_000
     }
 }
+
+test "a packet full of a stream is little else" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { keep_alive_ms: 1_000 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        p.run(500)?
+        let (id, block, out, full) = (p.ends[0].open_bidi_stream()?, std.bytes.Bytes.zeroed(1_000_000), std.bytes.Bytes.new(), 0u64)
+        let _ = p.ends[0].stream_write(id, block.view_of(), false)?
+        for _ in 0..40u64 {
+            loop {
+                out.clear()
+                if p.ends[0].write_packet(mut out, p.now)? == 0 { break }
+                p.put(1, out)
+                if p.ends[0].notes[APP].len() != 1 || out.len() < 1_400 { continue }
+                if p.ends[0].notes[APP][0] is .Stream { len, .. } {
+                    // First byte, id, number and tag; type, stream and offset.
+                    assert out.len() - len <= 1 + 8 + 2 + 16 + 1 + 1 + 4
+                    full += 1
+                }
+            }
+            let _ = p.step()?
+        }
+        assert full > 20
+    }
+}

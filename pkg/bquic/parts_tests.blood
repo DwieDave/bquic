@@ -482,7 +482,7 @@ test "the shortest reset is understood" {
         let key: [u8; 32] = [5; 32]
         let packet = std.bytes.Bytes.new()
         bquic.wire.put_short_header(mut packet, p.ends[0].ways[0].theirs[0].cid, 1, 4, false)
-        packet.push_byte(0)
+        packet.resize(22, 0)
         p.ends[0].ways[0].theirs[0].token = .Some(reset_token(key, p.ends[0].ways[0].theirs[0].cid))
         let out = std.bytes.Bytes.new()
         assert packet.len() == 22 && write_stateless_reset(key, packet.view_of(), mut out) == 21
