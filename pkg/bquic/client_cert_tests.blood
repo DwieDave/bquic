@@ -1,0 +1,242 @@
+/// Certificates of clients. All of them are made here, since some have to end while a test runs.
+namespace bquic
+
+priv const DAY: i64 = 86_400
+priv const FOR_SERVERS: u8 = 1
+priv const FOR_CLIENTS: u8 = 2
+
+priv fn der(tag: u8, parts: Vec<[u8]>) -> std.bytes.Bytes {
+    let (out, len): (std.bytes.Bytes, u64) = (std.bytes.Bytes.new(), 0)
+    for p in parts { len += p.len() }
+    out.push_byte(tag)
+    if len > 127 { out.push_byte(0x82) }
+    if len > 127 { out.push_u16_be(len.to_u16()) } else { out.push_byte(len.to_u8()) }
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+priv fn pem(what: str, d: [u8]) -> std.bytes.Bytes {
+    let (out, text) = (std.bytes.Bytes.new(), std.bytes.of_str(std.enc.base64_str(d, .Standard)))
+    out.push_str("-----BEGIN $what-----\n")
+    let at: u64 = 0
+    while at < text.len() {
+        out.push_bytes(text.view_of()[at..std.num.min(at + 64, text.len())])
+        out.push_str("\n")
+        at += 64
+    }
+    out.push_str("-----END $what-----\n")
+    out
+}
+
+// Whoever has a certificate is a number, from which the name and the Ed25519 key are made.
+priv const ROOT_A: u8 = 21
+priv const ROOT_B: u8 = 22
+priv const SERVER: u8 = 31
+priv const ME: u8 = 32
+
+priv fn name_of(who: u8) -> std.bytes.Bytes {
+    let (oid, text) = (der(6, [[85, 4, 3]]), der(12, [std.bytes.of_str("holder $who").view_of()]))
+    der(48, [der(49, [der(48, [oid.view_of(), text.view_of()]).view_of()]).view_of()])
+}
+
+priv fn moment(ns: i64) -> std.bytes.Bytes { der(23, [std.bytes.of_str(std.time.format_civil(std.time.utc(std.time.Timestamp { ns }), "%y%m%d%H%M%SZ")).view_of()]) }
+
+/// A certificate in DER for `who`, signed by `by`, that ends in `seconds`. `use_for`: FOR_SERVERS, FOR_CLIENTS, or 0 for a root.
+priv fn cert(who: u8, by: u8, use_for: u8, seconds: i64) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let algorithm = der(48, [der(6, [[43, 101, 112]]).view_of()])
+    let dates = der(48, [moment(now - 30 * DAY * 1_000_000_000).view_of(), moment(now + seconds * 1_000_000_000).view_of()])
+    let key = der(48, [algorithm.view_of(), der(3, [[0], std.crypto.ed25519_public([who; 32])]).view_of()])
+    let ext = if use_for == 0 {
+        der(48, [der(6, [[85, 29, 19]]).view_of(), der(1, [[255]]).view_of(), der(4, [der(48, [der(1, [[255]]).view_of()]).view_of()]).view_of()])
+    } else {
+        der(48, [der(6, [[85, 29, 37]]).view_of(), der(4, [der(48, [der(6, [[43, 6, 1, 5, 5, 7, 3, use_for]]).view_of()]).view_of()]).view_of()])
+    }
+    let host = der(48, [der(6, [[85, 29, 17]]).view_of(), der(4, [der(48, [der(130, [b"localhost"]).view_of()]).view_of()]).view_of()])
+    let more = der(163, [der(48, [ext.view_of(), host.view_of()]).view_of()])
+    let version = der(160, [der(2, [[2]]).view_of()])
+    let body = der(48, [version.view_of(), der(2, [[who]]).view_of(), algorithm.view_of(), name_of(by).view_of(), dates.view_of(), name_of(who).view_of(), key.view_of(), more.view_of()])
+    let signed = std.crypto.ed25519_sign_bytes([by; 32], body.view_of())
+    der(48, [body.view_of(), algorithm.view_of(), der(3, [[0], signed]).view_of()])
+}
+
+priv fn key_pem(who: u8) -> std.bytes.Bytes {
+    let inner = der(4, [[who; 32]])
+    pem("PRIVATE KEY", der(48, [der(2, [[0]]).view_of(), der(48, [der(6, [[43, 101, 112]]).view_of()]).view_of(), der(4, [inner.view_of()]).view_of()]).view_of())
+}
+
+priv fn root_pem(h: u8) -> std.bytes.Bytes needs { std.sys.Clock } { pem("CERTIFICATE", cert(h, h, 0, 300 * DAY).view_of()) }
+
+/// A server that asks for certificates of root a.
+priv fn server_that_asks(optional: bool) -> ServerConfig needs { std.sys.Clock } {
+    ServerConfig {
+        cert_pem: pem("CERTIFICATE", cert(SERVER, ROOT_A, FOR_SERVERS, DAY).view_of()),
+        key_pem: key_pem(SERVER),
+        alpn: ["echo"],
+        client_ca_pem: .Some(root_pem(ROOT_A)),
+        client_cert_optional: optional,
+    }
+}
+
+priv fn shows(d: [u8]) -> ClientConfig needs { std.sys.Clock } {
+    ClientConfig { alpn: ["echo"], ca_pem: .Some(root_pem(ROOT_A)), cert_pem: pem("CERTIFICATE", d), key_pem: key_pem(ME) }
+}
+
+priv fn shows_none() -> ClientConfig needs { std.sys.Clock } { ClientConfig { alpn: ["echo"], ca_pem: .Some(root_pem(ROOT_A)) } }
+
+priv fn meet_with(server: ServerConfig, client: ClientConfig) -> Pair needs { bquic.native.Native } fails { Error } {
+    let ctx = ServerTlsCtx.new(server)?
+    errdefer ctx.close()
+    let first = call_as(client, 1_000, b"")?
+    let ends: Vec<Connection> = Vec.new_linear()
+    ends.push_linear(move first)
+    Pair { ends: move ends, ctx: move ctx, config: early_config(), ways: [[], []], now: 1_000, dice: Dice { state: 1 }, line: Line {}, sent: 0, mark: .NotEct }
+}
+
+priv fn call_as(client: ClientConfig, now: u64, ticket: [u8]) -> Connection needs { bquic.native.Native } fails { Error } {
+    let ctx = ClientTlsCtx.new(client)?
+    defer ctx.close()
+    Connection.client_with_ticket(ctx, "localhost", early_config(), end_at(0), end_at(1), now, ticket)?
+}
+
+/// The same client once more, with the ticket of the last time.
+priv fn Pair.again(mut p: Pair, client: ClientConfig) needs { bquic.native.Native } fails { Error } {
+    let ticket = p.ends[0].next_ticket() ?? std.bytes.Bytes.new()
+    assert !ticket.is_empty()
+    let c = call_as(client, p.now, ticket.view_of())?
+    std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+    p.ends.push_linear(move c)
+    p.ways = [[], []]
+}
+
+/// The code with which the server turns the client away, as the client hears it; 0 if it does not. The server never says
+/// that this client is connected.
+priv fn Pair.refusal(mut p: Pair) -> u64 needs { bquic.native.Native } {
+    for _ in 0..20u64 {
+        let _ = p.wait(20)
+        if p.ends.len_linear() == 2 { while p.ends[1].next_event() is .Some(e) { assert e != .HandshakeCompleted } }
+        if p.ends[0].close_info() is .Some(why) { return if why.is_application { 0 } else { why.code } }
+    }
+    0
+}
+
+test "a client proves itself by a certificate, and each side can read the other's" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let mine = cert(ME, ROOT_A, FOR_CLIENTS, DAY)
+        for optional in [false, true] {
+            let p = meet_with(server_that_asks(optional), shows(mine.view_of()))?
+            defer p.part()
+            while p.ends.len_linear() < 2 || !p.ends[1].is_handshake_completed() {
+                // Nothing is said before it is proven.
+                assert p.ends.len_linear() < 2 || p.ends[1].peer_certs().is_empty()
+                let _ = p.step()?
+            }
+            let (theirs, ours) = (p.ends[1].peer_certs(), p.ends[0].peer_certs())
+            assert theirs.len() == 2 && theirs[0].view_of() == mine.view_of() && ours.len() == 2 && ours[1].view_of() == theirs[1].view_of()
+        }
+    }
+}
+
+test "whoever shows no certificate comes in only where that is allowed, and has proven nothing" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let p = meet_with(server_that_asks(true), shows_none())?
+        defer p.part()
+        p.shake_hands()?
+        assert p.ends[1].peer_certs().is_empty() && !p.ends[0].peer_certs().is_empty()
+        let q = meet_with(server_that_asks(false), shows_none())?
+        defer q.part()
+        // certificate_required
+        assert q.refusal() == 0x174
+        // A server that asks nobody hears of none, and one that nobody checks has proven nothing.
+        let (quiet, blind) = (server_that_asks(false), shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()))
+        quiet.client_ca_pem = .None
+        blind.verify = .InsecureSkipVerify
+        let r = meet_with(quiet, blind)?
+        defer r.part()
+        r.shake_hands()?
+        assert r.ends[1].peer_certs().is_empty() && r.ends[0].peer_certs().is_empty()
+    }
+}
+
+test "a certificate that does not hold is refused, also where none is needed" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        // unknown_ca, certificate_expired, unsupported_certificate: made for servers only.
+        for (by, use_for, seconds, code) in [(ROOT_B, FOR_CLIENTS, DAY, 0x130u64), (ROOT_A, FOR_CLIENTS, -60, 0x12d), (ROOT_A, FOR_SERVERS, DAY, 0x12b)] {
+            for optional in [false, true] {
+                let p = meet_with(server_that_asks(optional), shows(cert(ME, by, use_for, seconds).view_of()))?
+                defer p.part()
+                let got = p.refusal()
+                assert got == code
+            }
+        }
+    }
+}
+
+test "certificates that cannot be used are a mistake in the configuration" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        for roots in [text(""), text("no certificate"), key_pem(ME)] {
+            let config = server_that_asks(false)
+            config.client_ca_pem = .Some(roots.clone())
+            let made = try ServerTlsCtx.new(config)
+            match move made {
+                .Ok(c) => {
+                    c.close()
+                    assert false
+                },
+                .Err(e) => assert e is .InvalidConfig { .. },
+            }
+        }
+        let mine = pem("CERTIFICATE", cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of())
+        for (own, key) in [(mine.clone(), key_pem(ROOT_B)), (mine.clone(), text("")), (text(""), key_pem(ME)), (text("no certificate"), key_pem(ME))] {
+            let config = shows_none()
+            config.cert_pem = own.clone()
+            config.key_pem = key.clone()
+            let made = try ClientTlsCtx.new(config)
+            match move made {
+                .Ok(c) => {
+                    c.close()
+                    assert false
+                },
+                .Err(e) => assert e is .InvalidConfig { .. },
+            }
+        }
+    }
+}
+
+test "whoever comes back with a ticket is still known, but only for as long as the certificate lasts" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let start = std.sys.Clock.now()
+        let mine = cert(ME, ROOT_A, FOR_CLIENTS, 6)
+        let me = shows(mine.view_of())
+        let p = meet_with(server_that_asks(false), me)?
+        defer p.part()
+        p.shake_hands()?
+        p.run(300)?
+        for _ in 0..2u64 {
+            std.sys.Clock.sleep(std.time.millis(1_100))
+            p.again(me)?
+            assert p.ends[0].can_send_early()
+            p.shake_hands()?
+            p.run(300)?
+            assert p.ends[0].early_taken() == .Some(true)
+            assert p.ends[1].peer_certs()[0].view_of() == mine.view_of() && !p.ends[0].peer_certs().is_empty()
+        }
+        // The last ticket is only some seconds old, and came from a connection that began with a ticket.
+        while std.sys.Clock.now() < start + 7_100_000_000 { std.sys.Clock.sleep(std.time.millis(100)) }
+        p.again(me)?
+        assert !p.ends[0].can_send_early() && p.refusal() == 0x12d
+    }
+}
+
+test "a ticket counts only for the client whose certificate it was" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let p = meet_with(server_that_asks(true), shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()))?
+        defer p.part()
+        p.shake_hands()?
+        p.run(300)?
+        p.again(shows_none())?
+        assert !p.ends[0].can_send_early()
+        p.shake_hands()?
+        assert p.ends[1].peer_certs().is_empty()
+    }
+}

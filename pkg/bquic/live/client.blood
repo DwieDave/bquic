@@ -85,6 +85,8 @@ priv fn begin(remote: std.sys.SocketAddr, config: bquic.ClientConfig) -> Client 
 pub fn Client.local_addr(c: Client) -> std.sys.SocketAddr { c.port.here }
 pub fn Client.remote_addr(c: Client) -> std.sys.SocketAddr { c.to }
 pub fn Client.negotiated_alpn(c: Client) -> Option<str> needs { bquic.native.Native } { c.conn.negotiated_alpn() }
+/// See `bquic.Connection.peer_certs`.
+pub fn Client.peer_certs(c: Client) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } { c.conn.peer_certs() }
 pub fn Client.stats(c: Client) -> bquic.ConnStats { c.conn.stats() }
 pub fn Client.remote_params(c: Client) -> Option<bquic.RemoteParams> { c.conn.remote_params() }
 pub fn Client.is_closed(c: Client) -> bool { c.conn.is_closed() }

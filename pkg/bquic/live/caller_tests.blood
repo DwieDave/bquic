@@ -200,3 +200,46 @@ test "a server at all addresses answers from the one that was called" {
         assert c.conn.addressed().0 == c.local_addr() && c.local_addr().ip() == std.sys.SocketAddr.unspecified(0).ip()
     }
 }
+
+/// Made for this test with openssl. The key protects nothing.
+priv const CLIENT_CERT: str = """
+-----BEGIN CERTIFICATE-----
+MIIBFzCBvgIJAOD/0s3GgkYIMAoGCCqGSM49BAMCMBMxETAPBgNVBAMMCGEgY2xp
+ZW50MCAXDTI2MTIyNjE5NTIzOVoYDzIxMjYxMjAyMTk1MjM5WjATMREwDwYDVQQD
+DAhhIGNsaWVudDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABJQM1SS7HlSYfTyR
+9AI3PDSmfAb4kspNm3btOzK+S+YebcYT5Fged3u/6nVpN5G9X3i1nOdVMF6pNL0A
+jl1+9bAwCgYIKoZIzj0EAwIDSAAwRQIhAKTWGwGePS2DWNY/3s2Va/02x4AIkYO2
+iZlg9OTL/ptLAiA1EmcbVLAtVcqf6OUWKQE065JV+5Ck31+e8tmEoHeB8Q==
+-----END CERTIFICATE-----
+"""
+
+priv const CLIENT_KEY: str = """
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+mGCIuYnn0koPqy2
+jst5b2XYq9GTNhrXw7wWDjXfm5WhRANCAASUDNUkux5UmH08kfQCNzw0pnwG+JLK
+TZt27TsyvkvmHm3GE+RYHnd7v+p1aTeRvV94tZznVTBeqTS9AI5dfvWw
+-----END PRIVATE KEY-----
+"""
+
+test "a server reads the certificate of its client" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let config = test_server_cfg(bquic.TransportConfig {}, ["h3"])
+        config.client_ca_pem = .Some(bytes_from_str(CLIENT_CERT))
+        let s = Server.bind(std.sys.SocketAddr.localhost(0), config)?
+        defer s.close()
+        let mine = test_client_cfg(bquic.TransportConfig {}, ["h3"])
+        mine.cert_pem = bytes_from_str(CLIENT_CERT)
+        mine.key_pem = bytes_from_str(CLIENT_KEY)
+        let c = begin(s.local_addr(), mine)?
+        defer c.destroy()
+        let .PeerConnected { conn_id, .. } = next_of(mut s, mut c)? else { fail bquic.Error.InvalidState { detail: "something else" } }
+        let (theirs, ours) = (s.peer_certs(conn_id)?, c.peer_certs())
+        // The client's is a root itself.
+        assert theirs.len() == 1 && ours.len() == 2 && theirs[0].view_of() != ours[0].view_of()
+        assert (try s.peer_certs(conn_id + 1)) is .Err(.InvalidState { .. })
+        // Whoever has none hears it after it was connected.
+        let d = begin(s.local_addr(), test_client_cfg(bquic.TransportConfig {}, ["h3"]))?
+        defer d.destroy()
+        assert (try next_of(mut s, mut d)) is .Err(.Closed { is_application: false, code: 0x174, .. })
+    }
+}

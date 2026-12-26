@@ -814,6 +814,11 @@ pub fn Connection.export_keying_material(c: Connection, label: str, context: [u8
 /// The Ed25519 key that the peer has proven to hold.
 pub fn Connection.peer_raw_key(c: Connection) -> Option<[u8; 32]> needs { bquic.native.Native } { if c.tls_done { c.tls.peer_key() } else { .None } }
 
+/// The certificates by which the peer has proven who it is, in DER: its own first, then those up to the root that we trust. Empty
+/// until the handshake is completed, and also where nobody has proven who this is: with raw keys, with `InsecureSkipVerify`,
+/// and for a client that showed none with `client_cert_optional`. After a ticket there may be only the peer's own.
+pub fn Connection.peer_certs(c: Connection) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } { if c.tls_done { c.tls.peer_certs() } else { [] } }
+
 pub fn Connection.remote_addr(c: Connection) -> Option<std.sys.SocketAddr> { .Some(c.ways[c.chief()].remote) }
 
 /// The ids that packets for this connection carry.
