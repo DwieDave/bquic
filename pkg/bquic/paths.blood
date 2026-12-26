@@ -140,6 +140,7 @@ fn Connection.open_way(mut c: Connection, w: u64, local: std.sys.SocketAddr, rem
     net.peer_validated()
     net.peer_ack_delay(c.peer.max_ack_delay * MS)
     net.peer_max_payload(c.peer.max_udp_payload_size)
+    net.idle_timeout(c.silence())
     c.ways[w].net = move net
     c.ways[w].stage = .Open
     c.ways[w].local = local

@@ -566,6 +566,7 @@ priv fn Connection.meet(mut c: Connection, move p: bquic.wire.Params, now: u64) 
     }
     c.peer = move p
     c.has_peer = true
+    c.ways[0].net.idle_timeout(c.silence())
 }
 
 priv fn Connection.complete(mut c: Connection, now: u64) needs { bquic.native.Native } fails { Violation } {
@@ -632,13 +633,18 @@ pub fn Connection.close(mut c: Connection, app_error_code: u64, reason: str, mut
 
 // Time.
 
-/// How long nothing may come before the connection is over; never when neither side set a limit.
-priv fn Connection.idle_after(c: Connection) -> u64 {
-    let (ours, theirs) = (c.config.max_idle_timeout_ms, c.peer.max_idle_timeout)
-    let ms = if ours == 0 { theirs } else if theirs == 0 { ours } else { std.num.min(ours, theirs) }
-    if ms == 0 { return NEVER }
-    std.num.max(std.u64.saturating_mul(ms, MS), 3 * c.longest_pto())
+/// The shortest of these times, of which 0 means never.
+priv fn shortest(times: [u64]) -> u64 {
+    let least = NEVER
+    for ms in times { if ms > 0 { least = std.num.min(least, std.u64.saturating_mul(ms, MS)) } }
+    least
 }
+
+/// After how long a silence a path is given up, or the connection.
+fn Connection.silence(c: Connection) -> u64 { shortest([c.config.max_idle_timeout_ms, c.peer.max_idle_timeout, c.config.path_idle_ms]) }
+
+/// How long nothing may come before the connection is over; never when neither side set a limit.
+priv fn Connection.idle_after(c: Connection) -> u64 { std.num.max(shortest([c.config.max_idle_timeout_ms, c.peer.max_idle_timeout]), 3 * c.longest_pto()) }
 
 priv fn Connection.idle_at(c: Connection) -> u64 {
     let from = if c.asked_at == NEVER { c.heard_at } else { std.num.max(c.heard_at, c.asked_at) }
