@@ -1,0 +1,592 @@
+/// What noq 1.7.0 asks of several paths (`noq-proto/src/tests/multipath.rs`), asked of bquic. Written anew from what each test is for.
+namespace bquic
+
+/// A frame that end `by` sent for path `way`, in its `packet`th datagram, at `at`.
+struct Said { by: u64, way: u32, packet: u64, at: u64, frame: bquic.wire.Frame }
+
+/// Reads along what both ends of a `Web` send, and keeps back or loses some of it.
+struct Tap {
+    said: Vec<Said>,
+    told: [Vec<Event>; 2],
+    packets: u64,
+    /// What this end sends is kept in `held`.
+    hold: Option<u64>,
+    held: Vec<Parcel>,
+    /// Nothing gets to these.
+    gone: Vec<std.sys.SocketAddr>,
+}
+
+fn tap() -> Tap { Tap { said: [], told: [[], []], packets: 0, hold: .None, held: [], gone: [] } }
+
+fn Tap.count(t: Tap, by: u64, is: (bquic.wire.Frame) -> bool) -> u64 {
+    let n: u64 = 0
+    for s in t.said { if s.by == by && is(s.frame) { n += 1 } }
+    n
+}
+
+/// How many of end `by`'s STREAM frames went over path `way`.
+fn Tap.streamed(t: Tap, by: u64, way: u32) -> u64 {
+    let n: u64 = 0
+    for s in t.said { if s.by == by && s.way == way && s.frame is .Stream { .. } { n += 1 } }
+    n
+}
+
+/// Takes the 1-RTT packets of a datagram that end `by` just wrote apart, with the keys it was sealed with.
+fn Tap.read(mut t: Tap, by: u64, ends: Vec<Connection>, bytes: [u8], now: u64) needs { bquic.native.Native } {
+    t.packets += 1
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Ok(h) = try bquic.wire.parse_packet_header(bytes[at..bytes.len()], CID_LEN) else { return }
+        let pkt = bytes[at..at + h.end]
+        at += h.end
+        if !(h.kind is .Short) || ends.len_linear() < 2 { continue }
+        let of: Option<u32> = .None
+        for w in ends[1 - by].ways { for m in w.mine { if m.cid == h.dcid { of = .Some(w.id) } } }
+        let .Some(way) = of else { continue }
+        let .Some(m) = ends[by].at_path(way) else { continue }
+        let .Some(k) = ends[by].app.write else { continue }
+        let (head, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let .Ok(bare) = try k.unmask(pkt, h.pn_at, .Some(std.u64.saturating_sub(ends[by].ways[m].nums.log.next(), 1)), mut head) else { continue }
+        if (try k.open(way, bare.pn, head.view_of(), pkt[h.pn_at + bare.pn_len..pkt.len()], mut plain)).is_err() { continue }
+        let i: u64 = 0
+        while (bquic.wire.next_frame(plain.view_of(), mut i) ?? .None) is .Some(frame) { t.said.push(Said { by, way, packet: t.packets, at: now, frame }) }
+    }
+}
+
+/// Writes all there is. False when that was nothing.
+fn Web.say(mut p: Web, mut t: Tap) -> bool needs { bquic.native.Native } fails { Error } {
+    let (out, any) = (std.bytes.Bytes.new(), false)
+    for i in 0..p.ends.len_linear() {
+        for _ in 0..256u64 {
+            out.clear()
+            if p.ends[i].write_packet(mut out, p.now)? == 0 { break }
+            any = true
+            t.read(i, p.ends, out.view_of(), p.now)
+            if t.gone.contains(p.ends[i].addressed().1) { continue }
+            let before = p.air.len()
+            p.fly(i, out)
+            if t.hold == .Some(i) && p.air.len() > before { if move (try p.air.pop()) is .Ok(f) { t.held.push(move f) } }
+        }
+    }
+    any
+}
+
+/// Lets `ms` go by, and never more.
+fn Web.go(mut p: Web, mut t: Tap, ms: u64) needs { bquic.native.Native } fails { Error } {
+    let until = p.now + ms * MS
+    while p.now < until {
+        let _ = p.say(mut t)?
+        let at = std.u64.MAX
+        for i in 0..p.ends.len_linear() { at = std.num.min(at, p.ends[i].next_expiry_ns() ?? std.u64.MAX) }
+        for f in p.air { at = std.num.min(at, f.at) }
+        if at > until {
+            p.now = until
+            return
+        }
+        p.step()?
+        for i in 0..p.ends.len_linear() { while p.ends[i].next_event() is .Some(e) { t.told[i].push(e) } }
+    }
+}
+
+/// What was held flies on, and arrives now.
+fn Web.release(mut p: Web, mut t: Tap) {
+    t.hold = .None
+    for f in std.mem.replace(mut t.held, []) { p.air.push(Parcel { at: p.now, from: f.from, to: f.to, bytes: f.bytes.clone() }) }
+}
+
+/// A packet for path `way` with `frames`, as end `by` could have sent it, straight into the other's hands.
+fn Web.slip(mut p: Web, by: u64, way: u32, frames: Vec<bquic.wire.Frame>) needs { bquic.native.Native } fails { Error } {
+    let (plain, packet) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for f in frames { bquic.wire.put_frame(mut plain, f) }
+    let (w, m) = (p.ends[1 - by].at_path(way) ?? 0, p.ends[by].at_path(way) ?? 0)
+    // A number that the sender really used, so that an ACK for it is no violation.
+    let pn = p.ends[by].ways[m].nums.log.next()
+    p.ends[by].ways[m].nums.log.open()
+    p.ends[by].ways[m].net.on_sent(.App, bquic.recovery.Packet { pn, bytes: plain.len(), eliciting: false, in_flight: false }, p.now)
+    bquic.wire.put_short_header(mut packet, p.ends[1 - by].ways[w].mine[0].cid, pn, 4, p.ends[by].phase)
+    if p.ends[by].app.write is .Some(k) { k.seal(way, pn, 4, 0, plain.view_of(), "", "", mut packet) }
+    let (to, from) = (p.ends[1 - by].ways[w].local, p.ends[1 - by].ways[w].remote)
+    p.ends[1 - by].read_packet(packet.view_of(), to, from, p.now)?
+}
+
+/// Whether what end `by` says on a new stream reaches the other within `ms`.
+fn Web.reaches(mut p: Web, mut t: Tap, by: u64, ms: u64) -> bool needs { bquic.native.Native } fails { Error } {
+    let id = p.ends[by].open_uni_stream()?
+    let _ = p.ends[by].stream_write(id, "a word", true)?
+    p.go(mut t, ms)?
+    let got = std.bytes.Bytes.new()
+    let .Ok(r) = try p.ends[1 - by].stream_read(id, mut got, 100) else { return false }
+    r.fin && got.view_of() == b"a word"
+}
+
+/// Both ends after the handshake, with nothing said that is still remembered.
+fn at_ease(config: TransportConfig, mut t: Tap) -> Web needs { bquic.native.Native } fails { Error } {
+    let p = web(config)?
+    errdefer p.part()
+    p.go(mut t, 500)?
+    t = tap()
+    p
+}
+
+/// The same with a second path, on the client's line 2.
+fn at_ease_on_two(config: TransportConfig, backup: bool, mut t: Tap) -> Web needs { bquic.native.Native } fails { Error } {
+    let p = at_ease(config, mut t)?
+    errdefer p.part()
+    assert p.ends[0].open_path(end_at(2), end_at(1), backup, p.now)? == 1
+    p.go(mut t, 200)?
+    assert t.told[0].contains(.PathOpened { id: 1 }) && t.told[1].contains(.PathOpened { id: 1 })
+    t = tap()
+    p
+}
+
+/// noq: path_acks, cid_issued_multipath.
+test "with multipath every ACK names its path, and every path gets its ids once" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web(several())?
+        defer p.part()
+        p.go(mut t, 500)?
+        for i in 0..2u64 {
+            assert t.count(i) { f => if f is .Ack(a) { a.path == .Some(0) } else { false } } > 0
+            assert t.count(i) { f => if f is .Ack(a) { a.path == .None } else { false } } == 0
+            // One of path 0's came with the handshake.
+            assert t.count(i) { f => f is .NewConnectionId { path: .Some(0), .. } } == CIDS - 1
+            for path in 1..4u32 {
+                assert t.count(i) { f => if f is .NewConnectionId { path: of, .. } { of == .Some(path) } else { false } } == 2
+                assert p.ends[1 - i].ways[p.ends[1 - i].at_path(path) ?? 0].theirs.len() == 2
+            }
+        }
+    }
+}
+
+/// noq: path_status.
+test "the peer hears once that a path is a backup" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(several(), mut t)?
+        defer p.part()
+        p.ends[0].set_path_backup(0, true)?
+        p.go(mut t, 1_000)?
+        assert p.ends[1].paths()[0].their_backup && !p.ends[1].paths()[0].backup && t.told[1].contains(.PathStatus { id: 0, backup: true })
+        assert t.count(0) { f => f is .PathStatusBackup { .. } } == 1 && t.count(0) { f => f is .PathStatusAvailable { .. } } == 0
+        assert t.count(1) { f => f is .PathStatusBackup { .. } || f is .PathStatusAvailable { .. } } == 0
+    }
+}
+
+/// noq: open_path, open_path_key_update.
+test "both ends hear that a path is open, also when the keys change just then" {
+    provide { bquic.native.Native } {
+        for turn in [false, true] {
+            let t = tap()
+            let p = at_ease(several(), mut t)?
+            defer p.part()
+            let id = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+            if turn { p.ends[0].initiate_key_update(p.now)? }
+            p.go(mut t, 200)?
+            for i in 0..2u64 { assert t.told[i].contains(.PathOpened { id }) && p.ends[i].phase == turn }
+            assert p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+        }
+    }
+}
+
+/// noq: key_update_keeps_late_old_key_packets_on_another_path.
+test "a packet with the old keys that comes after new ones on another path is read" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(several(), mut t)?
+        defer p.part()
+        // Path 0's numbers are far beyond those of the new path.
+        for _ in 0..20u64 { assert p.reaches(mut t, 0, 50)? }
+        assert p.ends[0].open_path(end_at(2), end_at(1), true, p.now)? == 1
+        p.go(mut t, 200)?
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, "old keys", true)?
+        t.hold = .Some(0)
+        let _ = p.say(mut t)?
+        assert t.held.len() == 1
+        t.hold = .None
+        p.ends[0].initiate_key_update(p.now)?
+        p.ends[0].ways[p.ends[0].at_path(1) ?? 0].ping = true
+        p.go(mut t, 6)?
+        assert p.ends[1].phase == p.ends[0].phase
+        let before = p.ends[1].forged
+        p.release(mut t)
+        p.go(mut t, 1)?
+        let got = std.bytes.Bytes.new()
+        assert p.ends[1].stream_read(id, mut got, 100)?.fin && p.ends[1].forged == before
+        p.go(mut t, 200)?
+        for w in p.ends[0].ways { assert w.net.stats().lost_packets == 0 }
+    }
+}
+
+/// noq: open_path_validation_fails_server_side, open_path_validation_fails_client_side.
+test "a path that carries nothing one way is given up by the client, and is never open" {
+    provide { bquic.native.Native } {
+        for back in [false, true] {
+            let t = tap()
+            let p = at_ease(TransportConfig { path_idle_ms: 8_000, ..several() }, mut t)?
+            defer p.part()
+            // Either the server hears nothing from there, or the client gets no answer.
+            if back { t.gone.push(end_at(2)) } else { p.deaf = .Some(end_at(2)) }
+            let id = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+            p.go(mut t, 40_000)?
+            let end: Event = .PathClosed { id, code: 0x3e76 }
+            assert t.told[0].contains(end) && !t.told[0].contains(.PathOpened { id }) && !t.told[1].contains(.PathOpened { id })
+            // A server that never heard of the path says nothing of it.
+            assert t.told[1].contains(end) == back
+            assert p.ends[0].paths().len() == 1 && p.ends[1].paths().len() == 1 && p.reaches(mut t, 0, 200)?
+        }
+    }
+}
+
+/// noq: open_path_ensure_after_abandon, close_path.
+test "a path that was closed is said to be once, makes room for another number, and the same addresses can be used again" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(several(), false, mut t)?
+        defer p.part()
+        p.ends[0].close_path(1, 0, p.now)?
+        p.go(mut t, 2_000)?
+        for i in 0..2u64 {
+            assert t.told[i].contains(.PathClosed { id: 1, code: 0 })
+            assert t.count(i) { f => f is .PathAbandon { path: 1, code: 0 } } == 1
+            assert t.count(i) { f => f is .MaxPathId { max: 4 } } == 1 && t.count(i) { f => f is .MaxPathId { .. } } == 1
+            assert t.count(i) { f => f is .NewConnectionId { path: .Some(4), .. } } == 2
+            assert t.count(i) { f => f is .NewConnectionId { path: .Some(1), .. } } == 0
+        }
+        let id = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+        p.go(mut t, 200)?
+        assert id == 2 && t.told[0].contains(.PathOpened { id }) && t.told[1].contains(.PathOpened { id })
+    }
+}
+
+/// noq: no_establish_after_abandon.
+test "a path that is closed does not open any more, when the answer comes late" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(several(), mut t)?
+        defer p.part()
+        let id = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+        for _ in 0..100u64 { if !t.told[0].contains(.PathOpened { id }) { p.go(mut t, 1)? } }
+        t.hold = .Some(0)
+        let _ = p.say(mut t)?
+        t.hold = .None
+        let late: u64 = 0
+        for s in t.said { if s.by == 0 && s.packet == t.packets && s.frame is .PathResponse { .. } { late += 1 } }
+        assert t.held.len() > 0 && late == 1
+        p.ends[0].close_path(id, 0, p.now)?
+        p.go(mut t, 30)?
+        assert t.told[1].contains(.PathClosed { id, code: 0 })
+        p.release(mut t)
+        p.go(mut t, 2_000)?
+        assert !t.told[1].contains(.PathOpened { id })
+        let ends: u64 = 0
+        for e in t.told[1] { if e is .PathClosed { .. } { ends += 1 } }
+        assert ends == 1
+    }
+}
+
+/// noq: close_last_path.
+test "when each end closes another of the two paths, the connection is over for both" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(several(), false, mut t)?
+        defer p.part()
+        p.ends[0].close_path(0, 0, p.now)?
+        p.ends[1].close_path(1, 0, p.now)?
+        let from = p.now
+        for _ in 0..200u64 { if p.ends[0].life != .Closed || p.ends[1].life != .Closed { let _ = try p.go(mut t, 50) } }
+        assert p.ends[0].life == .Closed && p.ends[1].life == .Closed && p.now - from < 5_000 * MS
+    }
+}
+
+/// noq: remote_can_close_last_validated_path, server_abandon_last_verified_path.
+test "the client may close the only path that the server has proven" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(several(), mut t)?
+        defer p.part()
+        p.shown = .Some(end_at(8))
+        let id = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+        p.ends[0].close_path(0, 0, p.now)?
+        p.go(mut t, 3_000)?
+        assert t.told[1].contains(.PathClosed { id: 0, code: 0 }) && t.told[1].contains(.PathOpened { id })
+        assert t.count(1) { f => f is .PathAbandon { path: 0, .. } } == 1
+        assert p.ends[0].life == .Open && p.ends[1].life == .Open && p.reaches(mut t, 0, 200)? && p.reaches(mut t, 1, 200)?
+    }
+}
+
+/// noq: remote_path_abandon_with_remaining_path.
+test "the client hears with which code the server closed a path" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(several(), false, mut t)?
+        defer p.part()
+        p.ends[1].close_path(0, 42, p.now)?
+        p.go(mut t, 1_000)?
+        assert t.told[0].contains(.PathClosed { id: 0, code: 42 }) && p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+    }
+}
+
+/// noq: remote_path_abandon_last_path_closes_connection, remote_path_abandon_last_path_client_opens_new.
+test "a client whose last path the server closes has a while to open another" {
+    provide { bquic.native.Native } {
+        for opens in [false, true] {
+            let t = tap()
+            let p = at_ease_on_two(several(), false, mut t)?
+            defer p.part()
+            p.ends[0].close_path(0, 0, p.now)?
+            p.go(mut t, 2_000)?
+            p.slip(1, 1, [.PathAbandon { path: 1, code: 9 }])?
+            assert p.ends[0].paths().is_empty()
+            if opens {
+                let id = p.ends[0].open_path(end_at(3), end_at(1), false, p.now)?
+                p.go(mut t, 1_000)?
+                assert t.told[0].contains(.PathOpened { id }) && p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+            } else {
+                assert (try p.go(mut t, 5_000)) == .Err(Error.Timeout)
+                assert p.ends[0].life == .Closed && p.ends[0].next_event() is .Some(_)
+            }
+        }
+    }
+}
+
+/// noq: path_open_deadline_is_set_on_send.
+test "the time to open a path counts from the first question that went out" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(TransportConfig { path_idle_ms: 10_000, keep_alive_ms: 0, path_keep_alive_ms: 0, ..several() }, mut t)?
+        defer p.part()
+        let id = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+        // The application does not get to write for five seconds.
+        p.now += 5_000 * MS
+        p.ends[0].handle_expiry(p.now)?
+        assert p.ends[0].paths().len() == 2
+        p.go(mut t, 200)?
+        assert t.told[0].contains(.PathOpened { id }) && t.told[1].contains(.PathOpened { id })
+    }
+}
+
+/// noq: path_scheduling_path_status, stream_affinity_selects_second_available_path, stream_affinity_moves_buffered_data.
+test "what waits goes where its stream was bound last, and all else where no backup is" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(several(), true, mut t)?
+        defer p.part()
+        let all: [StreamAffinity; 4] = [.Any, .Path { id: 0 }, .Path { id: 1 }, .Blocked]
+        for old in all {
+            for new in all {
+                let id = p.ends[0].open_uni_stream()?
+                p.ends[0].set_stream_affinity(id, old)?
+                let _ = p.ends[0].stream_write(id, "move me", true)?
+                p.ends[0].set_stream_affinity(id, new)?
+                let (first, second) = (t.streamed(0, 0), t.streamed(0, 1))
+                p.go(mut t, 100)?
+                if new == .Blocked {
+                    assert t.streamed(0, 0) == first && t.streamed(0, 1) == second
+                    p.ends[0].set_stream_affinity(id, .Any)?
+                    p.go(mut t, 100)?
+                }
+                let there: StreamAffinity = .Path { id: 1 }
+                assert t.streamed(0, 0) - first == (if new == there { 0 } else { 1 }) && t.streamed(0, 1) - second == (if new == there { 1 } else { 0 })
+                let got = std.bytes.Bytes.new()
+                assert p.ends[1].stream_read(id, mut got, 100)?.fin && got.view_of() == b"move me"
+            }
+        }
+        // Now path 0 is the backup, and both paths could carry it.
+        p.ends[0].set_path_backup(1, false)?
+        let (first, second) = (t.streamed(0, 0), t.streamed(0, 1))
+        p.ends[0].set_path_backup(0, true)?
+        assert p.reaches(mut t, 0, 100)? && t.streamed(0, 0) == first && t.streamed(0, 1) == second + 1
+    }
+}
+
+/// noq: stream_affinity_block_and_resume.
+test "a stream that is held back does not hold up one of lower priority, and goes on without another write" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(several(), true, mut t)?
+        defer p.part()
+        let id = p.ends[0].open_uni_stream()?
+        p.ends[0].set_stream_priority(id, 1)?
+        p.ends[0].set_stream_affinity(id, .Blocked)?
+        let _ = p.ends[0].stream_write(id, "held", true)?
+        assert p.reaches(mut t, 0, 100)? && t.streamed(0, 0) == 1 && t.streamed(0, 1) == 0
+        p.ends[0].set_stream_affinity(id, .Path { id: 1 })?
+        p.go(mut t, 100)?
+        let got = std.bytes.Bytes.new()
+        assert p.ends[1].stream_read(id, mut got, 100)?.fin && got.view_of() == b"held" && t.streamed(0, 0) == 1 && t.streamed(0, 1) == 1
+    }
+}
+
+/// noq: stream_affinity_retransmit_on_new_path.
+test "what was lost goes again over the path that its stream is bound to now, an end without bytes too" {
+    provide { bquic.native.Native } {
+        for text in ["again", ""] {
+            let t = tap()
+            let p = at_ease_on_two(several(), true, mut t)?
+            defer p.part()
+            let id = p.ends[0].open_uni_stream()?
+            p.ends[0].set_stream_affinity(id, .Path { id: 0 })?
+            let _ = p.ends[0].stream_write(id, text, true)?
+            p.deaf = .Some(end_at(0))
+            let _ = p.say(mut t)?
+            p.deaf = .None
+            assert t.streamed(0, 0) == 1
+            p.ends[0].set_stream_affinity(id, .Path { id: 1 })?
+            p.go(mut t, 1_000)?
+            let got = std.bytes.Bytes.new()
+            assert p.ends[1].stream_read(id, mut got, 100)?.fin && got.view_of() == std.bytes.of_str(text).view_of()
+            assert t.streamed(0, 0) == 1 && t.streamed(0, 1) > 0
+        }
+    }
+}
+
+/// noq: path_open_challenge_lost.
+test "the first questions on a new path get lost: they go again, ever more rarely, until it opens" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(TransportConfig { path_idle_ms: 0, path_keep_alive_ms: 0, ..several() }, mut t)?
+        defer p.part()
+        p.deaf = .Some(end_at(2))
+        let id = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+        while t.count(0, { f => f is .PathChallenge { .. } }) < 3 { p.go(mut t, 1)? }
+        assert p.ends[1].paths().len() == 1
+        p.deaf = .None
+        p.go(mut t, 8_000)?
+        let at: Vec<u64> = []
+        for s in t.said { if s.by == 0 && s.way == id && s.frame is .PathChallenge { .. } { at.push(s.at) } }
+        assert at.len() == 4 && at[1] - at[0] < at[2] - at[1] && at[2] - at[1] < at[3] - at[2]
+        assert t.told[0].contains(.PathOpened { id }) && t.told[1].contains(.PathOpened { id })
+    }
+}
+
+/// noq: paths_blocked_retransmission.
+test "that the client wants one more path is said again when it got lost" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web(several())?
+        defer p.part()
+        // The server allows fewer than the client.
+        p.config.max_paths = 3
+        p.go(mut t, 500)?
+        for i in 1..3u64 { let _ = p.ends[0].open_path(end_at(1 + i), end_at(1), false, p.now)? }
+        p.go(mut t, 300)?
+        assert (try p.ends[0].open_path(end_at(6), end_at(1), false, p.now)).is_err()
+        p.deaf = .Some(end_at(0))
+        let _ = p.say(mut t)?
+        assert t.count(0) { f => f is .PathsBlocked { max: 2 } } == 1
+        p.deaf = .None
+        p.go(mut t, 1_000)?
+        assert t.count(0) { f => f is .PathsBlocked { max: 2 } } >= 2
+    }
+}
+
+/// noq: regression_delayed_path_cids_blocked, new_identifiers_after_abandon_does_not_panic.
+test "frames about a path that is long over are no error, and nothing more is said about it" {
+    provide { bquic.native.Native } {
+        for by in 0..2u64 {
+            let t = tap()
+            let p = at_ease_on_two(several(), false, mut t)?
+            defer p.part()
+            p.ends[0].close_path(1, 0, p.now)?
+            // Just closed, and forgotten.
+            for ms in [30u64, 3_000] {
+                p.go(mut t, ms)?
+                p.slip(by, 0, [
+                    .PathCidsBlocked { path: 1, next_seq: 1 }, .PathsBlocked { max: 1 }, .PathStatusBackup { path: 1, seq: 9 }, .PathStatusAvailable { path: 1, seq: 10 }
+                    .PathAbandon { path: 1, code: 3 }, .NewConnectionId { path: .Some(1), seq: 5, retire_prior_to: 0, cid: random_cid(), reset_token: [1; 16] }
+                    .RetireConnectionId { path: .Some(1), seq: 0 }, .MaxPathId { max: 1 }
+                ])?
+                p.go(mut t, 100)?
+                assert t.count(1 - by) { f => f is .NewConnectionId { path: .Some(1), .. } || f is .RetireConnectionId { path: .Some(1), .. } } == 0
+            }
+            let ends: u64 = 0
+            for e in t.told[1 - by] { if e is .PathClosed { .. } { ends += 1 } }
+            assert ends == 1
+            assert p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+        }
+    }
+}
+
+/// noq: issue_max_path_id_reordered.
+test "ids for a path that come before the word that there may be one are kept" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web(several())?
+        defer p.part()
+        p.config.max_paths = 2
+        p.go(mut t, 500)?
+        let id: bquic.wire.Frame = .NewConnectionId { path: .Some(2), seq: 0, retire_prior_to: 0, cid: random_cid(), reset_token: [1; 16] }
+        p.slip(1, 0, [id])?
+        assert (try p.ends[0].open_path(end_at(2), end_at(1), false, p.now))? == 1
+        assert (try p.ends[0].open_path(end_at(3), end_at(1), false, p.now)) == .Err(Error.WouldBlock)
+        p.slip(1, 0, [.MaxPathId { max: 2 }])?
+        // And the client gives its own for it.
+        assert p.ends[0].ways[p.ends[0].at_path(2) ?? 0].mine.len() == 2
+        assert p.ends[0].open_path(end_at(3), end_at(1), false, p.now)? == 2
+    }
+}
+
+/// noq: test_simple_nat_traversal_challenge_with_response.
+test "the client answers a question that came through both routers and asks back in the same datagram" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(TransportConfig { max_peer_addresses: 8, ..several() }, mut t)?
+        defer p.part()
+        p.ends[1].add_address(end_at(40))?
+        p.go(mut t, 200)?
+        p.ends[0].add_address(end_at(2))?
+        p.ends[0].reach_out(p.now)?
+        p.go(mut t, 3_000)?
+        assert t.told[0].contains(.PathOpened { id: 1 }) && t.told[1].contains(.PathOpened { id: 1 })
+        let both: u64 = 0
+        for a in t.said {
+            if a.by == 0 && a.way == 0 && a.frame is .PathResponse { .. } {
+                for b in t.said { if b.packet == a.packet && b.frame is .PathChallenge { .. } { both += 1 } }
+            }
+        }
+        assert both > 0
+    }
+}
+
+/// noq: test_hard_nat_client_opens_path, test_hard_nat_server_opens_path.
+test "one end that nobody can name an address of is enough of an obstacle to be got over, two would not be" {
+    provide { bquic.native.Native } {
+        for hidden in 0..2u64 {
+            let t = tap()
+            let p = at_ease(TransportConfig { max_peer_addresses: 8, ..several() }, mut t)?
+            defer p.part()
+            // The router of the end that names its real address lets everyone in.
+            p.passed.push(if hidden == 0 { (end_at(40), end_at(2)) } else { (end_at(2), end_at(40)) })
+            t.gone.push(end_at(30))
+            p.ends[1].add_address(end_at(if hidden == 1 { 30 } else { 40 }))?
+            p.go(mut t, 200)?
+            p.ends[0].add_address(end_at(if hidden == 0 { 30 } else { 2 }))?
+            p.ends[0].reach_out(p.now)?
+            p.go(mut t, 5_000)?
+            assert t.told[0].contains(.PathOpened { id: 1 }) && t.told[1].contains(.PathOpened { id: 1 })
+        }
+    }
+}
+
+/// noq: path_recovers_after_silent_gap_via_keepalive.
+test "after a silence what waits arrives within two and a half seconds" {
+    provide { bquic.native.Native } {
+        for gap in [2u64, 8, 20] {
+            let t = tap()
+            let p = at_ease(TransportConfig { max_paths: 4, path_idle_ms: 60_000 }, mut t)?
+            defer p.part()
+            assert p.reaches(mut t, 1, 200)?
+            let id = p.ends[1].open_uni_stream()?
+            let _ = p.ends[1].stream_write(id, "before the gap", false)?
+            p.cut.push(end_at(0))
+            p.go(mut t, gap * 1_000)?
+            p.cut.clear()
+            let _ = p.ends[1].stream_write(id, ", and after", true)?
+            p.go(mut t, 2_500)?
+            let got = std.bytes.Bytes.new()
+            assert p.ends[0].stream_read(id, mut got, 100)?.fin && got.len() == 25
+        }
+    }
+}
