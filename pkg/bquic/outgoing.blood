@@ -325,7 +325,7 @@ priv fn Connection.gather_app(mut c: Connection, w: u64, main: bool, room: u64, 
         let data = std.bytes.load_u64_le(random16(), 0)
         bquic.wire.put_frame(mut c.scraps[APP], .PathChallenge { data })
         c.ways[w].asked.push(data)
-        c.ways[w].ask_at = now + (c.ways[w].net.pto() << c.ways[w].asks)
+        c.ways[w].ask_at = now + c.pause(w, c.ways[w].asks)
         c.ways[w].asks += 1
         c.wide = true
         c.notes[APP].push(.Ping)

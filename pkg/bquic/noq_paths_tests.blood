@@ -443,7 +443,7 @@ test "what was lost goes again over the path that its stream is bound to now, an
 }
 
 /// noq: path_open_challenge_lost.
-test "the first questions on a new path get lost: they go again, ever more rarely, until it opens" {
+test "the first questions on a new path get lost: they go again, more rarely, until it opens" {
     provide { bquic.native.Native } {
         let t = tap()
         let p = at_ease(TransportConfig { path_idle_ms: 0, path_keep_alive_ms: 0, ..several() }, mut t)?
@@ -456,7 +456,7 @@ test "the first questions on a new path get lost: they go again, ever more rarel
         p.go(mut t, 8_000)?
         let at: Vec<u64> = []
         for s in t.said { if s.by == 0 && s.way == id && s.frame is .PathChallenge { .. } { at.push(s.at) } }
-        assert at.len() == 4 && at[1] - at[0] < at[2] - at[1] && at[2] - at[1] < at[3] - at[2]
+        assert at.len() == 4 && at[1] - at[0] < at[2] - at[1] && at[2] - at[1] <= at[3] - at[2] && at[3] - at[2] <= PAUSE_MOST + MS
         assert t.told[0].contains(.PathOpened { id }) && t.told[1].contains(.PathOpened { id })
     }
 }

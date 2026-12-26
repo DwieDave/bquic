@@ -32,7 +32,9 @@ struct Stray { path: u32, data: u64, local: std.sys.SocketAddr, remote: std.sys.
 priv const SPARE_CIDS: u64 = 2
 priv const STRAYS_MOST: u64 = 16
 /// Questions before we give up.
-priv const TRIES: u64 = 8
+priv const TRIES: u64 = 12
+/// No longer than this between two questions, as in noq.
+priv const PAUSE_MOST: u64 = 2_000 * MS
 /// PATH_UNSTABLE_OR_POOR.
 priv const POOR: u64 = 0x3e76
 /// APPLICATION_ABANDON_PATH.
@@ -86,6 +88,12 @@ fn Connection.longest_pto(c: Connection) -> u64 {
     let most: u64 = 0
     for w in c.ways { if w.stage == .Open { most = std.num.max(most, w.net.pto()) } }
     if most == 0 { c.ways[0].net.pto() } else { most }
+}
+
+/// How long to wait for an answer to a question on way `w` after `asks` others: twice as long each time.
+fn Connection.pause(c: Connection, w: u64, asks: u64) -> u64 {
+    let first = c.ways[w].net.pto()
+    std.num.min(first << asks, std.num.max(first, PAUSE_MOST))
 }
 
 /// Whether another way than `w` is open.
@@ -392,7 +400,7 @@ fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64)
         if c.ways[w].stage != .Open || c.ways[w].theirs.len() < 2 { continue }
         let data = std.bytes.load_u64_le(random16(), 0)
         c.probes[i].asked.push(data)
-        c.probes[i].at = now + (c.ways[w].net.pto() << c.probes[i].tries)
+        c.probes[i].at = now + c.pause(w, c.probes[i].tries)
         c.probes[i].tries += 1
         c.scraps[APP].clear()
         bquic.wire.put_frame(mut c.scraps[APP], .PathChallenge { data })
