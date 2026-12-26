@@ -3,6 +3,8 @@
 namespace bquic.speed
 
 priv const S: u64 = 1_000_000_000
+/// So many bursts are read before it is our turn to send: ACKs have to go out too.
+priv const READS: u64 = 4
 
 priv linear struct End { fd: std.os.Fd, here: std.sys.SocketAddr, poller: std.sys.Poller, ready: Vec<std.sys.PollEvent>, burst: bquic.Burst }
 
@@ -22,26 +24,20 @@ priv fn End.close(move e: End) needs { std.sys.Net, std.sys.Poll } {
     std.sys.Net.close_quiet(move fd)
 }
 
-/// Sends all that may go, waits for a packet or a timer, at most `most`, and takes what is there.
+/// Sends one burst, waits for a packet or a timer, at most `most`, and takes what is there. One burst and no more: whatever is
+/// written or comes in meanwhile waits until the sending is over.
 priv fn End.step(mut e: End, mut c: bquic.Connection, most: u64) needs { bquic.native.Native, std.sys.Clock, std.sys.Poll } fails { bquic.Error, std.sys.IoError } {
-    e.flush(mut c)?
-    let (now, wait) = (std.sys.Clock.now(), most)
+    let full = c.write_burst(mut e.burst, std.sys.Clock.now())?
+    if e.burst.len() > 0 { e.burst.send(e.fd, 0, e.burst.len()) }
+    let (now, wait) = (std.sys.Clock.now(), if full { 0 } else { most })
     if c.next_expiry_ns() is .Some(at) { wait = std.num.min(wait, std.u64.saturating_sub(at, now)) }
     let _ = std.sys.Poll.wait(mut e.poller, mut e.ready, .Some(wait))?
-    loop {
+    for _ in 0..READS {
         e.burst.receive(e.fd)?
         if e.burst.len() == 0 { break }
         for i in 0..e.burst.len() { if e.burst.addr(i) is .Some(from) { c.read_marked(e.burst.packet(i), e.burst.ecn(i), e.here, from, std.sys.Clock.now())? } }
     }
     if c.next_expiry_ns() is .Some(at) && at <= std.sys.Clock.now() { c.handle_expiry(std.sys.Clock.now())? }
-}
-
-priv fn End.flush(mut e: End, mut c: bquic.Connection) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
-    loop {
-        let full = c.write_burst(mut e.burst, std.sys.Clock.now())?
-        if e.burst.len() > 0 { e.burst.send(e.fd, 0, e.burst.len()) }
-        if !full { return }
-    }
 }
 
 priv fn config(args: Vec<str>) -> bquic.TransportConfig fails { std.Malformed, std.Overflow } {
