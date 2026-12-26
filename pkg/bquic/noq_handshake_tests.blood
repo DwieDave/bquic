@@ -253,3 +253,22 @@ test "the word where the client is seen is said again when it got lost, and is t
         }
     }
 }
+
+/// noq: retry_token_expired.
+test "a client that answers a Retry too late learns that its token does not count, and is not asked again" {
+    provide { bquic.native.Native } {
+        let p = call_with("X25519", ["echo"], TransportConfig {}, Line {})?
+        defer p.part()
+        let (c, out) = (p.caller(p.flight()?[0], 0)?, std.bytes.Bytes.new())
+        let _ = c.retry(rules(), WALL, mut out)?
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        let back = p.caller(p.flight()?[0], 0)?
+        assert back.check(rules(), WALL + (rules().retry_ms + 1) * MS)? == .Stale && !back.is_proven()
+        out.clear()
+        let _ = back.refuse(mut out, INVALID_TOKEN)
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        assert p.ends[0].is_draining() && p.news(0) == [.ConnectionClosed { is_application: false, code: INVALID_TOKEN }]
+        assert p.wait(5_000) == .None
+        assert p.ends[0].life == .Closed && p.ends[0].next_expiry_ns() == .None
+    }
+}
