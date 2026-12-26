@@ -671,3 +671,17 @@ test "a client's first packet goes to an id of eight bytes at least, and is 1,20
     }
 }
 
+test "after a goodbye the rest of its datagram is no error" {
+    let (end, ping): ([u8; 4], [u8; 1]) = ([0x1c, 0x0a, 0, 0], [1])
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let (out, packet, from) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), random_cid())
+        let _ = p.ends[0].write_packet(mut out, p.now)?
+        let (to, first) = (p.ends[0].ways[0].mine[0].cid, p.ends[0].first_dcid)
+        forge(mut packet, to, from, first, false, 0, 0, end, 100)
+        forge(mut packet, to, from, first, false, 1, 0x0c, ping, 100)
+        p.ends[0].read_packet(packet.view_of(), end_at(0), end_at(1), p.now)?
+        assert p.ends[0].is_draining()
+    }
+}
