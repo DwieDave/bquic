@@ -1,0 +1,268 @@
+/// What noq 1.7.0 asks of the end of a connection (`noq-proto/src/tests/mod.rs`), asked of bquic. Written anew from what each test is for.
+namespace bquic
+
+/// Appends an Initial of `len` bytes with `frames`, as anybody could make it who saw the client's first packet go to `first`.
+fn forge(mut into: std.bytes.Bytes, to: bquic.wire.ConnectionId, from: bquic.wire.ConnectionId, first: bquic.wire.ConnectionId, by_client: bool, pn: u64, bits: u8, frames: [u8], len: u64) needs { bquic.native.Native } {
+    let start = into.len()
+    let _ = bquic.wire.put_long_header(mut into, .Initial, to, from, b"", pn, 1)
+    into.set(start, into.byte(start) | bits)
+    let rest = std.bytes.Bytes.zeroed(len - (into.len() - start) - frames.len() - bquic.wire.TAG_LEN)
+    let keys = bquic.wire.Keys.initial(first, by_client)
+    defer keys.wipe()
+    keys.seal(0, pn, 1, start, frames, rest.view_of(), b"", mut into)
+}
+
+/// What is new for the application of end `i`.
+fn Pair.news(mut p: Pair, i: u64) -> Vec<Event> {
+    let all: Vec<Event> = []
+    while p.ends[i].next_event() is .Some(e) { all.push(e) }
+    all
+}
+
+/// Both ends after the handshake, with all their news taken.
+fn at_rest(config: TransportConfig) -> Pair needs { bquic.native.Native } fails { Error } {
+    let p = pair_up(config, Line {}, 1, "echo", "echo")?
+    errdefer p.part()
+    p.shake_hands()?
+    if p.wait(500) is .Some(e) { fail e }
+    let _ = p.news(0)
+    let _ = p.news(1)
+    p
+}
+
+/// noq: lifecycle.
+test "whoever ends a connection hears nothing of it, the other end hears it once, and both forget it" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        let bye = std.bytes.Bytes.new()
+        assert p.ends[0].close(42, "whee", mut bye, p.now)? > 0
+        p.put(1, bye)
+        p.put(1, bye)
+        assert p.wait(2_000) == .None
+        assert p.news(0).is_empty() && p.news(1) == [.ConnectionClosed { is_application: true, code: 42 }]
+        assert p.ends[1].close_info() == .Some(CloseInfo { is_application: true, code: 42, frame_type: 0, reason: "whee" })
+        for i in 0..2u64 { assert p.ends[i].life == .Closed && p.ends[i].next_expiry_ns() == .None }
+    }
+}
+
+/// noq: instant_close_1, close_in_first_packet_drains_after_close_timer.
+test "a client that leaves with its first packet makes a connection that is over, and is forgotten without an idle time too" {
+    provide { bquic.native.Native } {
+        for idle in [30_000u64, 0] {
+            let p = pair_up(TransportConfig { max_idle_timeout_ms: idle }, Line {}, 1, "echo", "echo")?
+            defer p.part()
+            let bye = std.bytes.Bytes.new()
+            assert p.ends[0].close(42, "", mut bye, p.now)? == 1_200
+            let server = Connection.server_with_tls(p.ctx, bye.view_of(), p.config, end_at(1), end_at(0), p.now)?
+            defer server.destroy()
+            assert server.is_draining() && server.close_info() == .Some(CloseInfo { is_application: false, code: 0x0c, frame_type: 0, reason: "" })
+            let .Some(at) = server.next_expiry_ns() else { assert false; return }
+            assert at > p.now && at < p.now + 10_000 * MS
+            server.handle_expiry(at)?
+            assert server.life == .Closed
+        }
+    }
+}
+
+/// noq: draining_connection_ignores_protocol_violation, draining_connection_ignores_coalesced_protocol_violation.
+test "once the peer has ended the connection a packet that breaks the rules changes nothing, in the same datagram neither" {
+    provide { bquic.native.Native } {
+        let ctx = ServerTlsCtx.with_raw_key(raw_key(2, "echo"))?
+        defer ctx.close()
+        // CONNECTION_CLOSE with PROTOCOL_VIOLATION, and a PING under reserved bits.
+        let (end, ping): ([u8; 4], [u8; 1]) = ([0x1c, 0x0a, 0, 0], [1])
+        for together in [false, true] {
+            let (to, from, first, second) = (random_cid(), random_cid(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            forge(mut first, to, from, to, true, 0, 0, end, if together { 600 } else { 1_200 })
+            if together { forge(mut first, to, from, to, true, 1, 0x0c, ping, 600) } else { forge(mut second, to, from, to, true, 1, 0x0c, ping, 1_200) }
+            let c = Connection.server_with_tls(ctx, first.view_of(), TransportConfig {}, end_at(1), end_at(0), 1_000)?
+            defer c.destroy()
+            assert c.is_draining()
+            if !together { c.read_packet(second.view_of(), end_at(1), end_at(0), 2_000)? }
+            let out = std.bytes.Bytes.new()
+            assert c.is_draining() && c.write_packet(mut out, 2_000)? == 0
+            assert c.close_info() == .Some(CloseInfo { is_application: false, code: 0x0a, frame_type: 0, reason: "" })
+        }
+    }
+}
+
+/// noq: idle_timeout.
+test "when only one direction still carries anything, both ends give up within twice the idle time" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { max_idle_timeout_ms: 1_000 })?
+        defer p.part()
+        let start = p.now
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, "is anybody there?", false)?
+        let failed: u64 = 0
+        while p.now < start + 10_000 * MS && (p.ends[0].life != .Closed || p.ends[1].life != .Closed) {
+            if (try p.step()) is .Err(Error.Timeout) { failed += 1 }
+            p.ways[0].clear()
+        }
+        assert failed == 2 && p.now - start >= 1_000 * MS && p.now - start < 2_000 * MS
+        for i in 0..2u64 { assert p.news(i).contains(.ConnectionClosed { is_application: false, code: 0 }) }
+    }
+}
+
+/// noq: close_from_migrated_address.
+test "a goodbye from an address the server has not seen before counts" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        let bye = std.bytes.Bytes.new()
+        assert p.ends[0].close(0, "bye", mut bye, p.now)? > 0
+        p.ends[1].read_packet(bye.view_of(), end_at(1), end_at(5), p.now)?
+        assert p.ends[1].close_info() == .Some(CloseInfo { is_application: true, code: 0, frame_type: 0, reason: "bye" })
+        assert p.news(1) == [.ConnectionClosed { is_application: true, code: 0 }]
+    }
+}
+
+/// noq: connection_close_while_congestion_blocked.
+test "a goodbye does not wait for room in the window" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        let id = p.ends[0].open_uni_stream()?
+        assert p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(1_000_000).view_of(), false)? > 100_000
+        // Nothing comes back, so soon nothing more goes out.
+        let (out, went) = (std.bytes.Bytes.new(), 0u64)
+        for _ in 0..20u64 {
+            loop {
+                out.clear()
+                let n = p.ends[0].write_packet(mut out, p.now)?
+                if n == 0 { break }
+                went += n
+            }
+            p.now += MS
+        }
+        assert went > 5_000 && went < 100_000
+        out.clear()
+        assert p.ends[0].write_packet(mut out, p.now)? == 0
+        assert p.ends[0].close(42, "whee", mut out, p.now)? > 0
+        p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)?
+        assert p.ends[1].close_info() == .Some(CloseInfo { is_application: true, code: 42, frame_type: 0, reason: "whee" })
+    }
+}
+
+/// noq: alpn_mismatch_with_two_packet_hello and its three sisters.
+test "a refusal that got lost is said again to who asks again, short, to the old address only and within three times what came" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "other")?
+        defer p.part()
+        let (hello, out, came, went) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), 0u64, 0u64)
+        came += p.ends[0].write_packet(mut hello, p.now)?
+        let server = Connection.server_with_tls(p.ctx, hello.view_of(), p.config, end_at(1), end_at(0), p.now)?
+        defer server.destroy()
+        hello.clear()
+        // The first message takes two packets.
+        came += p.ends[0].write_packet(mut hello, p.now)?
+        assert came == 2_400 && !server.is_closing()
+        assert (try server.read_packet(hello.view_of(), end_at(1), end_at(0), p.now)) is .Err(.TlsError { .. })
+        // Only what wants an answer has to be filled up (RFC 9000, section 14.1). This one gets lost.
+        went += server.write_packet(mut out, p.now)?
+        assert went > 0 && went < 200
+        let told = false
+        for from in [5u64, 0] {
+            p.now = p.ends[0].next_expiry_ns() ?? 0
+            p.ends[0].handle_expiry(p.now)?
+            loop {
+                hello.clear()
+                let n = p.ends[0].write_packet(mut hello, p.now)?
+                if n == 0 { break }
+                if from == 0 { came += n }
+                let _ = try server.read_packet(hello.view_of(), end_at(1), end_at(from), p.now)
+                out.clear()
+                let back = server.write_packet(mut out, p.now)?
+                if back == 0 { continue }
+                went += back
+                assert server.addressed().1 == end_at(0) && went <= 3 * came
+                if from == 0 {
+                    p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+                    told = true
+                    break
+                }
+            }
+        }
+        assert told && (p.ends[0].close_info() ?? { assert false; return }).code == 0x178
+    }
+}
+
+/// noq: application_close_in_initial_is_rejected. RFC 9000, sections 12.4 and 12.5.
+test "an application's goodbye in an Initial breaks the rules, at either end" {
+    let frame: [u8; 3] = [0x1d, 42, 0]
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let (out, packet) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let _ = p.ends[0].write_packet(mut out, p.now)?
+        forge(mut packet, p.ends[0].ways[0].mine[0].cid, random_cid(), p.ends[0].first_dcid, false, 0, 0, frame, 100)
+        assert (try p.ends[0].read_packet(packet.view_of(), end_at(0), end_at(1), p.now)) is .Err(.ProtocolError { .. })
+        let .Some(why) = p.ends[0].bye else { assert false; return }
+        assert p.ends[0].is_closing() && why.code == 0x0a && why.frame_type == 0x1d && !why.is_application
+        packet.clear()
+        let to = random_cid()
+        forge(mut packet, to, random_cid(), to, true, 0, 0, frame, 1_200)
+        let server = Connection.server_with_tls(p.ctx, packet.view_of(), p.config, end_at(1), end_at(0), p.now)?
+        defer server.destroy()
+        assert server.is_closing() && (server.bye ?? { assert false; return }).code == 0x0a
+    }
+}
+
+/// noq: regression_close_without_connection_event.
+test "an end that finds a fault while the other says goodbye tells its application once, and both are over" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(TransportConfig {}, mut t)?
+        defer p.part()
+        let bye = std.bytes.Bytes.new()
+        assert (try p.slip(0, 0, [.HandshakeDone])) is .Err(.ProtocolError { .. })
+        assert p.ends[1].is_closing()
+        assert p.ends[0].close(0, "", mut bye, p.now)? > 0
+        p.fly(0, bye)
+        p.go(mut t, 2_000)?
+        // The error of `read_packet` was the word, there is no event beside it.
+        assert t.told[0].is_empty() && t.told[1].is_empty()
+        assert p.ends[1].close_info() == .Some(CloseInfo { is_application: true, code: 0, frame_type: 0, reason: "" })
+        assert (p.ends[0].close_info() ?? { assert false; return }).code == 0x0a
+        assert p.ends[0].life == .Closed && p.ends[1].life == .Closed
+    }
+}
+
+/// noq: close_during_handshake_does_not_coalesce_into_a_too_small_datagram_tail.
+test "a client that leaves with the server's answer in hand says so in packets that fit, whatever their length" {
+    provide { bquic.native.Native } {
+        for size in [1_200u64, 1_250, 1_260, 1_300, 1_400] {
+            let p = pair_up(TransportConfig { initial_packet_size: size, packet_size_search: false }, Line {}, 1, "echo", "echo")?
+            defer p.part()
+            let _ = p.step()?
+            let out = std.bytes.Bytes.new()
+            for _ in 0..16u64 {
+                out.clear()
+                if p.ends[1].write_packet(mut out, p.now)? == 0 { break }
+                p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+            }
+            assert p.ends[0].handshake.write is .Some(_) && p.ends[0].initial.write is .Some(_)
+            out.clear()
+            let n = p.ends[0].close(42, "bye", mut out, p.now)?
+            assert n >= 1_200 && n <= size && n == out.len()
+            p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)?
+            assert p.ends[1].is_draining() && (p.ends[1].close_info() ?? { assert false; return }).code == 0x0c
+        }
+    }
+}
+
+/// noq: duplicate_stateless_reset_emits_single_draining.
+test "a stateless reset that comes twice is told once" {
+    let key: [u8; 32] = [5; 32]
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { reset_key: .Some(key) })?
+        defer p.part()
+        let (packet, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, "is anybody there? is anybody there?", false)?
+        assert p.ends[0].write_packet(mut packet, p.now)? > 0 && write_stateless_reset(key, packet.view_of(), mut out) > 0
+        for _ in 0..2u64 { p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)? }
+        assert p.news(0) == [.ConnectionClosed { is_application: false, code: 0 }]
+    }
+}

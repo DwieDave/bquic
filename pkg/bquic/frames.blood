@@ -1,7 +1,7 @@
 /// How many frames of each kind.
 namespace bquic
 
-/// Frames, by the names that RFC 9000 and the drafts give them. PADDING is not counted.
+/// Frames, with the names and in the order of noq-proto's `FrameStats` (THIRD-PARTY.md). PADDING is not counted.
 @derive(Eq, Show)
 pub struct FrameStats {
     pub path_acks: u64 = 0,

@@ -73,7 +73,7 @@ test "every byte of many streams arrives, both ways, over a line that loses a th
                 open[k] = (id, if at + n == 30_000 { 30_001 } else { at + n })
             }
             let _ = carry(mut a, mut b, mut dice, 33, now)?
-            while b.events.pop_front() is .Some(e) {
+            while b.next_event() is .Some(e) {
                 let .StreamReadable { id, .. } = e else { continue }
                 into.clear()
                 let r = b.read(id, mut into, 100_000, now, 1_000_000)?
@@ -83,7 +83,7 @@ test "every byte of many streams arrives, both ways, over a line that loses a th
                 if r.fin { let _ = b.write(id, b"", true)? }
             }
             let _ = carry(mut b, mut a, mut dice, 33, now)?
-            while a.events.pop_front() is .Some(e) {
+            while a.next_event() is .Some(e) {
                 if e is .StreamReadable { id, fin } {
                     into.clear()
                     assert fin && a.read(id, mut into, 10, now, 1_000_000)? == StreamRead { bytes_read: 0, fin: true }
@@ -93,7 +93,7 @@ test "every byte of many streams arrives, both ways, over a line that loses a th
         assert total == 12 * 30_000
         for _ in 0..100u64 {
             let _ = carry(mut b, mut a, mut dice, 33, now)?
-            while a.events.pop_front() is .Some(e) { if e is .StreamReadable { id, .. } { let _ = a.read(id, mut into, 10, now, 1)? } }
+            while a.next_event() is .Some(e) { if e is .StreamReadable { id, .. } { let _ = a.read(id, mut into, 10, now, 1)? } }
             let _ = carry(mut a, mut b, mut dice, 33, now)?
         }
         // Nothing stays behind, and places are used again.
@@ -147,7 +147,7 @@ test "a small stream goes before a big one, and has the last of the connection's
         a.took(i, p)
         sent += p.len
     }
-    assert sent == 20_000 - 16_384
+    assert sent == 20_000 - a.kept && a.kept == 7_500
     let _ = a.write(key, "k", false)?
     let .Some((i, p)) = a.next(1_200, false, ALL) else { assert false; return }
     assert a.slots[i].id == key && p.len == 1
@@ -240,11 +240,11 @@ test "whoever has written all of a stream hears once that the peer has it, also 
         // One that is reset has not been delivered, whatever arrived of it.
         a.reset(other, 9)?
         let _ = carry(mut a, mut b, mut dice, lose, 0)?
-        while a.events.pop_front() is .Some(e) { told.push(e) }
+        while a.next_event() is .Some(e) { told.push(e) }
         assert !told.contains(.StreamDelivered { id })
         assert a.write(id, b"", true)? == 0
         let _ = carry(mut a, mut b, mut dice, lose, 0)?
-        while a.events.pop_front() is .Some(e) { told.push(e) }
+        while a.next_event() is .Some(e) { told.push(e) }
         assert [e for e in told if e is .StreamDelivered { .. } | .StreamClosed { .. }] == [.StreamDelivered { id }]
         let got = std.bytes.Bytes.new()
         assert b.read(id, mut got, 10_000, 0, 0)?.fin && got.len() == 5_000
@@ -305,17 +305,17 @@ test "all streams together hold no more than the send window, and hear when ther
     assert a.held_all == 10_000 && a.state(one)?.tx_writable_bytes == 0 && a.events.is_empty()
     // What is given up makes room, as what is acknowledged does.
     a.reset(two, 1)?
-    assert a.held_all == 8_000 && a.events.pop_front() == .Some(.StreamWritable { id: three }) && a.write(three, block.view_of(), true)? == 2_000
+    assert a.held_all == 8_000 && a.next_event() == .Some(.StreamWritable { id: three }) && a.write(three, block.view_of(), true)? == 2_000
     let _ = carry(mut a, mut b, mut Dice { state: 1 }, 0, 0)?
     let told: Vec<Event> = []
-    while a.events.pop_front() is .Some(e) { if e is .StreamWritable { .. } { told.push(e) } }
+    while a.next_event() is .Some(e) { if e is .StreamWritable { .. } { told.push(e) } }
     assert a.held_all == 0 && told == [.StreamWritable { id: three }] && a.write(three, block.view_of()[2_000..8_000], true)? == 6_000
     // Less than is held: nothing until enough is gone. Then no limit.
     a.set_held_most(1_000)
     assert a.write(one, b"x", false)? == 0
     a.events.clear()
     a.set_held_most(0)
-    assert a.events.pop_front() == .Some(.StreamWritable { id: one }) && a.write(one, block.view_of(), false)? == 8_000
+    assert a.next_event() == .Some(.StreamWritable { id: one }) && a.write(one, block.view_of(), false)? == 8_000
     // It is the sum at any time, on a bad line too, with streams that end, are reset and dropped.
     let (a, b) = pair()
     a.set_held_most(12_000)
@@ -333,6 +333,7 @@ test "all streams together hold no more than the send window, and hear when ther
             let _ = try b.read(id, mut got, 100_000, 0, 0)
             let _ = try b.write(id, b"", true)
         }
+        while b.next_event() is .Some(_) {}
         let _ = carry(mut b, mut a, mut dice, 30, 0)?
         let sum: u64 = 0
         for s in a.slots { sum += s.out.held() }
@@ -359,6 +360,8 @@ test "how many streams and how much the peer may send can change" {
         let got = std.bytes.Bytes.new()
         assert b.read(ids[k], mut got, 10, 0, 0)?.fin && b.write(ids[k], b"", true)? == 0
         let _ = carry(mut b, mut a, mut dice, 0, 0)?
+        while b.next_event() is .Some(_) {}
+        let _ = carry(mut b, mut a, mut dice, 0, 0)?
         assert (try a.open(false, 0)).is_ok() == (k >= 3)
     }
     // More again, when some still have to end: 5 were allowed, then 2 more, now one more than these.
@@ -377,4 +380,116 @@ test "how many streams and how much the peer may send can change" {
     let _ = carry(mut a, mut b, mut dice, 0, 0)?
     let got = std.bytes.Bytes.new()
     assert b.read(id, mut got, 100_000, 0, 0)?.bytes_read == 20_000 && b.came_max == 100_000 && b.whole.size == 10_000
+}
+
+/// noq: stream_id_limit. Whoever reads nothing holds no more than it allowed.
+test "a peer has never more streams here than it may, also when the application reads none of them" {
+    provide { bquic.native.Native } {
+        for body in ["", "x"] {
+            for looks in [false, true] {
+                let p = at_rest(TransportConfig { initial_max_streams_uni: 10, keep_alive_ms: 10 })?
+                defer p.part()
+                let opened: u64 = 0
+                for _ in 0..50u64 {
+                    while p.ends[0].streams_uni_left() > 0 {
+                        let id = p.ends[0].open_uni_stream()?
+                        let _ = p.ends[0].stream_write(id, body, true)?
+                        opened += 1
+                    }
+                    p.run(12)?
+                    if looks { while p.ends[1].next_event() is .Some(_) {} }
+                }
+                assert opened == 10 && p.ends[1].streams.by_id.len() <= 10 && p.ends[1].streams.events.len() <= 40
+            }
+        }
+    }
+}
+
+test "streams that are read, stopped or reset make room for others, one for one" {
+    provide { bquic.native.Native } {
+        // 0: read to the end. 1: stopped before all is there. 2: reset by who opened it.
+        for how in 0..3u64 {
+            let p = at_rest(TransportConfig { initial_max_streams_uni: 10, keep_alive_ms: 10 })?
+            defer p.part()
+            let (opened, got) = (0u64, std.bytes.Bytes.new())
+            for _ in 0..50u64 {
+                while p.ends[0].streams_uni_left() > 0 {
+                    let id = p.ends[0].open_uni_stream()?
+                    let _ = p.ends[0].stream_write(id, "word", how == 0)?
+                    if how == 2 { p.ends[0].stream_reset(id, 7)? }
+                    opened += 1
+                }
+                p.run(12)?
+                while p.ends[1].next_event() is .Some(e) {
+                    if e is .StreamReadable { id, .. } {
+                        if how == 0 { let _ = p.ends[1].stream_read(id, mut got, 100)? }
+                        if how == 1 { p.ends[1].stream_stop_sending(id, 7)? }
+                    }
+                }
+                while p.ends[0].next_event() is .Some(_) {}
+                p.run(12)?
+                assert p.ends[1].streams.theirs_max[UNI] - opened <= 10 && p.ends[1].streams.by_id.len() <= 10 + TOMBS
+            }
+            assert opened >= 200
+        }
+    }
+}
+
+test "whoever stops or reads what the peer had reset makes room once, before the event or after it" {
+    provide { bquic.native.Native } {
+        for how in 0..3u64 {
+            let p = at_rest(TransportConfig { initial_max_streams_uni: 10, keep_alive_ms: 10 })?
+            defer p.part()
+            let (opened, got) = (0u64, std.bytes.Bytes.new())
+            for _ in 0..50u64 {
+                let ids: Vec<bquic.wire.StreamId> = []
+                while p.ends[0].streams_uni_left() > 0 {
+                    let id = p.ends[0].open_uni_stream()?
+                    let _ = p.ends[0].stream_write(id, "word", false)?
+                    p.ends[0].stream_reset(id, 7)?
+                    ids.push(id)
+                    opened += 1
+                }
+                p.run(12)?
+                if how == 1 { while p.ends[1].next_event() is .Some(_) {} }
+                for id in ids { if how == 2 { let _ = try p.ends[1].stream_read(id, mut got, 100) } else { let _ = try p.ends[1].stream_stop_sending(id, 7) } }
+                while p.ends[1].next_event() is .Some(_) {}
+                p.run(12)?
+                assert p.ends[1].streams.theirs_max[UNI] - p.ends[1].streams.theirs[UNI] <= 10
+            }
+            assert opened >= 200
+        }
+    }
+}
+
+test "of a reset stream that nobody was told of, no room comes back" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { initial_max_streams_uni: 10, keep_alive_ms: 10 })?
+        defer p.part()
+        for _ in 0..20u64 {
+            while p.ends[0].streams_uni_left() > 0 {
+                let id = p.ends[0].open_uni_stream()?
+                p.ends[0].stream_reset(id, 7)?
+            }
+            p.run(12)?
+        }
+        assert p.ends[1].streams.theirs[UNI] == 10 && p.ends[1].streams.events.len() <= 40
+    }
+}
+
+test "all goes through a window for all streams however small it is" {
+    provide { bquic.native.Native } {
+        for window in [50u64, 2_000, 8_000, 16_000, 17_000, 20_000, 100_000] {
+            let p = at_rest(TransportConfig { initial_max_data: window, keep_alive_ms: 10 })?
+            defer p.part()
+            let (data, got) = (std.bytes.Bytes.zeroed(if window < 100 { 1_500 } else { 60_000 }), std.bytes.Bytes.new())
+            let (id, done, until) = (p.ends[0].open_uni_stream()?, 0u64, p.now + 20_000 * MS)
+            while got.len() < data.len() && p.now < until {
+                if done < data.len() { done += p.ends[0].stream_write(id, data.view_range(done, data.len()), true) catch { Error.WouldBlock => 0, _ => ? } }
+                p.run(5)?
+                while p.ends[1].next_event() is .Some(e) { if e is .StreamReadable { id: which, .. } { let _ = p.ends[1].stream_read(which, mut got, 100_000)? } }
+            }
+            assert got.len() == data.len()
+        }
+    }
 }

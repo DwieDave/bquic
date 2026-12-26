@@ -570,7 +570,7 @@ priv fn Connection.meet(mut c: Connection, move p: bquic.wire.Params, now: u64) 
     c.ways[0].net.peer_ack_delay(p.max_ack_delay * MS)
     c.ways[0].net.peer_max_payload(p.max_udp_payload_size)
     if c.config.max_paths > 1 && p.initial_max_path_id is .Some(max) {
-        if c.ways[0].theirs[0].cid.is_empty() { fail Violation { code: 0x08, why: "multipath without connection ids" } }
+        if c.ways[0].theirs[0].cid.is_empty() { fail Violation { code: 0x0a, why: "multipath without connection ids" } }
         c.multi = true
         c.paths_theirs = max
         if c.config.max_peer_addresses > 0 && p.nat_traversal is .Some(most) {
@@ -735,7 +735,9 @@ pub fn Connection.is_closed(c: Connection) -> bool { c.life != .Open }
 /// Why the peer ended the connection.
 pub fn Connection.close_info(c: Connection) -> Option<CloseInfo> { c.ended.clone() }
 
-pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done { c.tls.alpn() } else { .None } }
+/// The application protocol. A server knows it once it has read the client's first message, so before its first word to the client
+/// and for 0-RTT; until the handshake is complete anybody may have written that message.
+pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done || c.role is .Server { c.tls.alpn() } else { .None } }
 
 /// The TLS name of the key exchange both agreed on, such as `X25519MLKEM768`.
 pub fn Connection.negotiated_group(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done { c.tls.group() } else { .None } }
@@ -796,7 +798,9 @@ pub fn Connection.remote_params(c: Connection) -> Option<RemoteParams> {
     })
 }
 
-pub fn Connection.next_event(mut c: Connection) -> Option<Event> { c.streams.events.pop_front() }
+/// The next thing that happened. For each stream of the peer that is over it may open another, once the stream was read to its end
+/// or stopped here, or, if the peer reset it, once its `StreamClosed` was taken. So write after reading and after this.
+pub fn Connection.next_event(mut c: Connection) -> Option<Event> { c.streams.next_event() }
 
 // Streams and datagrams.
 
