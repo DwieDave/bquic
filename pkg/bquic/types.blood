@@ -59,6 +59,14 @@ pub struct TransportConfig {
     pub send_fairness: bool = true,
     /// Server: lets the client move the connection to another path (`Connection.migrate`).
     pub allow_migration: bool = false,
+    /// Server: where it would rather be called, one address for each family (RFC 9000, section 9.6). What comes there has to reach
+    /// this connection, with that address as `local`. A client that goes there may do so from another address of its own too,
+    /// whatever `allow_migration` says.
+    pub preferred_v4: Option<std.sys.SocketAddr> = .None,
+    pub preferred_v6: Option<std.sys.SocketAddr> = .None,
+    /// Client: goes to the address that the server prefers, once it has answered there. Whoever the server is, it chooses where our
+    /// questions go then. `RemoteParams` names the addresses in any case, for `Connection.migrate`.
+    pub follow_preferred: bool = false,
     /// How far a stream's room to receive may grow from what it starts with. It doubles as long as the peer uses it up
     /// within two round trips, so only while it is read. What a stream may hold to send grows as far. Up to the start:
     /// never.
@@ -97,6 +105,12 @@ pub struct TransportConfig {
     pub reset_key: Option<[u8; 32]> = .None,
     /// How often the peer is asked to acknowledge, if it takes such wishes. None: as it likes. We always take them.
     pub ack_frequency: Option<AckFrequency> = .None,
+    /// Client: gives itself no id, which saves 8 bytes in each packet that comes. Then the socket has to be this connection's alone, and
+    /// all that comes to it goes to `read_packet`: nothing in a packet says whose it is, and `local_scids` is empty. Not with `max_paths`.
+    pub empty_cid: bool = false,
+    /// How old an id of ours may get, on every path. Then the peer gets others, along with the next packet that has something to
+    /// say, and gives the old ones back. Nothing is sent only for that. 0: they stay.
+    pub cid_lifetime_ms: u64 = 0,
     /// Keeps a log of the connection, for `Connection.take_qlog`. None: no log.
     pub qlog: Option<Qlog> = .None,
 }
@@ -179,6 +193,9 @@ pub struct RemoteParams {
     pub max_udp_payload_size: u64,
     pub max_datagram_frame_size: u64,
     pub active_connection_id_limit: u64,
+    /// Where a server would rather be called.
+    pub preferred_v4: Option<std.sys.SocketAddr>,
+    pub preferred_v6: Option<std.sys.SocketAddr>,
 }
 
 /// What `Connection.next_event` tells.

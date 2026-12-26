@@ -22,6 +22,8 @@ struct Probe {
     asked: Vec<u64>,
     at: u64,
     tries: u64,
+    /// How many bytes may still go there. NEVER: there is no limit.
+    room: u64,
 }
 
 /// The answer to a question that came from such an address.
@@ -55,7 +57,7 @@ fn new_net(role: bquic.wire.Role, config: TransportConfig, now: u64) -> bquic.re
 
 fn blank_way(id: u32, stage: Stage, move net: bquic.recovery.Path, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) -> Way {
     Way {
-        id, stage, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [], mine_next: 0, theirs: [], retired_to: 0
+        id, stage, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [], mine_next: 0, mine_from: 0, mine_since: now, theirs: [], retired_to: 0
         proven: false, before: .None, came: 0, went: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, spin: 0, stuck: false, unasked: 0, full: false, phase_from: .None, pace_at: NEVER
         answer: .None, asked: [], ask_at: NEVER, asks: 0, asked_wide: false, told: false, ping: false, heard_at: now, kept_at: now
         backup: false, status_seq: 0, their_backup: false, their_seq: .None, tell: false, seen_seq: .None, seen_as: .None, until: NEVER
@@ -115,17 +117,39 @@ fn Connection.add_way(mut c: Connection, id: u32, now: u64) needs { bquic.native
     c.give_ids(c.ways.len() - 1)
 }
 
+/// How many of our ids the peer gets for way `w`.
+priv fn Connection.ids_for(c: Connection, w: u64) -> u64 {
+    if c.ways[w].stage == .Left || c.ways[w].id > c.paths_theirs || c.config.empty_cid { return 0 }
+    std.num.min(if c.ways[w].id == 0 { CIDS } else { SPARE_CIDS }, c.peer.active_connection_id_limit)
+}
+
+priv fn Connection.give_id(mut c: Connection, w: u64) needs { bquic.native.Native } {
+    let seq = c.ways[w].mine_next
+    c.ways[w].mine.push(new_mine(c.config.reset_key, seq))
+    c.ways[w].mine_next += 1
+    c.owed.push(.NewId { path: c.ways[w].id, seq })
+    c.streams.events.push_back(.ScidsChanged)
+}
+
 /// Gives the peer as many of our ids as it keeps.
 fn Connection.give_ids(mut c: Connection, w: u64) needs { bquic.native.Native } {
-    let id = c.ways[w].id
-    if c.ways[w].stage == .Left || id > c.paths_theirs { return }
-    let most = std.num.min(if id == 0 { CIDS } else { SPARE_CIDS }, c.peer.active_connection_id_limit)
-    while c.ways[w].mine.len() < most {
-        let seq = c.ways[w].mine_next
-        c.ways[w].mine.push(new_mine(c.config.reset_key, seq))
-        c.ways[w].mine_next += 1
-        c.owed.push(.NewId { path: id, seq })
-        c.streams.events.push_back(.ScidsChanged)
+    while c.ways[w].mine.len() < c.ids_for(w) { c.give_id(w) }
+}
+
+/// Replaces the ids that are too old. The old ones count until the peer has given them back, and until it has given back
+/// all of them it is not asked again (RFC 9000, section 5.1.2).
+fn Connection.renew_ids(mut c: Connection, now: u64) needs { bquic.native.Native } {
+    if c.config.cid_lifetime_ms == 0 || c.config.empty_cid || !c.confirmed { return }
+    // That we give ids back is no reason: two ends that both do this would keep each other awake.
+    for x in c.owed { if x is .RetireId { .. } { return } }
+    for w in 0..c.ways.len() {
+        if std.u64.saturating_sub(now, c.ways[w].mine_since) / MS < c.config.cid_lifetime_ms { continue }
+        let (from, waits) = (c.ways[w].mine_from, false)
+        for m in c.ways[w].mine { if m.seq < from { waits = true } }
+        if waits { continue }
+        c.ways[w].mine_from = c.ways[w].mine_next
+        c.ways[w].mine_since = now
+        for _ in 0..c.ids_for(w) { c.give_id(w) }
     }
 }
 
@@ -191,14 +215,7 @@ fn Connection.on_answer(mut c: Connection, data: u64, now: u64) {
     if c.nat.on && c.nat.on_answer(data, c.here, c.there, c.role is .Client) { return }
     for w in 0..c.ways.len() {
         if c.ways[w].stage != .Open || !c.ways[w].asked.contains(data) { continue }
-        c.ways[w].asked.clear()
-        c.ways[w].ask_at = NEVER
-        c.ways[w].before = .None
-        c.ways[w].proven = true
-        if c.ways[w].stuck {
-            c.ways[w].stuck = false
-            c.ways[w].net.amplification_blocked(false, now)
-        }
+        c.settle(w, now)
         // Whether the line takes whole packets is still to be seen (RFC 9000, section 8.2.1).
         if !c.ways[w].asked_wide { c.ask(w, now) }
         if c.multi && !c.ways[w].told {
@@ -209,18 +226,68 @@ fn Connection.on_answer(mut c: Connection, data: u64, now: u64) {
     }
     for i in 0..c.probes.len() {
         if !c.probes[i].asked.contains(data) { continue }
-        let (path, local, remote) = (c.probes[i].path, c.probes[i].local, c.probes[i].remote)
+        let (path, local, remote, short) = (c.probes[i].path, c.probes[i].local, c.probes[i].remote, c.probes[i].room != NEVER)
         c.probes.clear()
         let .Some(w) = c.at_path(path) else { return }
         if c.ways[w].stage != .Open { return }
+        if c.role is .Client && remote != c.ways[w].remote { c.former = .Some(c.ways[w].remote) }
+        c.settle(w, now)
         c.ways[w].local = local
         c.ways[w].remote = remote
         c.ways[w].net.moved(now)
         c.fresh_cid(w)
         // The server only follows a packet that is more than a question.
         c.ways[w].ping = true
+        if short { c.ask(w, now) }
         return
     }
+}
+
+/// The peer is known to be at way `w`'s address.
+priv fn Connection.settle(mut c: Connection, w: u64, now: u64) {
+    c.ways[w].asked.clear()
+    c.ways[w].ask_at = NEVER
+    c.ways[w].before = .None
+    c.ways[w].proven = true
+    if c.ways[w].stuck {
+        c.ways[w].stuck = false
+        c.ways[w].net.amplification_blocked(false, now)
+    }
+}
+
+/// Whether `a` names one place.
+fn is_place(a: std.sys.SocketAddr) -> bool { a.port() != 0 && !is_any(a) }
+
+/// Where the server would rather be called, of the family of `like`.
+// note: a socket for both families shows IPv4 as IPv6. Then the server's IPv6 address is asked, and if that does not answer, we stay.
+fn Connection.preferred(c: Connection, like: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> {
+    let .Some(p) = c.peer.preferred_address else { return .None }
+    let there = if like.is_v4() { p.v4 } else { p.v6 }
+    if is_place(there) { .Some(there) } else { .None }
+}
+
+/// Server: whether the last packet came to an address that we prefer, and way `w` is not there yet.
+fn Connection.is_called_there(c: Connection, w: u64) -> bool {
+    c.here != c.ways[w].local && (c.config.preferred_v4 == .Some(c.here) || c.config.preferred_v6 == .Some(c.here))
+}
+
+/// The client went to the address that we prefer, and has sent `len` bytes. We ask from there, and until it answers all else goes
+/// where it went before (RFC 9000, section 9.6.2). It may have another address now, which nobody has proven: then no more goes
+/// there than three times what came.
+fn Connection.answer_there(mut c: Connection, w: u64, len: u64, now: u64) {
+    let id = c.ways[w].id
+    let room = NEVER
+    if c.there != c.ways[w].remote || !c.ways[w].proven {
+        room = 3 * len
+        // What the answers to its own questions take.
+        for i in 0..c.strays.len() { if c.strays.get(i) is .Some(s) && s.remote == c.there { room = std.u64.saturating_sub(room, s.most) } }
+    }
+    for p in mut c.probes {
+        if p.path != id || p.local != c.here || p.remote != c.there { continue }
+        p.room = std.u64.saturating_add(p.room, room)
+        return
+    }
+    c.probes = [Probe { path: id, local: c.here, remote: c.there, asked: [], at: now, tries: 0, room }]
 }
 
 /// The client's packets now come from `there`: a router gave it another port, or it moved.
@@ -404,9 +471,8 @@ fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64)
         }
     }
     for i in 0..c.probes.len() {
-        if c.probes[i].at > now || c.probes[i].tries >= TRIES { continue }
-        let .Some(w) = c.at_path(c.probes[i].path) else { continue }
-        if c.ways[w].stage != .Open || c.ways[w].theirs.len() < 2 { continue }
+        if c.probes[i].at > now { continue }
+        let .Some(w) = c.probe_way(c.probes[i]) else { continue }
         let data = std.bytes.load_u64_le(random16(), 0)
         c.probes[i].asked.push(data)
         c.probes[i].at = now + c.pause(w, c.probes[i].tries)
@@ -415,9 +481,24 @@ fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64)
         bquic.wire.put_frame(mut c.scraps[APP], .PathChallenge { data })
         c.sent_from = c.probes[i].local
         c.sent_to = c.probes[i].remote
-        return c.seal_aside(w, 1, bquic.wire.MIN_INITIAL_DATAGRAM, mut out, now)
+        // A client without ids is asked with none.
+        let sent = c.seal_aside(w, if c.ways[w].theirs.len() < 2 { 0 } else { 1 }, std.num.min(bquic.wire.MIN_INITIAL_DATAGRAM, c.probes[i].room), mut out, now)
+        if c.probes[i].room != NEVER { c.probes[i].room -= sent }
+        return sent
     }
     0
+}
+
+/// The longest packet with nothing but a question in it.
+priv const QUESTION: u64 = 1 + bquic.wire.MAX_CID_LEN + 4 + 9 + bquic.wire.TAG_LEN
+
+/// Whether an address can be asked by which nobody learns that it is this connection, or the peer has no ids at all.
+priv fn Connection.has_spare(c: Connection, w: u64) -> bool { c.ways[w].theirs.len() >= 2 || (c.ways[w].theirs.len() == 1 && c.ways[w].theirs[0].cid.is_empty()) }
+
+/// The way that `p` asks for, if it can ask.
+priv fn Connection.probe_way(c: Connection, p: Probe) -> Option<u64> {
+    let .Some(w) = c.at_path(p.path) else { return .None }
+    if p.tries < TRIES && p.room >= QUESTION && c.ways[w].stage == .Open && c.has_spare(w) { .Some(w) } else { .None }
 }
 
 /// Whether a path to there is open and proven.
@@ -428,7 +509,7 @@ priv fn Connection.reaches(c: Connection, to: std.sys.SocketAddr) -> bool {
 
 fn Connection.probe_at(c: Connection) -> u64 {
     let at = NEVER
-    for p in c.probes { at = std.num.min(at, p.at) }
+    for p in c.probes { if c.probe_way(p) is .Some(_) { at = std.num.min(at, p.at) } }
     at
 }
 
@@ -648,11 +729,13 @@ pub fn Connection.answered_from(mut c: Connection, local: std.sys.SocketAddr, re
 /// and if it never does, everything stays where it is. The server has to allow it (`TransportConfig.allow_migration`).
 pub fn Connection.migrate(mut c: Connection, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now_ns: u64) fails { Error } {
     c.usable()?
-    if c.role is .Server || !c.confirmed || c.peer.disable_active_migration { fail .InvalidState { detail: "no moving now, or not with this server" } }
+    // Not even such a server minds once it is called where it prefers (RFC 9000, section 18.2).
+    let free = !c.peer.disable_active_migration || c.former is .Some(_) || c.preferred(remote) == .Some(remote)
+    if c.role is .Server || !c.confirmed || !free { fail .InvalidState { detail: "no moving now, or not with this server" } }
     let .Some(w) = c.main() else { fail .InvalidState { detail: "no path is left" } }
     if c.ways[w].theirs.len() < 2 { fail .WouldBlock }
     c.clock = std.num.max(c.clock, now_ns)
-    c.probes = [Probe { path: c.ways[w].id, local, remote, asked: [], at: c.clock, tries: 0 }]
+    c.probes = [Probe { path: c.ways[w].id, local, remote, asked: [], at: c.clock, tries: 0, room: NEVER }]
 }
 
 /// Which addresses the packet from the last `write_packet` is for: ours and the peer's.

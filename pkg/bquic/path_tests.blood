@@ -16,6 +16,8 @@ linear struct Web {
     deaf: Option<std.sys.SocketAddr>,
     /// The router shows the client's first address as this one.
     shown: Option<std.sys.SocketAddr>,
+    /// The router shows the client as this one to the server's other address, `end_at(60)`.
+    apart: Option<std.sys.SocketAddr>,
     told: Vec<Event>,
     loses: u64,
     dice: Dice,
@@ -28,7 +30,7 @@ linear struct Web {
 
 fn web(config: TransportConfig) -> Web needs { bquic.native.Native } fails { Error } {
     let Pair { ends, ctx, config: same, .. } = pair_up(config, Line {}, 1, "echo", "echo")?
-    Web { ends: move ends, ctx: move ctx, config: move same, air: [], now: 1_000, cut: [], deaf: .None, shown: .None, told: [], loses: 0, dice: Dice { state: 7 }, passed: [], home: end_at(0) }
+    Web { ends: move ends, ctx: move ctx, config: move same, air: [], now: 1_000, cut: [], deaf: .None, shown: .None, apart: .None, told: [], loses: 0, dice: Dice { state: 7 }, passed: [], home: end_at(0) }
 }
 
 fn Web.part(move p: Web) needs { bquic.native.Native } {
@@ -47,6 +49,11 @@ fn Web.fly(mut p: Web, i: u64, bytes: std.bytes.Bytes) {
         if !p.passed.contains((from, to)) { p.passed.push((from, to)) }
         if !open { return }
     }
+    if p.apart is .Some(s) {
+        if i == 0 && to == end_at(60) { from = s }
+        if i == 1 && to == s { if from == end_at(60) { to = end_at(0) } else { return } } else if i == 1 && from == end_at(60) { return }
+    }
+    if p.cut.contains(if i == 0 { to } else { from }) { return }
     let line = if i == 0 { from } else { to }
     if p.shown is .Some(s) {
         if i == 0 && from == end_at(0) { from = s }
@@ -77,7 +84,7 @@ fn Web.step(mut p: Web) needs { bquic.native.Native } fails { Error } {
             later.push(Parcel { at: f.at, from: f.from, to: f.to, bytes: f.bytes.clone() })
             continue
         }
-        let i: u64 = if f.to == end_at(1) || f.to == end_at(40) { 1 } else { 0 }
+        let i: u64 = if f.to == end_at(1) || f.to == end_at(40) || f.to == end_at(60) { 1 } else { 0 }
         if i == p.ends.len_linear() {
             let made = Connection.server_with_tls(p.ctx, f.bytes.view_of(), p.config, f.to, f.from, p.now)?
             p.ends.push_linear(move made)

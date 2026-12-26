@@ -201,6 +201,45 @@ test "a server at all addresses answers from the one that was called" {
     }
 }
 
+test "a client without connection ids of its own talks to a server" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = server_with(false, 1_000)?
+        defer s.close()
+        let c = begin(s.local_addr(), test_client_cfg(bquic.TransportConfig { empty_cid: true }, ["h3"]))?
+        defer c.destroy()
+        let .PeerConnected { conn_id, .. } = next_of(mut s, mut c)? else { fail bquic.Error.InvalidState { detail: "something else" } }
+        let id = s.open_uni_stream(conn_id)?
+        let _ = s.stream_write(conn_id, id, "a word", true)?
+        let (got, until, done) = (std.bytes.Bytes.new(), std.sys.Clock.now() + 5_000 * MS, false)
+        while !done && std.sys.Clock.now() < until {
+            s.drive_once(0)?
+            c.drive_once(1)?
+            if (try c.stream_read(id, mut got, 100)) is .Ok(r) { done = r.fin }
+        }
+        assert done && got.view_of() == b"a word"
+    }
+}
+
+/// Only Linux has a second address on the loopback line without being told to.
+test "on Linux a client goes to the address that a server at all addresses prefers" {
+    if !std.os.linux() { return }
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = Server.bind(std.sys.SocketAddr.unspecified(0), test_server_cfg(bquic.TransportConfig {}, ["h3"]))?
+        defer s.close()
+        let (called, there) = (std.sys.SocketAddr.localhost(s.local_addr().port()), std.sys.SocketAddr.parse("127.0.0.2:0")?.with_port(s.local_addr().port()))
+        s.transport.preferred_v4 = .Some(there)
+        let c = begin(called, test_client_cfg(bquic.TransportConfig { follow_preferred: true }, ["h3"]))?
+        defer c.destroy()
+        assert next_of(mut s, mut c)? is .PeerConnected { .. }
+        let until = std.sys.Clock.now() + 5_000 * MS
+        while (c.remote_addr() != there || s.peers[0].conn.addressed().0 != there) && std.sys.Clock.now() < until {
+            c.drive_once(0)?
+            s.drive_once(1)?
+        }
+        assert c.remote_addr() == there && s.peers[0].conn.addressed().0 == there
+    }
+}
+
 /// Made for this test with openssl. The key protects nothing.
 priv const CLIENT_CERT: str = """
 -----BEGIN CERTIFICATE-----

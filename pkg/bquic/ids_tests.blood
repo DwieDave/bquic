@@ -1,0 +1,431 @@
+/// Ids and addresses that change: ids that get too old, and what a server gives along with the address it prefers.
+namespace bquic
+
+/// What the server of `c` would say of itself, and that it prefers another address, with `cid`.
+priv fn told_by_server(c: Connection, cid: bquic.wire.ConnectionId) -> bquic.wire.Params {
+    let there = bquic.wire.PreferredAddress { v4: end_at(6), v6: std.sys.SocketAddr.unspecified_v6(0), cid, reset_token: [2; 16] }
+    bquic.wire.Params {
+        initial_scid: .Some(c.ways[0].theirs[0].cid), original_dcid: .Some(c.first_dcid), reset_token: .Some([1; 16]), active_connection_id_limit: 8
+        preferred_address: .Some(move there)
+    }
+}
+
+test "the id that comes with a preferred address is one of the server's, and is given back like the others" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let (second, third) = (random_cid(), random_cid())
+        p.ends[0].meet(told_by_server(p.ends[0], second), p.now) catch { _ => assert false }
+        assert [t.seq for t in p.ends[0].ways[0].theirs] == [0, 1] && p.ends[0].ways[0].theirs[1].cid == second && p.ends[0].ways[0].theirs[1].token == .Some([2; 16])
+        // The server wants both back.
+        p.ends[0].take_new_id(0, Theirs { seq: 2, cid: third, token: .Some([3; 16]) }, 2) catch { _ => assert false }
+        assert [t.seq for t in p.ends[0].ways[0].theirs] == [2]
+        for seq in 0..2u64 { assert p.ends[0].owed.contains(.RetireId { path: 0, seq }) }
+    }
+}
+
+test "a server without ids cannot prefer an address" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.ends[0].ways[0].theirs[0].cid = bquic.wire.ConnectionId.empty()
+        let said = told_by_server(p.ends[0], random_cid())
+        let r = try p.ends[0].meet(move said, p.now)
+        assert r is .Err(v) && v.code == 0x08
+    }
+}
+
+/// The numbers of the ids that end `i` gave for way `w`, and whether the other end has just the same.
+priv fn numbers_of(ends: Vec<Connection>, i: u64, w: u64) -> (Vec<u64>, bool) {
+    let (ours, theirs) = ([m.seq for m in ends[i].ways[w].mine], [t.seq for t in ends[1 - i].ways[w].theirs])
+    ours.sort()
+    theirs.sort()
+    let same = ours == theirs
+    (move ours, same)
+}
+
+/// noq: cid_rotation, with its 2 s.
+test "ids that are too old are replaced, time and again, and the connection goes on" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { cid_lifetime_ms: 2_000, keep_alive_ms: 100 })?
+        defer p.part()
+        // As the server had to ask for one in place of the client's first.
+        let first = [p.ends[0].ways[0].mine_next, p.ends[1].ways[0].mine_next]
+        for round in 0..5u64 {
+            for i in 0..2u64 {
+                let (ours, same) = numbers_of(p.ends, i, 0)
+                let from = p.ends[i].ways[0].mine_from
+                assert same && ours.len() == CIDS && from == (if round == 0 { 0 } else { first[i] + (round - 1) * CIDS })
+                for seq in ours { assert seq >= from }
+            }
+            if p.wait(2_100) is .Some(e) { fail e }
+        }
+        assert p.ends[0].life == .Open && p.ends[1].life == .Open
+    }
+}
+
+/// noq: multipath_cid_rotation.
+test "the ids of every path are replaced, also of those that nobody has opened" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(TransportConfig { cid_lifetime_ms: 2_000, ..several() }, false, mut t)?
+        defer p.part()
+        for _ in 0..4u64 {
+            let before = [[w.mine_next for w in p.ends[i].ways] for i in 0..2u64]
+            p.go(mut t, 3_000)?
+            for i in 0..2u64 {
+                for w in 0..p.ends[i].ways.len() {
+                    let (ours, same) = numbers_of(p.ends, i, w)
+                    assert same && !ours.is_empty() && p.ends[i].ways[w].mine_from > 0
+                    for seq in ours { assert seq >= p.ends[i].ways[w].mine_from }
+                    assert p.ends[i].ways[w].mine_next > before[i][w]
+                }
+            }
+            assert p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+        }
+        assert p.ends[0].paths().len() == 2 && t.astray == 0
+    }
+}
+
+test "a peer that gives no id back gets no more of them, and its old ones still count" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { cid_lifetime_ms: 1_000 })?
+        defer p.part()
+        let old = p.ends[1].local_scids()
+        for _ in 0..5u64 {
+            p.now += 1_001 * MS
+            p.ends[1].renew_ids(p.now)
+        }
+        let now = p.ends[1].local_scids()
+        assert old.len() == CIDS && now.len() == 2 * CIDS
+        for id in old { assert now.contains(id) }
+    }
+}
+
+test "a connection on which nobody says anything ends, however short its ids live" {
+    provide { bquic.native.Native } {
+        for ms in [1u64, 200] {
+            let p = at_rest(TransportConfig { cid_lifetime_ms: ms, max_idle_timeout_ms: 2_000 })?
+            defer p.part()
+            let given = p.ends[1].ways[0].mine_next
+            // One word, with which new ids go, and then no more.
+            let id = p.ends[1].open_uni_stream()?
+            let _ = p.ends[1].stream_write(id, "a word", true)?
+            // It stops where one of them ends.
+            for _ in 0..25u64 { let _ = p.wait(100) }
+            assert p.ends[1].ways[0].mine_next == given + CIDS
+            assert p.ends[0].life == .Closed && p.ends[1].life == .Closed
+        }
+    }
+}
+
+test "who only takes datagrams replaces its ids too" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { enable_datagrams: true })?
+        defer p.part()
+        p.ends[1].config.cid_lifetime_ms = 100
+        for _ in 0..200u64 {
+            p.ends[0].send_datagram("a word", false)?
+            if p.wait(5) is .Some(e) { fail e }
+        }
+        assert p.ends[1].ways[0].mine_from > 0 && p.ends[0].life == .Open
+    }
+}
+
+/// A server at `end_at(1)` that would rather be called at `end_at(60)`, and a client that goes there if it `follows`.
+priv fn web_there(follows: bool) -> Web needs { bquic.native.Native } fails { Error } {
+    let p = web(TransportConfig { follow_preferred: follows, keep_alive_ms: 1_000 })?
+    p.config.preferred_v4 = .Some(end_at(60))
+    p
+}
+
+/// When end `by` first said more to, or from, the server's other address than questions and answers to them.
+priv fn Tap.first_there(t: Tap, by: u64) -> Option<u64> {
+    for s in t.said { if s.by == by && (s.to == end_at(60) || s.from == end_at(60)) && !s.frame.is_probing() { return .Some(s.at) } }
+    .None
+}
+
+/// When end `by` first answered a question on the way there.
+priv fn Tap.answered_there(t: Tap, by: u64) -> Option<u64> {
+    for s in t.said { if s.by == by && (s.to == end_at(60) || s.from == end_at(60)) && s.frame is .PathResponse { .. } { return .Some(s.at) } }
+    .None
+}
+
+test "a client goes where the server prefers to be called, and each end only once the other has answered there" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web_there(true)?
+        defer p.part()
+        p.go(mut t, 1_000)?
+        assert p.ends[0].ways[0].remote == end_at(60) && p.ends[1].ways[0].local == end_at(60)
+        // The client does so although the server allows no other moves.
+        assert p.ends[0].peer.disable_active_migration
+        for i in 0..2u64 {
+            // An answer takes 20 ms.
+            let (.Some(first), .Some(answer)) = (t.first_there(i), t.answered_there(1 - i)) else { fail wrong("nobody went there") }
+            assert first >= answer + 20 * MS
+        }
+        assert p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+        // From then on nobody uses the old one.
+        t = tap()
+        p.go(mut t, 3_000)?
+        for s in t.said { assert (if s.by == 0 { s.to } else { s.from }) == end_at(60) }
+        assert !t.said.is_empty()
+    }
+}
+
+test "what the server says while the client moves to the preferred address is not lost" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web_there(true)?
+        defer p.part()
+        while p.ends.len_linear() < 2 || !p.ends[1].is_handshake_completed() { p.go(mut t, 1)? }
+        let id = p.ends[1].open_uni_stream()?
+        for _ in 0..300u64 {
+            let _ = p.ends[1].stream_write(id, "a word", false)?
+            p.go(mut t, 1)?
+        }
+        assert p.ends[1].ways[0].local == end_at(60) && p.ends[1].stats().pkt_lost == 0
+    }
+}
+
+test "a client that was not told to follow stays, knows where it could go, and can go there by itself" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web_there(false)?
+        defer p.part()
+        p.go(mut t, 1_000)?
+        for s in t.said { assert s.to != end_at(60) && s.from != end_at(60) }
+        let .Some(said) = p.ends[0].remote_params() else { fail wrong("no parameters") }
+        assert said.preferred_v4 == .Some(end_at(60)) && said.preferred_v6 == .None
+        assert (try p.ends[0].migrate(end_at(2), end_at(1), p.now)).is_err()
+        p.ends[0].migrate(end_at(0), end_at(60), p.now)?
+        p.go(mut t, 500)?
+        assert p.ends[1].ways[0].local == end_at(60) && p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+        // From there it may move as it likes.
+        p.ends[0].migrate(end_at(2), end_at(60), p.now)?
+        p.go(mut t, 500)?
+        assert p.ends[1].ways[0].remote == end_at(2) && p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+    }
+}
+
+test "where nobody answers at the preferred address the client stays, and has only asked" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web_there(true)?
+        defer p.part()
+        p.cut.push(end_at(60))
+        p.go(mut t, 60_000)?
+        assert t.first_there(0) == .None && p.ends[0].ways[0].remote == end_at(1) && p.ends[0].probes.is_empty()
+        assert t.count(0) { f => f is .PathChallenge { .. } } == 12
+        assert p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+    }
+}
+
+test "a router that shows the client with another port to the preferred address does no harm" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web_there(true)?
+        defer p.part()
+        p.apart = .Some(end_at(7))
+        p.go(mut t, 1_000)?
+        assert p.ends[0].ways[0].remote == end_at(60)
+        assert p.ends[1].ways[0].local == end_at(60) && p.ends[1].ways[0].remote == end_at(7) && p.ends[1].ways[0].proven
+        // The first question may have been a short one. Then a whole one followed.
+        assert p.ends[1].ways[0].asked_wide
+        for s in t.said { if s.to == end_at(7) && !s.frame.is_probing() { assert s.at >= (t.answered_there(0) ?? NEVER) } }
+        assert p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+    }
+}
+
+test "the way to the preferred address is found on a line that loses every fifth packet" {
+    provide { bquic.native.Native } {
+        for seed in 1..13u64 {
+            let t = tap()
+            let p = web_there(true)?
+            defer p.part()
+            p.dice = Dice { state: seed }
+            p.loses = 20
+            if seed % 2 == 0 { p.apart = .Some(end_at(7)) }
+            p.go(mut t, 8_000)?
+            assert p.ends[0].ways[0].remote == end_at(60) && p.ends[1].ways[0].local == end_at(60)
+            assert p.reaches(mut t, 0, 5_000)? && p.reaches(mut t, 1, 5_000)?
+        }
+    }
+}
+
+test "whoever calls at the preferred address from an unknown one gets three times as much as it sent at most, and only questions" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { max_idle_timeout_ms: 0 })?
+        defer p.part()
+        p.ends[1].config.preferred_v4 = .Some(end_at(60))
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, "a word", false)?
+        let (out, sent, steps) = (std.bytes.Bytes.new(), 0u64, 0u64)
+        let came = p.ends[0].write_packet(mut out, p.now)?
+        p.ends[1].read_packet(out.view_of(), end_at(60), end_at(7), p.now)?
+        // Something for the client, which still goes the old way.
+        let back = p.ends[1].open_uni_stream()?
+        let _ = p.ends[1].stream_write(back, "a word", true)?
+        let elsewhere: u64 = 0
+        while steps < 1_000 {
+            loop {
+                out.clear()
+                let n = p.ends[1].write_packet(mut out, p.now)?
+                if n == 0 { break }
+                if p.ends[1].addressed().1 == end_at(7) { sent += n } else { elsewhere += 1 }
+            }
+            steps += 1
+            let .Some(at) = p.ends[1].next_expiry_ns() else { break }
+            // Time goes on, or somebody would wait for nothing without a pause.
+            if at <= p.now { assert steps < 900 }
+            if at > 60_000 * MS { break }
+            p.now = std.num.max(p.now, at)
+            p.ends[1].handle_expiry(p.now)?
+        }
+        assert sent > 0 && sent <= 3 * came && elsewhere > 0 && steps < 900
+        assert p.ends[1].ways[0].local == end_at(1) && p.ends[1].ways[0].remote == end_at(0)
+    }
+}
+
+test "only a server prefers an address, and only a whole one" {
+    provide { bquic.native.Native } {
+        let v6 = std.sys.SocketAddr.localhost_v6(5)
+        for c in [TransportConfig { preferred_v4: .Some(end_at(60)) }, TransportConfig { preferred_v6: .Some(v6) }] {
+            match try pair_up(c, Line {}, 1, "echo", "echo") {
+                .Ok(p) => { p.part(); assert false },
+                .Err(e) => { assert e is .InvalidConfig { .. } },
+            }
+            check_config(c)?
+        }
+        for c in [
+            TransportConfig { preferred_v4: .Some(v6) }, TransportConfig { preferred_v6: .Some(end_at(60)) }
+            TransportConfig { preferred_v4: .Some(std.sys.SocketAddr.unspecified(5)) }, TransportConfig { preferred_v4: .Some(std.sys.SocketAddr.localhost(0)) }
+        ] { assert (try check_config(c)) is .Err(Error.InvalidConfig { .. }) }
+    }
+}
+
+/// noq: zero_length_cid. Also with 0-RTT, whose packets have both ids in their heads.
+test "a client without ids of its own gets shorter packets, and all else as ever" {
+    provide { bquic.native.Native } {
+        let lens: Vec<u64> = []
+        for empty in [false, true] {
+            let p = pair_up(TransportConfig { empty_cid: empty, early_data: true, keep_alive_ms: 1_000 }, Line { loses: 5, shuffles: 10 }, 3, "echo", "echo")?
+            defer p.part()
+            p.config.empty_cid = false
+            p.shake_hands()?
+            p.run(500)?
+            assert p.ends[0].local_scids().is_empty() == empty && p.ends[1].ways[0].theirs[0].cid.is_empty() == empty
+            // The server says a word.
+            let (id, out) = (p.ends[1].open_uni_stream()?, std.bytes.Bytes.new())
+            let _ = p.ends[1].stream_write(id, "a word", true)?
+            lens.push(p.ends[1].write_packet(mut out, p.now)?)
+            p.put(0, out)
+            let (_, all) = pour_early(mut p, 200_000)?
+            p.run(500)?
+            p.ends[0].initiate_key_update(p.now)?
+            let (_, still) = pour_early(mut p, 20_000)?
+            assert all && still
+            // It comes back with a ticket.
+            p.config.empty_cid = empty
+            p.come_back()?
+            p.config.empty_cid = false
+            assert p.ends[0].can_send_early()
+            let (_, again) = pour_early(mut p, 50_000)?
+            assert again && p.ends[0].early_taken() == .Some(true)
+        }
+        assert lens[1] + CID_LEN == lens[0]
+    }
+}
+
+/// A connection whose client has no ids, at rest.
+priv fn nameless() -> Pair needs { bquic.native.Native } fails { Error } {
+    let p = pair_up(TransportConfig { empty_cid: true, keep_alive_ms: 1_000 }, Line {}, 1, "echo", "echo")?
+    errdefer p.part()
+    p.config.empty_cid = false
+    p.shake_hands()?
+    p.run(500)?
+    p
+}
+
+test "a client without ids knows a stateless reset by its token, from the server's address only" {
+    provide { bquic.native.Native } {
+        let p = nameless()?
+        defer p.part()
+        let .Some(token) = p.ends[0].ways[0].theirs[0].token else { fail wrong("no token") }
+        let reset = reset_with(token)
+        p.ends[0].read_packet(reset.view_of(), end_at(0), end_at(5), p.now)?
+        assert !p.ends[0].is_draining()
+        assert p.ends[0].is_reset(reset.view_of(), end_at(1))
+        p.ends[0].read_packet(reset.view_of(), end_at(0), end_at(1), p.now)?
+        assert p.ends[0].is_draining()
+    }
+}
+
+test "garbage from the server's address does a client without ids no harm" {
+    let dice = std.rand.seeded(23)
+    provide { bquic.native.Native } {
+        let p = nameless()?
+        defer p.part()
+        for n in 0..3_000u64 {
+            let junk = std.bytes.Bytes.new()
+            // Every other one looks like a packet of the connection.
+            if n % 2 == 0 { junk.push_byte(0x40 | dice.below(64).to_u8()) }
+            for _ in 0..(if n < 100 { n } else { dice.below(1_500) }) { junk.push_byte(dice.below(256).to_u8()) }
+            p.ends[0].read_packet(junk.view_of(), end_at(0), end_at(1), p.now)?
+        }
+        assert p.ends[0].life == .Open
+        let (_, all) = pour_early(mut p, 20_000)?
+        assert all
+    }
+}
+
+test "a server cannot give back ids that a client never had" {
+    provide { bquic.native.Native } {
+        for seq in 0..3u64 {
+            let t = tap()
+            let p = web(TransportConfig { empty_cid: true })?
+            defer p.part()
+            p.config.empty_cid = false
+            p.go(mut t, 500)?
+            assert (try p.slip(1, 0, [.RetireConnectionId { path: .None, seq }])) is .Err(Error.ProtocolError { .. })
+            assert p.ends[0].life == .Closing
+        }
+    }
+}
+
+test "a client without ids moves, behind a router too, and goes where the server prefers" {
+    provide { bquic.native.Native } {
+        for apart in [false, true] {
+            let t = tap()
+            let p = web(TransportConfig { empty_cid: true, follow_preferred: true, keep_alive_ms: 1_000 })?
+            defer p.part()
+            p.config.empty_cid = false
+            p.config.preferred_v4 = .Some(end_at(60))
+            if apart { p.apart = .Some(end_at(7)) }
+            p.go(mut t, 1_000)?
+            assert p.ends[0].ways[0].remote == end_at(60) && p.ends[1].ways[0].local == end_at(60)
+            assert p.ends[1].ways[0].remote == (if apart { end_at(7) } else { end_at(0) })
+            assert p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+            p.apart = .None
+            p.ends[0].migrate(end_at(2), end_at(60), p.now)?
+            p.go(mut t, 1_000)?
+            assert p.ends[1].ways[0].remote == end_at(2) && p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+        }
+    }
+}
+
+test "only a client can do without ids, and only on one path" {
+    provide { bquic.native.Native } {
+        assert (try check_config(TransportConfig { empty_cid: true, max_paths: 2 })) is .Err(Error.InvalidConfig { .. })
+        let p = pair_up(TransportConfig { empty_cid: true }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        // The server has the same settings here.
+        let first = std.bytes.Bytes.new()
+        let _ = p.ends[0].write_packet(mut first, p.now)?
+        match try Connection.server_with_tls(p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now) {
+            .Ok(c) => { c.destroy(); assert false },
+            .Err(e) => { assert e is .InvalidConfig { .. } },
+        }
+    }
+}

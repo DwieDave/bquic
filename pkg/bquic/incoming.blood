@@ -43,6 +43,7 @@ priv fn Connection.is_stranger(c: Connection, way: Option<u64>) -> bool {
     if c.role is .Server || c.nat.on && c.confirmed { return false }
     if !c.confirmed && (c.answered ?? c.there) == c.there { return false }
     for p in c.probes { if p.remote == c.there { return false } }
+    if c.former == .Some(c.there) { return false }
     if way is .Some(w) { return c.ways[w].remote != c.there }
     for w in 0..c.ways.len() { if c.ways[w].remote == c.there { return false } }
     true
@@ -53,7 +54,7 @@ priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now:
     let at: u64 = 0
     // A goodbye ends the datagram too.
     while at < pkt.len() && c.life != .Draining && c.life != .Closed {
-        let .Ok(h) = try bquic.wire.parse_packet_header(pkt[at..pkt.len()], CID_LEN) else { return }
+        let .Ok(h) = try bquic.wire.parse_packet_header(pkt[at..pkt.len()], c.cid_len()) else { return }
         let way = c.way_of(h.dcid, !(h.kind is .Short))
         if fresh && c.is_stranger(way) { return }
         if h.kind is .VersionNegotiation {
@@ -341,8 +342,8 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
         if c.life == .Draining { return }
     }
     // Only the client moves (RFC 9000, section 9).
-    if kind is .Short && more && c.role is .Server && c.ways[w].stage == .Open && c.there != c.ways[w].remote && c.ways[w].nums.got.largest() == .Some(pn) {
-        c.follow(w, c.here, c.there, whole, now)
+    if kind is .Short && more && c.role is .Server && c.ways[w].stage == .Open && c.ways[w].nums.got.largest() == .Some(pn) {
+        if c.is_called_there(w) { c.answer_there(w, whole, now) } else if c.there != c.ways[w].remote { c.follow(w, c.here, c.there, whole, now) }
     }
     frame = 0
     if crypto { c.shake(now)? }
@@ -420,7 +421,7 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.F
 
 priv fn text_of(b: [u8]) -> str { std.text.from_utf8_slice(b) ?? "" }
 
-priv fn Connection.take_new_id(mut c: Connection, w: u64, id: Theirs, retire_to: u64) fails { Violation } {
+fn Connection.take_new_id(mut c: Connection, w: u64, id: Theirs, retire_to: u64) fails { Violation } {
     if c.ways[w].stage == .Left { return }
     if !c.ways[w].theirs.is_empty() && c.ways[w].theirs[0].cid.is_empty() { fail Violation { code: 0x0a, why: "a new id from a peer that has none" } }
     if retire_to > id.seq { fail Violation { code: 0x07, why: "an id that retires itself" } }
@@ -447,7 +448,7 @@ priv fn Connection.take_new_id(mut c: Connection, w: u64, id: Theirs, retire_to:
     if c.role is .Server && c.confirmed && c.ways[w].theirs[0].token is .None { c.fresh_cid(w) }
 }
 
-priv fn id_none() -> Mine { Mine { seq: 0, cid: bquic.wire.ConnectionId.empty(), token: [0; 16] } }
+fn id_none() -> Mine { Mine { seq: 0, cid: bquic.wire.ConnectionId.empty(), token: [0; 16] } }
 
 /// The peer gives an id of ours back and gets another.
 priv fn Connection.take_retired(mut c: Connection, w: u64, seq: u64, used: bquic.wire.ConnectionId) needs { bquic.native.Native } fails { Violation } {
