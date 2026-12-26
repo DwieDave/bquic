@@ -1,5 +1,14 @@
 # Changes
 
+## 0.1.2, 26 December 2026
+
+Take it if you use 0.1.0 or 0.1.1, above all in a server that anybody may connect to. Nothing in the interface has changed.
+
+### Mended
+
+- **A client could have a server flood somebody else.** After its handshake it could write a false sender's address on a packet, and the server sent up to 27 times as many bytes there. Now three times is the most, as RFC 9000 demands, whatever is in the packets. Since 0.1.0.
+- A connection could end with the error 0x09 though nobody had done anything wrong: when a client's address changed in the first moments after the handshake, and the server's list of new connection ids arrived twice or out of order. Since 0.1.0.
+
 ## 0.1.1, 26 December 2026
 
 Take it if you use 0.1.0: any peer could make 0.1.0 hold ever more memory, and it could keep a core busy after a path went silent.
