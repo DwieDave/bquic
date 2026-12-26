@@ -1,0 +1,130 @@
+/// draft-ietf-quic-ack-frequency between two ends: what is asked for holds, what must not be asked for ends the connection.
+namespace bquic
+
+/// Two ends with one path at rest, where the client asks for `wish`.
+priv fn wishing(wish: Option<AckFrequency>, delay: u64) -> Pair needs { bquic.native.Native } fails { Error } {
+    let p = pair_up(TransportConfig {}, Line { delay: delay * MS }, 1, "echo", "echo")?
+    errdefer p.part()
+    p.ends[0].config.ack_frequency = wish
+    p.shake_hands()?
+    if p.wait(3_000) is .Some(e) { fail e }
+    p
+}
+
+/// The client sends `len` bytes and the server reads them. Gives how many ACKs that took.
+priv fn Pair.acks_for(mut p: Pair, len: u64) -> u64 needs { bquic.native.Native } fails { Error } {
+    let (id, block, got) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.zeroed(len), std.bytes.Bytes.new())
+    let before = p.ends[1].stats().frames_sent.acks
+    assert p.ends[0].stream_write(id, block.view_of(), true)? == len
+    while got.len() < len {
+        let _ = p.step()?
+        let _ = try p.ends[1].stream_read(id, mut got, len)
+    }
+    assert p.wait(1_000) == .None
+    p.ends[1].stats().frames_sent.acks - before
+}
+
+/// What an end does on a frame of the peer, as if that came in a packet of path 0.
+priv fn Pair.told(mut p: Pair, f: bquic.wire.Frame) -> Option<u64> needs { bquic.native.Native } fails { Error } {
+    let (plain, packet) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    bquic.wire.put_frame(mut plain, f)
+    plain.resize(std.num.max(plain.len(), 8), 0)
+    let pn = p.ends[0].ways[0].nums.log.next()
+    p.ends[0].ways[0].nums.log.open()
+    p.ends[0].ways[0].net.on_sent(.App, bquic.recovery.Packet { pn, bytes: plain.len(), eliciting: false, in_flight: false }, p.now)
+    bquic.wire.put_short_header(mut packet, p.ends[1].ways[0].mine[0].cid, pn, 4, p.ends[0].phase)
+    if p.ends[0].app.write is .Some(k) { k.seal(0, pn, 4, 0, plain.view_of(), "", "", mut packet) }
+    // It fails where that ends the connection.
+    let _ = try p.ends[1].read_packet(packet.view_of(), end_at(1), end_at(0), p.now)
+    if p.ends[1].bye is .Some(why) { .Some(why.code) } else { .None }
+}
+
+test "an end that asks for fewer ACKs gets fewer, and one that asks for nothing changes nothing" {
+    provide { bquic.native.Native } {
+        let p = wishing(.None, 5)?
+        defer p.part()
+        let usual = p.acks_for(400_000)?
+        assert p.ends[0].stats().frames_sent.ack_frequency == 0
+        let q = wishing(.Some(AckFrequency { threshold: 100, reorder: 0 }), 5)?
+        defer q.part()
+        let few = q.acks_for(400_000)?
+        assert q.ends[0].stats().frames_sent.ack_frequency == 1 && q.ends[1].stats().frames_recv.ack_frequency == 1
+        assert few * 2 < usual
+        let r = wishing(.Some(AckFrequency { threshold: 0 }), 5)?
+        defer r.part()
+        assert r.acks_for(400_000)? > 2 * usual
+    }
+}
+
+test "the timeout counts with the longer delay while a wish is under way, and with the one asked for after that" {
+    provide { bquic.native.Native } {
+        // The peer says 25 ms by itself. A round trip is 100.
+        for ask in [5u64, 80] {
+            let p = pair_up(TransportConfig {}, Line { delay: 50 * MS }, 1, "echo", "echo")?
+            defer p.part()
+            p.ends[0].config.ack_frequency = .Some(AckFrequency { max_delay_ms: ask })
+            while p.ends[0].rhythm.out is .None { let _ = p.step()? }
+            assert p.ends[0].rhythm.out == .Some(ask * MS) && p.ends[0].peer_delay() == std.num.max(ask, 25) * MS
+            assert p.wait(1_000) == .None
+            assert p.ends[0].rhythm.out == .None && p.ends[0].peer_delay() == ask * MS
+            assert p.ends[1].rhythm.heard is .Some(a) && a.delay == ask * MS
+        }
+        // No longer than a round trip, or 25 ms, and no shorter than the peer can.
+        let p = wishing(.Some(AckFrequency { max_delay_ms: 9_000 }), 50)?
+        defer p.part()
+        assert p.ends[0].peer_delay() >= 95 * MS && p.ends[0].peer_delay() < 130 * MS
+        let q = wishing(.Some(AckFrequency { max_delay_ms: 9_000 }), 1)?
+        defer q.part()
+        assert q.ends[0].peer_delay() == 25 * MS
+    }
+}
+
+test "a wish that gets lost is asked for again, with a higher number" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.ends[0].config.ack_frequency = .Some(AckFrequency { threshold: 30, max_delay_ms: 10 })
+        while p.ends[0].rhythm.out is .None { let _ = p.step()? }
+        assert p.flush()
+        p.ways[1].clear()
+        assert p.wait(4_000) == .None
+        assert p.ends[0].rhythm.settled && p.ends[0].rhythm.next >= 2 && p.ends[0].peer_delay() == 10 * MS
+        assert p.ends[1].rhythm.heard is .Some(a) && a.seq == p.ends[0].rhythm.next - 1 && a.most == 30
+    }
+}
+
+test "a delay that we did not offer is a protocol violation, and an old wish is nothing" {
+    provide { bquic.native.Native } {
+        for delay in [0u64, LEAST_ACK_DELAY - 1, 16_384_000, (1u64 << 62) - 1] {
+            let p = wishing(.None, 5)?
+            defer p.part()
+            assert p.told(.AckFrequency { seq: 0, most: 1, delay, reorder: 1 })? == .Some(0x0a)
+        }
+        let p = wishing(.None, 5)?
+        defer p.part()
+        assert p.told(.AckFrequency { seq: 4, most: 50, delay: LEAST_ACK_DELAY, reorder: 1 })? == .None
+        for seq in [4u64, 3, 0] {
+            assert p.told(.AckFrequency { seq, most: 9, delay: 20_000, reorder: 1 })? == .None
+            assert p.ends[1].rhythm.heard is .Some(a) && a.most == 50 && a.delay == MS
+        }
+        assert p.told(.AckFrequency { seq: 5, most: (1u64 << 62) - 1, delay: 16_383_999, reorder: (1u64 << 62) - 1 })? == .None
+        assert p.ends[1].rhythm.heard is .Some(b) && b.seq == 5
+    }
+}
+
+test "what a timeout and the length search send is answered at once" {
+    provide { bquic.native.Native } {
+        let p = wishing(.None, 5)?
+        defer p.part()
+        // The search is over.
+        let searched = p.ends[0].stats().frames_sent.immediate_ack
+        assert searched > 0 && p.ends[1].stats().frames_recv.immediate_ack == searched
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, "a word", true)?
+        assert p.flush()
+        p.ways[1].clear()
+        assert p.wait(500) == .None
+        assert p.ends[0].stats().frames_sent.immediate_ack > searched
+        assert p.told(.ImmediateAck)? == .None && p.ends[1].ways[0].nums.got.ack_at() <= p.now
+    }
+}

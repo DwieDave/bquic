@@ -61,6 +61,11 @@ pub enum Frame {
     PathsBlocked { max: u32 },
     PathCidsBlocked { path: u32, next_seq: u64 },
 
+    // draft-ietf-quic-ack-frequency. An ACK is wanted after more than `most` packets, after `delay` microseconds, and when a gap
+    // is `reorder` wide.
+    AckFrequency { seq: u64, most: u64, delay: u64, reorder: u64 },
+    ImmediateAck,
+
     // draft-seemann-quic-address-discovery.
     ObservedAddress { seq: u64, addr: std.sys.SocketAddr },
 
@@ -71,6 +76,7 @@ pub enum Frame {
 }
 
 // The types that are not in RFC 9000 or 9221, as iroh 1.7.0 puts them on the wire.
+priv const ACK_FREQUENCY: u64 = 0xaf
 priv const PATH_ACK: u64 = 0x3e
 priv const PATH_ACK_ECN: u64 = 0x3f
 priv const PATH_ABANDON: u64 = 0x3e75
@@ -172,6 +178,8 @@ priv fn read_frame(src: [u8], mut at: u64) -> Frame fails { Error } {
             .CloseByApp { code, at: skip(src, mut at, len)?, len }
         },
         0x1e => .HandshakeDone,
+        0x1f => .ImmediateAck,
+        ACK_FREQUENCY => .AckFrequency { seq: take_varint(src, mut at)?, most: take_varint(src, mut at)?, delay: take_varint(src, mut at)?, reorder: take_varint(src, mut at)? },
         0x30 => {
             let len = src.len() - at
             .Datagram { at: skip(src, mut at, len)?, len }
@@ -423,6 +431,8 @@ pub fn put_frame(mut out: std.bytes.Bytes, f: Frame) {
             out.push_u64_be(data)
         },
         .HandshakeDone => out.push_byte(0x1e),
+        .ImmediateAck => out.push_byte(0x1f),
+        .AckFrequency { seq, most, delay, reorder } => put_numbers(mut out, ACK_FREQUENCY, [seq, most, delay, reorder]),
         .PathAbandon { path, code } => put_numbers(mut out, PATH_ABANDON, [path.to_u64(), code]),
         .PathStatusBackup { path, seq } => put_numbers(mut out, PATH_STATUS_BACKUP, [path.to_u64(), seq]),
         .PathStatusAvailable { path, seq } => put_numbers(mut out, PATH_STATUS_AVAILABLE, [path.to_u64(), seq]),
@@ -481,7 +491,7 @@ pub fn Frame.allowed_in(f: Frame, kind: PacketKind) -> bool {
             _ => false,
         },
         .ZeroRtt => match f {
-            .Ack(_) | .Crypto { .. } | .NewToken { .. } | .PathResponse { .. } | .HandshakeDone => false,
+            .Ack(_) | .Crypto { .. } | .NewToken { .. } | .PathResponse { .. } | .HandshakeDone | .AckFrequency { .. } | .ImmediateAck => false,
             .PathAbandon { .. } | .PathStatusBackup { .. } | .PathStatusAvailable { .. } | .MaxPathId { .. } | .PathsBlocked { .. } | .PathCidsBlocked { .. } => false,
             .NewConnectionId { path, .. } => path is .None,
             .RetireConnectionId { path, .. } => path is .None,

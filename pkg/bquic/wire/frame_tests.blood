@@ -27,6 +27,8 @@ priv fn plain_frames() -> Vec<Frame> {
         .PathChallenge { data: 0x0123_4567_89ab_cdef },
         .PathResponse { data: std.u64.MAX },
         .HandshakeDone,
+        .ImmediateAck,
+        .AckFrequency { seq: 3, most: 10, delay: 25_000, reorder: 2 },
         .PathAbandon { path: 2, code: 0x3e76 },
         .PathStatusBackup { path: 2, seq: 1 },
         .PathStatusAvailable { path: 2, seq: 2 },
@@ -138,7 +140,7 @@ test "acknowledged ranges come back, as many as there is room for" {
 }
 
 test "frames that break a rule" {
-    let bad: [str; 17] = [
+    let bad: [str; 15] = [
         // ACK: a first range below 0, a gap below 0, a second range below 0.
         "0205000006",
         "02050001000400",
@@ -158,10 +160,8 @@ test "frames that break a rule" {
         // Path 2^32.
         "7e7ac000000100000000",
         "3ec00000010000000000000000",
-        // Types nobody knows, and two of the ack frequency draft, which we never offer.
+        // Types nobody knows.
         "21",
-        "1f",
-        "40af01020304",
         "ffffffffffffffff",
     ]
     for text in bad {

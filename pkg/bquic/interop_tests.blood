@@ -567,3 +567,41 @@ test "iroh lives with the settings that we choose, and keeps to a window that ch
         assert s.min_rtt_ns > 0 && s.min_rtt_ns < 50_000_000 && s.bytes_in_flight <= s.bytes_sent
     }
 }
+
+test "iroh acknowledges as often as we ask, and its searches ask us to answer at once" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        let acks: Vec<u64> = []
+        for wish in [Option<AckFrequency>.None, .Some(AckFrequency { threshold: 100, reorder: 0 })] {
+            let child = start(path, ["serve"])?
+            defer child.abort()
+            let (seen, id): (std.bytes.Bytes, [u8; 32]) = (std.bytes.Bytes.new(), [0; 32])
+            let _ = std.enc.hex_decode(said(mut child, mut seen, "id")?, mut id)?
+            let to = std.sys.SocketAddr.parse(said(mut child, mut seen, "addr")?)?
+            let fd = udp()?
+            defer close(move fd)
+            tune(fd)
+            let ctx = ClientTlsCtx.with_raw_key(raw_key(1, "interop/1"), id)?
+            defer ctx.close()
+            let c = Connection.client_with_tls(ctx, "", TransportConfig { ack_frequency: wish }, place(fd)?, to, std.sys.Clock.now())?
+            defer c.destroy()
+            let (b, back, ended, much) = (Burst.new(), std.bytes.Bytes.new(), false, std.bytes.Bytes.zeroed(300_000))
+            let until = std.sys.Clock.now() + 10_000_000_000
+            while !c.is_handshake_completed() && std.sys.Clock.now() < until { pump(mut c, fd, fd, mut b)? }
+            let stream = c.open_bidi_stream()?
+            let _ = c.stream_write(stream, much.view_of(), true)?
+            while !ended && std.sys.Clock.now() < until {
+                pump(mut c, fd, fd, mut b)?
+                while c.next_event() is .Some(e) { if e is .StreamReadable { .. } { ended = c.stream_read(stream, mut back, 1_000_000)?.fin || ended } }
+            }
+            assert ended && back.view_of() == much.view_of()
+            let s = c.stats()
+            assert c.takes_wishes() && s.frames_recv.immediate_ack > 0 && s.frames_sent.immediate_ack > 0
+            assert (s.frames_sent.ack_frequency > 0) == wish.is_some() && c.rhythm.settled == wish.is_some()
+            acks.push(s.frames_recv.acks)
+        }
+        assert 2 * acks[1] < acks[0]
+    }
+}

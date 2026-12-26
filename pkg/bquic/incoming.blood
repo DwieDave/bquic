@@ -387,6 +387,8 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.F
         .PathStatusBackup { path, seq } => c.on_status(path, true, seq)?,
         .PathStatusAvailable { path, seq } => c.on_status(path, false, seq)?,
         .MaxPathId { max } => c.on_max_path(max)?,
+        .AckFrequency { seq, most, delay, reorder } => c.on_ack_frequency(seq, most, delay, reorder, now)?,
+        .ImmediateAck => c.ways[w].nums.got.hurry(now),
         .AddAddress { seq, addr } => c.on_add_address(seq, addr)?,
         .RemoveAddress { seq } => c.on_remove_address(seq)?,
         .ReachOut { round, addr } => c.on_reach_out(round, addr, now)?,
@@ -480,6 +482,7 @@ priv fn Connection.take_ack(mut c: Connection, l: u64, ack: bquic.wire.AckFrame,
     c.digest(w, now)
     let s = c.ways[w].net.stats()
     c.ways[w].nums.got.round_trip(s.smoothed_rtt)
+    c.ask_for_acks()
     // Twice what may be under way, so that as much again is there when that is acknowledged.
     if c.config.max_stream_window > c.streams.room { c.streams.room = std.num.clamp(2 * s.window, c.streams.room, c.config.max_stream_window) }
 }
@@ -523,6 +526,7 @@ priv fn Connection.on_acked(mut c: Connection, l: u64, item: Item) {
         .Crypto { at, len } => c.crypto[l].out.on_acked(at, len, false),
         .Ack { path, up_to } => if l != APP { c.early[l].got.forget(up_to) } else if c.at_path(path) is .Some(i) { c.ways[i].nums.got.forget(up_to) },
         .Token { at } => c.given[at] = std.bytes.Bytes.new(),
+        .AckFrequency { delay, .. } => c.wish_arrived(delay),
         _ => {},
     }
 }
@@ -533,6 +537,7 @@ fn Connection.on_lost(mut c: Connection, l: u64, item: Item) {
         .Crypto { at, len } => c.crypto[l].out.on_lost(at, len, false),
         .NewId { .. } | .RetireId { .. } | .HandshakeDone | .Token { .. } | .Abandon { .. } | .Status { .. } | .MaxPathId | .PathsBlocked { .. } | .PathIdsBlocked { .. } | .Address { .. } | .NoAddress { .. } | .ReachOut { .. } => c.owe(item),
         .Observed { path } => if c.at_path(path) is .Some(w) { c.ways[w].tell = c.tells() },
+        .AckFrequency { delay, .. } => c.wish_lost(delay),
         .Ack { .. } | .Ping => {},
     }
 }
