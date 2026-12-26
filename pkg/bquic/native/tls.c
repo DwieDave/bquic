@@ -385,11 +385,12 @@ static void use_ticket(struct tls *t, const uint8_t *bind, const uint8_t *ticket
     SSL_SESSION *session = d2i_SSL_SESSION(NULL, &at, (long)(len - 32));
     unsigned bound = 0;
     const uint8_t *to = session ? SSL_SESSION_get0_id_context(session, &bound) : NULL;
-    time_t age = session ? time(NULL) - SSL_SESSION_get_time_ex(session) : 0;
+    /* On Linux time() is up to some milliseconds behind the clock that OpenSSL asks, so a fresh ticket can come from the next second. */
+    time_t age = session ? time(NULL) + 1 - SSL_SESSION_get_time_ex(session) : 0;
     void *theirs = NULL;
     size_t theirs_len = 0;
     if (session && at == ticket + len && bound == 32 && CRYPTO_memcmp(to, bind, 32) == 0 && SSL_SESSION_is_resumable(session) &&
-        age >= 0 && (unsigned long)age < SSL_SESSION_get_ticket_lifetime_hint(session) && SSL_set_session(t->ssl, session) == 1 &&
+        age >= 0 && (unsigned long)age <= SSL_SESSION_get_ticket_lifetime_hint(session) && SSL_set_session(t->ssl, session) == 1 &&
         SSL_SESSION_get0_ticket_appdata(session, &theirs, &theirs_len) == 1 && theirs_len &&
         SSL_set_quic_tls_early_data_enabled(t->ssl, 1) == 1) {
         uint8_t *out = record(t, REMEMBERED, 0, theirs_len);
