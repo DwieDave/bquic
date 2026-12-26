@@ -52,7 +52,7 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 | What | By |
 |---|---|
 | Packets are those of the standard | the examples of RFC 9001, appendix A, to the byte, and those of RFC 9000 for its numbers |
-| Bytes from the network fail and never trap | generated input for headers, frames, transport parameters and acknowledgements. `blood test` runs eight cases of each. Also whole connections that get nonsense, on several paths and in 0-RTT |
+| Bytes from the network fail and never trap | generated input for headers, frames, transport parameters and acknowledgements. `blood test` runs eight cases of each. Also whole connections that get nonsense, on several paths and in 0-RTT; and damaged handshakes, tickets, certificates and TLS streams, which OpenSSL reads |
 | Streams, datagrams, Retry, key updates and several paths work, over lines that lose, repeat and mix up packets | two connections in one test program, on a line and a clock that are made up |
 | Loss detection, BBR and CUBIC | a simulated line with a delay, a speed, a queue and losses. Also two connections on one line, and a path that becomes longer |
 | Address discovery and NAT traversal | two connections in one test program again, behind simulated routers, with no loss and with 20 %. Both with iroh too, see the next row |
@@ -68,7 +68,7 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 - **Real networks:** every packet so far stayed on one machine. No real router and no real relay was in between.
 - **Other peers:** it has met iroh 1.7.0, ngtcp2 (`tools/interop`) and itself, no other QUIC implementation.
 - **Congestion marks** (ECN): `bquic.recovery` has the rules, tested by themselves, between two sockets on one machine each packet kept its mark, and iroh counted ours rightly. No router has set one.
-- **The C** has not been run under sanitizers, and **the script** that builds OpenSSL has run in this repository's form on Linux on arm64 only. The libraries in the repository are blood-iroh's, to the byte.
+- **The C** was run under the address and the undefined behaviour sanitizer with all these tests (`blood test --asan pkg/bquic`, `--ubsan`), on macOS only: what it does on Linux alone was not. The OpenSSL in it was not built for them, so only what bquic's own C does is watched in full. **The script** that builds OpenSSL has run in this repository's form on Linux on arm64 only. The libraries in the repository are blood-iroh's, to the byte.
 
 ## Licence
 
