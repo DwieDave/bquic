@@ -1,5 +1,6 @@
 /// What noq 1.7.0 found with random steps on two connections (`noq-proto/src/tests/proptests.rs`), asked of bquic: each sequence that once
-/// broke noq, and then random ones of our own. Written anew from what each sequence is.
+/// broke noq, and then random ones of our own. The 20 sequences and the kinds of steps are noq's, retold step by step: Copyright (c) 2018-2025
+/// The quinn Developers, Copyright (c) 2025 N0, Inc., MIT, see LICENSE.noq. How they are run is written anew.
 namespace bquic
 
 /// What may happen. `by`: 0 is the client, 1 the server. `to`: which of the peer's addresses. `nth`: of the paths that are open.

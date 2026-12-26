@@ -1,6 +1,6 @@
 /// QUIC's bytes: frames, packet headers, packet protection.
 Package {
     name: "bquic.wire"
-    version: "0.1.0"
+    version: "0.1.1"
     deps: [Dep { name: "bquic.native", caps: [], allow_ffi: true }]
 }
