@@ -52,6 +52,14 @@ test "a burst arrives as it was sent" {
         defer close(move from)
         defer close(move to)
         let sizes = [1_200u64, 1_200, 300, 1_200, 1_300, JUMBO, SLOT + 1]
+        let many = Burst.new()
+        for _ in 0..BURST + 1 { send_one(from, "x", place(from)?, place(to)?) }
+        // Even on one machine a packet may come a moment after it was sent.
+        std.sys.Clock.sleep(std.time.millis(20))
+        many.receive(to)?
+        assert many.is_full()
+        many.receive(to)?
+        assert many.len() == 1 && !many.is_full()
         // macOS lets a socket send no more than 9,216 bytes otherwise.
         tune(from)
         packets(sizes, place(to)?).send(from, 0, 7)

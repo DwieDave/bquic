@@ -83,6 +83,10 @@ fn Burst.turn(mut b: Burst, goes_out: bool) {
 
 pub fn Burst.len(b: Burst) -> u64 { b.len }
 
+/// Whether `receive` took all that `b` has room for, so that there may be more. Ask this and not for `len`: how many packets
+/// there is room for is not the same on every system.
+pub fn Burst.is_full(b: Burst) -> bool { b.len >= BURST }
+
 pub fn Burst.packet(b: Burst, i: u64) -> [u8] from { b } { b.bytes.view_of()[b.starts[i]..b.starts[i] + b.sizes[i].to_u64()] }
 
 /// Where packet `i` comes from or goes to.

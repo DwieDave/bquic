@@ -153,10 +153,10 @@ priv fn Server.take_in(mut s: Server) -> bool needs { bquic.native.Native, std.s
             let now = std.sys.Clock.now()
             for i in 0..got.len() { if got.addr(i) is .Some(from) { s.take_packet(got.packet(i), got.ecn(i), got.local(i, s.port.here), from, now) } }
         }
-        let n = got.len()
+        let (n, full) = (got.len(), got.is_full())
         s.port.got = move got
         r?
-        if n < bquic.BURST { return round > 0 || n > 0 }
+        if !full { return round > 0 || n > 0 }
     }
     true
 }

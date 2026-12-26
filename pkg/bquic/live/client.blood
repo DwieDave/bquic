@@ -179,7 +179,7 @@ priv fn Client.take_in(mut c: Client) -> bool needs { bquic.native.Native, std.s
                 fail e
             }
         }
-        if c.port.got.len() < bquic.BURST { return round > 0 || c.port.got.len() > 0 }
+        if !c.port.got.is_full() { return round > 0 || c.port.got.len() > 0 }
     }
     true
 }
