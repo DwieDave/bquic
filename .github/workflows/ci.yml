@@ -177,7 +177,7 @@ jobs:
         env:
           # With this set, the tests against iroh fail when the program is not there. Without it they would pass untested.
           IROH_INTEROP: ${{ runner.temp }}/peer/pkg/iroh/interop/target/release/iroh-interop
-      # note: "refused=5" are the generated tests of bquic.wire, which run in Blood's VM only; they make both runs end with an error.
+      # note: "refused=6" are the generated tests of bquic.wire, which run in Blood's VM only; they make both runs end with an error.
       - name: The C under sanitizers
         if: ${{ !cancelled() }}
         env:
@@ -185,7 +185,7 @@ jobs:
         run: |
           for s in asan ubsan; do
             blood test --$s pkg/bquic pkg/bquic/live pkg/bquic/from_quic 2>&1 | tee "$RUNNER_TEMP/$s.log" || true
-            grep -q ' failed=0 skipped=0 refused=5' "$RUNNER_TEMP/$s.log"
+            grep -q ' failed=0 skipped=0 refused=6' "$RUNNER_TEMP/$s.log"
           done
       - run: blood lint
         if: ${{ !cancelled() }}
