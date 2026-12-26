@@ -186,6 +186,12 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
         c.rest(w, now)
     }
 
+    // Whether the peer is at its new address does not wait for the window: what fills that may be lost, and nothing else would tell.
+    if asking {
+        may.small = true
+        c.ways[w].full = false
+    }
+
     // First the frames of all levels, then the packets: only then is it known which one has to be padded.
     let used: u64 = 0
     for l in 0..2u64 {

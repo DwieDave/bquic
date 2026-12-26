@@ -76,14 +76,36 @@ test "a server goes back to the client's address when nobody answers at the new 
 /// was quicker with a copy of it, or, if it `moved`, because that is the client's address from now on. How long the output then takes, in ms.
 /// `junk`: packets that nobody can read come from there too, with the right id and so often. `looks`: so often the server is asked
 /// for packets, whatever it says is due. `lost`: so many of the server's first packets there are lost.
-fn printed_after(moved: bool, paths: u64, junk: u64 = NEVER, looks: u64 = NEVER, lost: u64 = 0) -> Option<u64> needs { bquic.native.Native } fails { Error } {
+/// `gap`: the server's window has only about so many bytes left by then, and what fills it is lost.
+priv fn printed_after(moved: bool, paths: u64, junk: u64 = NEVER, looks: u64 = NEVER, lost: u64 = 0, gap: u64 = NEVER) -> Option<u64> needs { bquic.native.Native } fails { Error } {
     let p = at_rest(TransportConfig { max_paths: paths })?
     defer p.part()
     let (out, got, home) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), if moved { end_at(5) } else { end_at(0) })
+    if gap != NEVER {
+        // A larger window first.
+        let early = p.ends[1].open_uni_stream()?
+        let _ = p.ends[1].stream_write(early, std.bytes.Bytes.zeroed(60_000).view_of(), true)?
+        if p.wait(2_000) is .Some(e) { fail e }
+        assert p.ends[0].stream_read(early, mut got, 1_000_000)?.fin
+        got.clear()
+        // What the client has to say about that is said.
+        if p.wait(2_000) is .Some(e) { fail e }
+    }
     let id = p.ends[1].open_uni_stream()?
     let _ = p.ends[1].stream_write(id, "a line", false)?
     while p.ends[1].write_packet(mut out, p.now)? > 0 {
         p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        out.clear()
+    }
+    if gap != NEVER {
+        for _ in 0..2_000u64 {
+            let s = p.ends[1].ways[0].net.stats()
+            let left = std.u64.saturating_sub(s.window, s.in_flight)
+            if left < gap + 60 { break }
+            let _ = p.ends[1].stream_write(id, std.bytes.Bytes.zeroed(std.num.min(left - gap - 40, 900)).view_of(), false)?
+            out.clear()
+            while p.ends[1].write_packet(mut out, p.now)? == 0 && p.ends[1].ways[0].pace_at != NEVER { p.now = std.num.max(p.now, p.ends[1].ways[0].pace_at) }
+        }
         out.clear()
     }
     p.now += 30 * MS
@@ -95,7 +117,7 @@ fn printed_after(moved: bool, paths: u64, junk: u64 = NEVER, looks: u64 = NEVER,
     broken.push_bytes(out.view_of()[0..out.len() - 1])
     let junk_at = if junk == NEVER { NEVER } else { p.now + junk }
     let _ = p.ends[1].stream_write(id, std.bytes.Bytes.zeroed(20_000).view_of(), true)?
-    let (start, left) = (p.now, lost)
+    let (start, left, idle) = (p.now, lost, 0u64)
     while p.now < start + 25_000 * MS {
         for i in 0..2u64 {
             loop {
@@ -114,6 +136,9 @@ fn printed_after(moved: bool, paths: u64, junk: u64 = NEVER, looks: u64 = NEVER,
             at = std.num.min(at, p.ends[i].next_expiry_ns() ?? std.u64.MAX)
             for f in p.ways[i] { at = std.num.min(at, f.at) }
         }
+        // What is due is done, and does not stay due.
+        idle = if at > p.now { 0 } else { idle + 1 }
+        assert idle < 100
         p.now = std.num.max(p.now, std.num.min(at, std.u64.saturating_add(p.now, looks)))
         if p.now >= junk_at {
             p.ends[1].read_packet(broken.view_of(), end_at(1), end_at(5), p.now)?
@@ -190,4 +215,14 @@ test "a server that hears the client from its true address again is stuck no mor
 
 test "a server asks a second time at the new address when the first question is lost, however little came from there" {
     provide { bquic.native.Native } { for paths in [0u64, 8] { assert (printed_after(true, paths, NEVER, NEVER, 1)? ?? 99_999) < 1_000 } }
+}
+
+test "a server asks at the new address though its window is full" {
+    provide { bquic.native.Native } {
+        for paths in [0u64, 8] {
+            for lost in [0u64, 1] {
+                for i in 0..15u64 { assert (printed_after(true, paths, NEVER, NEVER, lost, i * 20)? ?? 99_999) < 2_000 }
+            }
+        }
+    }
 }
