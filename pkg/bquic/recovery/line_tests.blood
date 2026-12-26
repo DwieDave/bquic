@@ -219,8 +219,8 @@ test "20 Mbit/s and 40 ms: BBR hardly fills the queue, long or short, and still 
     for queue in [1_250_000u64, 250_000] {
         let o = all(Trial { delay: 20 * MS, rate: 2_500_000, queue })?
         assert o.slowest_us < 100_000 && o.median_us < 42_000 && o.queued_us < 55_000
-        // A ProbeRTT every 10 s takes 1 % of it, as in the draft: what else is on a full line needs that.
-        assert o.late_bytes > 2_350_000 && o.dropped == 0
+        // With the draft's ProbeRTT every 10 s and its margin this is 2.36.
+        assert o.late_bytes > 2_400_000 && o.dropped == 0
     }
 }
 
@@ -343,6 +343,9 @@ test "a CUBIC that comes to a line with a BBR on it is not starved" {
     // The start at which it was, 98 to 1, while one short round trip was enough to leave out ProbeRTT.
     let one = share([.Bbr, .Cubic], 20 * MS, 12_500_000, 2_500_000, 937 * MS, 80)?
     assert one[1] >= 25
+    // At 20 Mbit/s, where four packets may wait on what counts as an empty line.
+    let slow = share([.Bbr, .Cubic], 20 * MS, 2_500_000, 1_250_000, 937 * MS, 80)?
+    assert slow[1] >= 6
 }
 
 test "a line shared by two BBRs: the later one gets its part, and the queue stays a part of the round trip" {
