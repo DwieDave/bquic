@@ -39,7 +39,7 @@ A `Connection` has no socket and no clock: you move the packets. `bquic.live` (`
 
 What was measured of its speed, and what was not, is in [`docs/status.md`](docs/status.md#not-verified).
 
-More: [what is proved and what is not](docs/status.md), [building and testing](docs/building.md), [names and shapes](pkg/bquic/CONTRACT.md).
+More: [what changed](docs/changes.md), [what is proved and what is not](docs/status.md), [building and testing](docs/building.md), [names and shapes](pkg/bquic/CONTRACT.md).
 
 ## Licence
 
