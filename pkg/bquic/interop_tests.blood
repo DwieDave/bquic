@@ -412,12 +412,13 @@ test "from a relay we find the direct path to iroh" {
 
 struct Held { at: u64, to: std.sys.SocketAddr, bytes: std.bytes.Bytes }
 
-/// `pump`, with what goes out of `fd` 20 ms late.
+/// `pump`, with what goes out of `fd` 300 ms late: more than a busy machine adds to the other way, or iroh takes that for the slower
+/// one and closes it.
 fn pump_late(mut c: Connection, fd: std.os.Fd, other: std.os.Fd, mut b: Burst, mut held: std.VecDeque<Held>) needs { bquic.native.Native, std.sys.Clock, std.sys.Net } fails { Error, std.sys.IoError } {
     let out = std.bytes.Bytes.new()
     while c.write_packet(mut out, std.sys.Clock.now())? > 0 {
         let (from, to) = c.addressed()
-        if from == place(fd)? { held.push_back(Held { at: std.sys.Clock.now() + 20_000_000, to, bytes: out.clone() }) } else { let _ = std.sys.Net.send_to(other, to, out.view_of())? }
+        if from == place(fd)? { held.push_back(Held { at: std.sys.Clock.now() + 300_000_000, to, bytes: out.clone() }) } else { let _ = std.sys.Net.send_to(other, to, out.view_of())? }
         out.clear()
     }
     loop {
