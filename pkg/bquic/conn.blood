@@ -292,7 +292,7 @@ priv fn params_of(c: TransportConfig, scid: bquic.wire.ConnectionId) -> bquic.wi
         initial_max_stream_data_uni: c.initial_max_stream_data_uni
         initial_max_streams_bidi: c.initial_max_streams_bidi
         initial_max_streams_uni: c.initial_max_streams_uni
-        max_udp_payload_size: SLOT
+        max_udp_payload_size: std.num.min(c.max_udp_payload_size, SLOT)
         max_ack_delay: ACK_DELAY
         disable_active_migration: !c.allow_migration
         active_connection_id_limit: CIDS
@@ -391,11 +391,13 @@ priv fn serve(
     c
 }
 
-/// Begins the server's side of a connection for a client's first packet, which goes to `read_packet` next.
+/// Begins the server's side of a connection with a client's first packet and reads it. Fails when nobody can have meant it
+/// for us. A client that we refuse for what it says in it gets a connection that is closing: it has to be told.
+/// Do not give the packet to `read_packet` again: it would count twice for what may go to an address nobody has proven yet.
 pub fn Connection.server_with_tls(
     tls: ServerTlsCtx, initial_pkt: [u8], transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
-    serve(tls, first_packet(initial_pkt)?, .None, transport, local_addr, remote_addr, now_ns)?
+    Connection.server_marked(tls, .None, initial_pkt, .NotEct, transport, local_addr, remote_addr, now_ns)?
 }
 
 /// The same for a packet that answers a Retry made with `secret`. Fails unless its token was given to `remote_addr` less
@@ -403,10 +405,25 @@ pub fn Connection.server_with_tls(
 pub fn Connection.server_after_retry(
     secret: [u8; 32], tls: ServerTlsCtx, initial_pkt: [u8], transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
+    Connection.server_marked(tls, .Some(secret), initial_pkt, .NotEct, transport, local_addr, remote_addr, now_ns)?
+}
+
+/// Either of them, with the ECN mark that the packet came with, as `Burst.ecn` gives it. Whoever uses `read_marked` needs it
+/// here too: a client that misses one of its marks sends no more. `secret`: the packet has to answer a Retry made with it.
+pub fn Connection.server_marked(
+    tls: ServerTlsCtx, secret: Option<[u8; 32]>, initial_pkt: [u8], ecn: bquic.recovery.Ecn, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
+) -> Connection needs { bquic.native.Native } fails { Error } {
     let h = first_packet(initial_pkt)?
-    let original = original_of(secret, initial_pkt[h.token_at..h.token_at + h.token_len], remote_addr, now_ns)
-    if original is .None { fail .ProtocolError { detail: "not a token of ours" } }
-    serve(tls, h, original, transport, local_addr, remote_addr, now_ns)?
+    let original: Option<bquic.wire.ConnectionId> = if secret is .Some(s) { original_of(s, initial_pkt[h.token_at..h.token_at + h.token_len], remote_addr, now_ns) } else { .None }
+    if secret is .Some(_) && original is .None { fail .ProtocolError { detail: "not a token of ours" } }
+    let c = serve(tls, h, original, transport, local_addr, remote_addr, now_ns)?
+    // An error says that the client broke the rules: then the connection closes, and has to say so.
+    let read = try c.read_marked(initial_pkt, ecn, local_addr, remote_addr, now_ns)
+    if read.is_ok() && c.pkt_recv == 0 {
+        c.destroy()
+        fail .ProtocolError { detail: "not a client's first packet" }
+    }
+    c
 }
 
 pub fn Connection.destroy(move c: Connection) needs { bquic.native.Native } {
@@ -686,12 +703,17 @@ pub fn Connection.next_ticket(mut c: Connection) -> Option<std.bytes.Bytes> { c.
 
 pub fn Connection.is_closing(c: Connection) -> bool { c.life == .Closing }
 pub fn Connection.is_draining(c: Connection) -> bool { c.life == .Draining }
-pub fn Connection.is_closed(c: Connection) -> bool { c.life == .Closed }
+/// It is over: closing, draining, or already forgotten. Only when it is neither of the first two nothing more is sent or
+/// awaited, and it can be destroyed without the peer missing its last word.
+pub fn Connection.is_closed(c: Connection) -> bool { c.life != .Open }
 
 /// Why the peer ended the connection.
 pub fn Connection.close_info(c: Connection) -> Option<CloseInfo> { c.ended.clone() }
 
 pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done { c.tls.alpn() } else { .None } }
+
+/// The TLS name of the key exchange both agreed on, such as `X25519MLKEM768`.
+pub fn Connection.negotiated_group(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done { c.tls.group() } else { .None } }
 
 /// The Ed25519 key that the peer has proven to hold.
 pub fn Connection.peer_raw_key(c: Connection) -> Option<[u8; 32]> needs { bquic.native.Native } { if c.tls_done { c.tls.peer_key() } else { .None } }

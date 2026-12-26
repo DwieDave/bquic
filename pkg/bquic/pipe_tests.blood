@@ -138,7 +138,6 @@ fn connected(name: str, k: Case) -> bool needs { bquic.native.Native } fails { E
     let _ = c.write_packet(mut out, now)?
     let s = Connection.server_with_tls(theirs, out.view_of(), TransportConfig {}, end_at(1), end_at(0), now)?
     defer s.destroy()
-    let _ = try s.read_packet(out.view_of(), end_at(1), end_at(0), now)
     for _ in 0..200u64 {
         now += 1 * MS
         out.clear()

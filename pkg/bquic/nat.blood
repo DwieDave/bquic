@@ -148,6 +148,9 @@ fn Connection.on_observed(mut c: Connection, w: u64, seq: u64, addr: std.sys.Soc
     c.streams.events.push_back(.ObservedAddress { path: c.ways[w].id, addr })
 }
 
+/// Where the peer sees us, by its last word on the path in use. Only with `take_observed`, and it is only what the peer says.
+pub fn Connection.seen_at(c: Connection) -> Option<std.sys.SocketAddr> { c.ways[c.chief()].seen_as }
+
 /// Whether we tell the peer where we see it.
 fn Connection.tells(c: Connection) -> bool { c.config.send_observed && c.peer.address_role is .Some(.Receives | .Both) }
 
