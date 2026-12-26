@@ -580,7 +580,8 @@ pub fn Connection.network_changed(mut c: Connection, lost: [u32], now_ns: u64) n
             continue
         }
         c.leave(w, POOR, c.clock)
-        if !all { let _ = try c.open_path(local, remote, backup, c.clock) }
+        // If the peer allows no other yet, the application has `PathClosed` to go by.
+        if !all { let _ = c.open_path(local, remote, backup, c.clock) ?? 0 }
     }
 }
 
