@@ -1,0 +1,255 @@
+/// What noq 1.7.0 asks of the handshake, of 0-RTT and of addresses (`noq-proto/src/tests/mod.rs`), asked of bquic. Written anew from
+/// what each test is for.
+namespace bquic
+
+/// noq: high_latency_handshake.
+test "over a line of 200 ms both ends come to rest with nothing under way and ECN in use" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line { delay: 200 * MS, marks: true, ..Line {} }, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        assert p.now < 1_000 * MS
+        assert p.wait(10_000) == .None
+        for i in 0..2u64 {
+            assert p.ends[i].stats().bytes_in_flight == 0 && p.ends[i].stats().pkt_lost == 0
+            assert p.ends[i].ways[0].net.ecn() != .NotEct
+        }
+    }
+}
+
+/// noq: large_initial.
+test "a first message of many packets, for a thousand protocols, is understood" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "p999")?
+        defer p.part()
+        let names: Vec<str> = []
+        for i in 100..1_000u64 { names.push("p$i") }
+        let client = ClientTlsCtx.with_raw_key(RawKeyConfig { seed: [1; 32], alpn: names }, std.crypto.ed25519_public([2; 32]))?
+        defer client.close()
+        let c = Connection.client_with_tls(client, "", p.config, end_at(0), end_at(1), p.now)?
+        std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+        p.ends.push_linear(move c)
+        assert p.flush() && p.ways[1].len() >= 4
+        p.shake_hands()?
+        assert p.ends[0].negotiated_alpn() == .Some("p999") && p.ends[1].negotiated_alpn() == .Some("p999")
+    }
+}
+
+/// noq: handshake_anti_deadlock_probe.
+test "a client that has nothing to say goes on asking while the server may not send" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        while p.ends.len_linear() < 2 { let _ = p.step()? }
+        // As if the server had more to say than three times what came.
+        p.ends[1].ways[0].came = 450
+        let (out, went) = (std.bytes.Bytes.new(), 0u64)
+        loop {
+            out.clear()
+            let n = p.ends[1].write_packet(mut out, p.now)?
+            if n == 0 { break }
+            went += n
+            p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        }
+        assert went > 0 && went <= 1_350 && !p.ends[0].is_handshake_completed()
+        // What the client answers gets lost.
+        let _ = p.flush()
+        p.ways[1].clear()
+        p.shake_hands()?
+    }
+}
+
+/// noq: coalesced_datagram_for_never_opened_path_is_ignored, stale_coalesced_datagram_after_path_discard_is_ignored.
+test "a datagram of the handshake that comes again changes nothing, for another path or for one that is over" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web(several())?
+        defer p.part()
+        while !p.ends[0].is_handshake_completed() {
+            p.go(mut t, 1)?
+            for f in p.air { if f.from == end_at(1) { t.held.push(Parcel { at: 0, from: f.from, to: f.to, bytes: f.bytes.clone() }) } }
+        }
+        let old = std.mem.replace(mut t.held, [])
+        assert !old.is_empty()
+        p.go(mut t, 500)?
+        for over in [false, true] {
+            // Once as it was, once for each other path that has ids.
+            for w in 0..p.ends[0].ways.len() {
+                if p.ends[0].ways[w].mine.is_empty() { continue }
+                let id = p.ends[0].ways[w].mine[0].cid.to_bytes()
+                for f in old {
+                    let again = f.bytes.clone()
+                    p.ends[0].read_packet(again.view_of(), end_at(0), end_at(1), p.now)?
+                    for k in 0..id.len() { again.set(6 + k, id.byte(k)) }
+                    p.ends[0].read_packet(again.view_of(), end_at(0), end_at(1), p.now)?
+                }
+            }
+            assert !p.ends[0].is_closed() && p.reaches(mut t, 0, 200)?
+            if over { break }
+            assert p.ends[0].open_path(end_at(2), end_at(1), false, p.now)? == 1
+            p.go(mut t, 200)?
+            p.ends[0].close_path(0, 0, p.now)?
+            p.go(mut t, 1_000)?
+            assert p.ends[0].paths().len() == 1 && p.ends[0].paths()[0].id == 1
+        }
+    }
+}
+
+/// noq: key_update_reordered.
+test "a packet with the old keys that new ones have overtaken is read, and none counts as lost" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        let (id, old, new, got) = (p.ends[0].open_bidi_stream()?, std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let lost = p.ends[0].stats().pkt_lost + p.ends[1].stats().pkt_lost
+        let _ = p.ends[0].stream_write(id, "1", false)?
+        assert p.ends[0].write_packet(mut old, p.now)? > 0
+        p.ends[0].initiate_key_update(p.now)?
+        let _ = p.ends[0].stream_write(id, "two", false)?
+        assert p.ends[0].write_packet(mut new, p.now)? > 0
+        for packet in [new, old] { p.ends[1].read_packet(packet.view_of(), end_at(1), end_at(0), p.now)? }
+        assert p.ends[1].stream_read(id, mut got, 100)?.bytes_read == 4 && got.view_of() == b"1two"
+        assert p.wait(500) == .None
+        assert p.ends[0].stats().pkt_lost + p.ends[1].stats().pkt_lost == lost
+    }
+}
+
+/// noq: cid_retirement.
+test "ids that the peer takes back are not used any more, one or all of them" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(TransportConfig {}, mut t)?
+        defer p.part()
+        for all in [false, true] {
+            let me = new_mine(.None, p.ends[1].ways[0].mine_next)
+            let to = if all { me.seq } else { 1 }
+            p.ends[1].ways[0].mine.push(me)
+            p.ends[1].ways[0].mine_next += 1
+            p.slip(1, 0, [.NewConnectionId { path: .None, seq: me.seq, retire_prior_to: to, cid: me.cid, reset_token: me.token }])?
+            assert p.ends[0].ways[0].theirs[0].seq == to
+            assert p.reaches(mut t, 0, 200)? && p.reaches(mut t, 1, 200)?
+            assert t.count(0) { f => f is .RetireConnectionId { .. } } == to
+            // The server gave as many new ones, and knows the old ones no longer.
+            assert p.ends[1].ways[0].mine.len() == CIDS
+            for m in p.ends[1].ways[0].mine { assert m.seq >= to }
+        }
+    }
+}
+
+/// noq: regression_path_validation_stale_local_after_passive_migration.
+test "a question that was out when the client's address changed does not go on for ever" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(TransportConfig {}, mut t)?
+        defer p.part()
+        p.ends[0].ways[0].ask_at = p.now
+        let _ = p.say(mut t)?
+        assert t.count(0) { f => f is .PathChallenge { .. } } == 1
+        // The answer gets lost.
+        while p.air.len() > 0 && p.air[0].from == end_at(0) { p.go(mut t, 1)? }
+        let _ = p.say(mut t)?
+        p.air.clear()
+        p.shown = .Some(end_at(8))
+        p.ends[0].owe(.Ping)
+        p.go(mut t, 5_000)?
+        assert p.line_of(1) == .Some(end_at(8))
+        let before = t.packets
+        p.go(mut t, 15_000)?
+        assert t.packets - before < 10 && !p.ends[0].is_closed() && p.reaches(mut t, 0, 200)?
+    }
+}
+
+/// noq: zero_rtt_retry_after_reset.
+test "a stream that was reset before a Retry is reset for the server too" {
+    provide { bquic.native.Native } {
+        let p = back_again(early_config(), Line {}, 1)?
+        defer p.part()
+        let (secret, first, more, answer): ([u8; 32], std.bytes.Bytes, std.bytes.Bytes, std.bytes.Bytes) = ([9; 32], std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(5_000).view_of(), true)?
+        p.ends[0].stream_reset(id, 42)?
+        assert p.ends[0].write_packet(mut first, p.now)? > 0
+        while p.ends[0].write_packet(mut more, p.now)? > 0 {}
+        assert write_retry(secret, first.view_of(), end_at(0), p.now, mut answer)? > 0
+        p.ends[0].read_packet(answer.view_of(), end_at(0), end_at(1), p.now)?
+        first.clear()
+        assert p.ends[0].write_packet(mut first, p.now)? > 0
+        let server = Connection.server_after_retry(secret, p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now)?
+        p.ends.push_linear(move server)
+        p.shake_hands()?
+        p.run(300)?
+        assert p.ends[0].early_taken() == .Some(true) && p.news(1).contains(.StreamReset { id, error_code: 42 })
+    }
+}
+
+/// noq: regression_initial_coalescing_large_cid.
+test "after a Retry and a silence every datagram that goes out again is as long as it may be, and the handshake ends" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let (secret, first, answer): ([u8; 32], std.bytes.Bytes, std.bytes.Bytes) = ([9; 32], std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        assert p.ends[0].write_packet(mut first, p.now)? > 0 && write_retry(secret, first.view_of(), end_at(0), p.now, mut answer)? > 0
+        p.ends[0].read_packet(answer.view_of(), end_at(0), end_at(1), p.now)?
+        first.clear()
+        assert p.ends[0].write_packet(mut first, p.now)? > 0
+        let server = Connection.server_after_retry(secret, p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now)?
+        p.ends.push_linear(move server)
+        for _ in 0..3u64 {
+            // Everything that both say gets lost, and time goes by.
+            let _ = p.flush()
+            for i in 0..2u64 {
+                for f in p.ways[i] { assert f.bytes.len() <= 1_200 }
+                p.ways[i].clear()
+            }
+            p.now += 1_000 * MS
+            for i in 0..2u64 { p.ends[i].handle_expiry(p.now)? }
+        }
+        p.shake_hands()?
+    }
+}
+
+/// noq: address_discovery_zero_rtt_accepted, address_discovery_zero_rtt_rejection.
+test "0-RTT is taken when the client no longer asks where it is seen, and not when the server answers otherwise than before" {
+    provide { bquic.native.Native } {
+        let config = TransportConfig { send_observed: true, take_observed: true, ..early_config() }
+        for changed in [false, true] {
+            let p = pair_up(config, Line {}, 1, "echo", "echo")?
+            defer p.part()
+            p.shake_hands()?
+            if !changed { p.config.take_observed = false }
+            p.come_back()?
+            p.config = config.clone()
+            if changed { p.config.send_observed = false }
+            assert p.ends[0].can_send_early()
+            let (_, all) = pour_early(mut p, 5_000)?
+            p.run(300)?
+            assert all && p.ends[0].early_taken() == .Some(!changed) && !p.ends[0].is_closed() && !p.ends[1].is_closed()
+        }
+    }
+}
+
+/// noq: address_discovery_retransmission, address_discovery_rebind_retransmission.
+test "the word where the client is seen is said again when it got lost, and is told once" {
+    provide { bquic.native.Native } {
+        let config = TransportConfig { send_observed: true, take_observed: true }
+        for moved in [false, true] {
+            let t = tap()
+            let p = if moved { at_ease(config, mut t)? } else { web(config)? }
+            defer p.part()
+            let at = if moved { end_at(8) } else { end_at(0) }
+            if moved {
+                p.shown = .Some(at)
+                p.ends[0].owe(.Ping)
+            }
+            for _ in 0..500u64 {
+                if t.count(1, { f => f is .ObservedAddress { .. } }) > 0 { break }
+                p.go(mut t, 1)?
+            }
+            assert t.count(1) { f => f is .ObservedAddress { .. } } == 1
+            p.air.clear()
+            p.go(mut t, 5_000)?
+            assert t.count(1) { f => f is .ObservedAddress { .. } } >= 2
+            assert [e for e in t.told[0] if e is .ObservedAddress { .. }] == [.ObservedAddress { path: 0, addr: at }] && p.ends[0].seen_at() == .Some(at)
+        }
+    }
+}
