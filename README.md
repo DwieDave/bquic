@@ -47,7 +47,7 @@ It has to be built from the commit that `PEER_COMMIT` in `.github/workflows/ci.y
 
 ## What is proved, and how
 
-All of it on one Mac with Apple silicon.
+All of it on one Mac with Apple silicon. All tests, those with iroh too, also passed on Linux on arm64, in a container on that Mac.
 
 | What | By |
 |---|---|
@@ -55,18 +55,18 @@ All of it on one Mac with Apple silicon.
 | Bytes from the network fail and never trap | generated input for headers, frames, transport parameters and acknowledgements. `blood test` runs eight cases of each |
 | Streams, datagrams, Retry, key updates and several paths work, over lines that lose, repeat and mix up packets | two connections in one test program, on a line and a clock that are made up |
 | Loss detection, BBR and CUBIC | a simulated line with a delay, a speed, a queue and losses. Also two connections on one line, and a path that becomes longer |
-| Address discovery and NAT traversal | two connections in one test program again, behind simulated routers, with no loss and with 20 %. NAT traversal with iroh too, see the next row; **address discovery not yet** |
-| It speaks with iroh 1.7.0 | `interop_tests.blood`, over UDP on 127.0.0.1: a handshake and an echo, with either side calling, and a connection that goes on over twelve more paths, one after another, while keys change. Five runs of five passed at commit `9e84760`. NAT traversal, ten runs of ten: we start behind a socket that passes packets on, find the way to iroh without it and go on there; and iroh, which was told one address of ours, opens a path to the other. 0-RTT with a ticket of its server, five of five |
+| Address discovery and NAT traversal | two connections in one test program again, behind simulated routers, with no loss and with 20 %. Both with iroh too, see the next row |
+| It speaks with iroh 1.7.0 | `interop_tests.blood`, over UDP on 127.0.0.1: a handshake and an echo, with either side calling, and a connection that goes on over twelve more paths, one after another, while keys change. Five runs of five passed at commit `9e84760`. NAT traversal, ten runs of ten: we start behind a socket that passes packets on, find the way to iroh without it and go on there; and iroh, which was told one address of ours, opens a path to the other. 0-RTT with a ticket of its server, five of five, and from iroh to us, taken and refused. iroh tells us the address it sees us at, and confirms our ECN marks |
 | It carries a stream and key presses together, with bquic at both ends and with iroh at either | `bquic.speed` through blood-iroh's `line.c`, which delays packets between two programs on one Mac. One run of each, so it says that it works and not how well |
 
 ## Not verified
 
-- **Linux:** nothing here has been built or run on it. The [CI](.github/workflows/ci.yml) is written to do that and has not run yet.
+- **Linux on x86-64:** nothing here has been built or run on it. The [CI](.github/workflows/ci.yml) is written to do that and has not run yet.
 - **Speed:** nobody has measured it under controlled conditions. The tests' numbers come from a simulation.
 - **Real networks:** every packet so far stayed on one machine. No real router and no real relay was in between.
-- **Other peers:** it has met iroh 1.7.0 and itself, no other QUIC implementation.
-- **Congestion marks** (ECN): `bquic.recovery` has the rules, tested by themselves, and between two sockets on one Mac each packet kept its mark. No router has set one, and none has gone to iroh.
-- **The C** has not been run under sanitizers, and **the script** that builds OpenSSL has not been run in this repository's form. The libraries are blood-iroh's, to the byte.
+- **Other peers:** it has met iroh 1.7.0, ngtcp2 (`tools/interop`) and itself, no other QUIC implementation.
+- **Congestion marks** (ECN): `bquic.recovery` has the rules, tested by themselves, between two sockets on one machine each packet kept its mark, and iroh counted ours rightly. No router has set one.
+- **The C** has not been run under sanitizers, and **the script** that builds OpenSSL has run in this repository's form on Linux on arm64 only. The libraries in the repository are blood-iroh's, to the byte.
 
 ## Licence
 

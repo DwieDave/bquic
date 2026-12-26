@@ -5,6 +5,8 @@ namespace bquic
 priv const COPIED: u64 = 300
 
 /// Appends one datagram to `out` and gives its length, 0 when there is nothing to send now. `addressed` tells where it goes.
+/// It counts as sent with an ECN mark, which std's `send_to` does not give it: that path then stops marking, and nothing else
+/// changes. `write_burst` with `Burst.send` keeps the marks.
 pub fn Connection.write_packet(mut c: Connection, mut out: std.bytes.Bytes, now_ns: u64) -> u64 needs { bquic.native.Native } fails { Error } {
     let now = std.num.max(c.clock, now_ns)
     c.clock = now

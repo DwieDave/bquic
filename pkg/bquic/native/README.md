@@ -11,6 +11,6 @@ a80c3159e1388c56a844dad120701d49ebf4e53b5ea0336b502897f31591e79f  macos/lib/libc
 a7b8ae5c32254678708f19c29e1e26ea297770c607da57a596f7b074e6e5a751  linux/lib/libssl.a
 ```
 
-These are the files of blood-iroh at commit `8ca56a9`, to the byte. Its README says with which compilers they were built, and that two runs of its CI gave the Linux ones alike. The script is that repository's without the other library it builds there, so the notes named `built` were written anew, by hand; it has not been run in this form.
+These are the files of blood-iroh at commit `8ca56a9`, to the byte. Its README says with which compilers they were built, and that two runs of its CI gave the Linux ones alike. The script is that repository's without the other library it builds there, so the notes named `built` were written anew, by hand; in this form it has been run on Linux on arm64 only, where all tests passed with what it built.
 
 A program that links these contains OpenSSL (Apache-2.0) and has to carry [`LICENSE.openssl`](LICENSE.openssl).
