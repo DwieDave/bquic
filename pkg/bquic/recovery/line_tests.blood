@@ -244,6 +244,13 @@ test "one packet in a hundred lost: BBR keeps the line in use" {
     assert bbr.late_bytes > 5_000_000 && bbr.late_bytes > 5 * cubic.late_bytes
 }
 
+test "packets lost at random on a long line without a queue cost BBR little" {
+    // 100 Mbit/s and 40 ms: 1 and 0.1 of 100 lost. Held to what it may lose while a queue stands, it carried 1.8 and 8.4 MB/s.
+    let t = Trial { delay: 20 * MS, rate: 12_500_000, queue: 2_500_000, window: 10_000_000, seconds: 42 }
+    assert run(Trial { lose: 10, ..t })?.late_bytes > 9_000_000
+    assert run(Trial { lose: 1, ..t })?.late_bytes > 10_800_000
+}
+
 /// One of several that share a line: an endless stream without a limit of its own. Nothing is sent again, only counted.
 /// `hello`: when its first packet is answered, `start`: from when on it sends.
 priv struct Flow { p: Path, r: Received, back: Way, pn: u64 = 0, got: u64 = 0, hello: u64 = NEVER, start: u64 = NEVER, wake: u64 = 0 }
@@ -381,6 +388,14 @@ test "a CUBIC that comes late to a line with a BBR on it is not starved" {
     for start in [5_480u64, 7_454, 8_112, 38_856, 201_360, 4_493, 8_535] {
         let one = share([.Bbr, .Cubic], 20 * MS, 12_500_000, 2_500_000, start * MS, start / 1_000 + 60)?
         assert one[1] >= 33
+    }
+}
+
+test "a CUBIC that comes to a BBR where the queue is short keeps a fifth" {
+    // The draft leaves it 11 to 17 of 100 Mbit/s, two CUBICs leave each other at least 35. note: more than a fifth costs BBR rate.
+    for start in [733u64, 4_247, 20_011] {
+        let one = share([.Bbr, .Cubic], 20 * MS, 12_500_000, 250_000, start * MS, start / 1_000 + 60)?
+        assert one[1] >= 20
     }
 }
 
