@@ -775,7 +775,9 @@ pub fn Connection.remote_params(c: Connection) -> Option<RemoteParams> {
     })
 }
 
-pub fn Connection.next_event(mut c: Connection) -> Option<Event> { c.streams.events.pop_front() }
+/// The next thing that happened. For each stream of the peer that is over it may open another, once the stream was read to its end
+/// or stopped here, or, if the peer reset it, once its `StreamClosed` was taken. So write after reading and after this.
+pub fn Connection.next_event(mut c: Connection) -> Option<Event> { c.streams.next_event() }
 
 // Streams and datagrams.
 
