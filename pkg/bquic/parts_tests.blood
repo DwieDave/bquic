@@ -670,3 +670,4 @@ test "a client's first packet goes to an id of eight bytes at least, and is 1,20
         assert (try first_packet(packet)) is .Err(.ProtocolError { .. })
     }
 }
+

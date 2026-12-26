@@ -450,3 +450,32 @@ test "of a closed path the application hears nothing more" {
         assert !t.told[1].contains(.PathStatus { id: 1, backup: true })
     }
 }
+
+/// RFC 9000, section 8: three times what came from that address.
+test "what comes from elsewhere during the handshake gives no room for the address that nobody has proven" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { handshake_timeout_ms: 25_000 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let (first, second, out, went) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), 0u64)
+        let came = p.ends[0].write_packet(mut first, p.now)?
+        let server = Connection.server_with_tls(p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now)?
+        defer server.destroy()
+        came += p.ends[0].write_packet(mut second, p.now)?
+        if !second.is_empty() { server.read_packet(second.view_of(), end_at(1), end_at(0), p.now)? }
+        let now = p.now
+        for _ in 0..200u64 {
+            loop {
+                out.clear()
+                let n = server.write_packet(mut out, now)?
+                if n == 0 { break }
+                assert server.addressed().1 == end_at(0)
+                went += n
+            }
+            assert went <= 3 * came
+            now = server.next_expiry_ns() ?? std.u64.MAX
+            if (try server.handle_expiry(now)).is_err() { return }
+            // The same bytes from somebody else.
+            server.read_packet(first.view_of(), end_at(1), end_at(5), now)?
+        }
+    }
+}

@@ -37,7 +37,8 @@ priv fn Connection.way_of(c: Connection, dcid: bquic.wire.ConnectionId, long: bo
 /// `fresh`: it has not waited for keys.
 priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now: u64) needs { bquic.native.Native } fails { Error } {
     let at: u64 = 0
-    while at < pkt.len() {
+    // A goodbye ends the datagram too.
+    while at < pkt.len() && c.life != .Draining && c.life != .Closed {
         let .Ok(h) = try bquic.wire.parse_packet_header(pkt[at..pkt.len()], CID_LEN) else { return }
         if h.kind is .VersionNegotiation {
             // Only an answer to our very first packets counts (RFC 9000, section 6.2).
@@ -52,8 +53,9 @@ priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now:
             fail .VersionNegotiation
         }
         let way = c.way_of(h.dcid, !(h.kind is .Short))
-        if at == 0 && fresh {
-            let w = way ?? 0
+        let w = way ?? 0
+        // Only what came from an address makes room for it (RFC 9000, section 8).
+        if at == 0 && fresh && c.there == c.ways[w].remote {
             c.ways[w].came += pkt.len()
             if c.ways[w].stuck {
                 c.ways[w].stuck = false
@@ -253,7 +255,10 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
     c.heard_at = now
     c.asked_at = NEVER
     c.ways[w].heard_at = now
-    if c.ways[w].stage == .Spare { c.open_way(w, c.here, c.there, now) }
+    if c.ways[w].stage == .Spare {
+        c.open_way(w, c.here, c.there, now)
+        c.ways[w].came = whole
+    }
     if !c.met && l == INITIAL {
         // The server's own id, instead of the one we made up.
         c.met = true
