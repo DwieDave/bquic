@@ -12,6 +12,8 @@ linear struct Web {
     now: u64,
     /// The client's lines that are cut.
     cut: Vec<std.sys.SocketAddr>,
+    /// What the client sends from here gets lost, what comes to it does not.
+    deaf: Option<std.sys.SocketAddr>,
     /// The router shows the client's first address as this one.
     shown: Option<std.sys.SocketAddr>,
     told: Vec<Event>,
@@ -24,7 +26,7 @@ linear struct Web {
 
 fn web(config: TransportConfig) -> Web needs { bquic.native.Native } fails { Error } {
     let Pair { ends, ctx, config: same, .. } = pair_up(config, Line {}, 1, "echo", "echo")?
-    Web { ends: move ends, ctx: move ctx, config: move same, air: [], now: 1_000, cut: [], shown: .None, told: [], loses: 0, dice: Dice { state: 7 }, passed: [] }
+    Web { ends: move ends, ctx: move ctx, config: move same, air: [], now: 1_000, cut: [], deaf: .None, shown: .None, told: [], loses: 0, dice: Dice { state: 7 }, passed: [] }
 }
 
 fn Web.part(move p: Web) needs { bquic.native.Native } {
@@ -47,7 +49,7 @@ fn Web.fly(mut p: Web, i: u64, bytes: std.bytes.Bytes) {
         if i == 0 && from == end_at(0) { from = s }
         if i == 1 && to == s { to = end_at(0) } else if i == 1 && to == end_at(0) { return }
     }
-    if p.cut.contains(line) || p.dice.below(100) < p.loses { return }
+    if p.cut.contains(line) || (i == 0 && p.deaf == .Some(from)) || p.dice.below(100) < p.loses { return }
     let slow = line == end_at(0) || p.shown == .Some(line)
     p.air.push(Parcel { at: p.now + (if slow { 20_000_000 } else { 5_000_000 }), from, to, bytes: bytes.clone() })
 }
@@ -182,6 +184,37 @@ test "when a line is cut, everything goes over the other" {
         p.cut.push(end_at(2))
         while (try p.step()).is_ok() {}
         assert p.ends[0].life == .Closed || p.ends[1].life == .Closed
+    }
+}
+
+test "a line that dies under traffic is left after three timeouts, and taken again when it lives" {
+    provide { bquic.native.Native } {
+        for only_out in [false, true] {
+            let p = web(several())?
+            defer p.part()
+            p.run(200)?
+            let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+            p.run(100)?
+            assert p.talks(100)? && p.line_of(0) == .Some(end_at(0)) && p.line_of(1) == .Some(end_at(0))
+            if only_out { p.deaf = .Some(end_at(0)) } else { p.cut.push(end_at(0)) }
+            let id = p.ends[0].open_bidi_stream()?
+            let much = std.bytes.Bytes.zeroed(300_000)
+            let _ = p.ends[0].stream_write(id, much.view_of(), true)?
+            // Each waits twice as long as the one before: 7 times 84 ms.
+            p.run(650)?
+            assert p.line_of(0) == .Some(end_at(2))
+            // The server has to find out for itself, if nothing of its own arrives either.
+            p.run(if only_out { 400 } else { 1_000 })?
+            assert only_out == (p.line_of(1) == .Some(end_at(0)))
+            let back = std.bytes.Bytes.new()
+            assert p.ends[0].stream_read(id, mut back, 1_000_000)?.fin && back.len() == 300_000
+            // Nobody has given the path up yet.
+            assert p.line_of(0) == .Some(end_at(2)) && p.ends[0].paths().len() == 2
+            p.cut.clear()
+            p.deaf = .None
+            p.run(2_000)?
+            assert p.line_of(0) == .Some(end_at(0)) && p.line_of(1) == .Some(end_at(0)) && p.talks(100)?
+        }
     }
 }
 

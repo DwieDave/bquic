@@ -583,6 +583,9 @@ pub fn Path.moved(mut p: Path, now: u64) {
     p.marking = .Failed
 }
 
+/// Three probe timeouts in a row went by, and since then nothing that we sent here was acknowledged.
+pub fn Path.is_silent(p: Path) -> bool { p.ptos >= PTOS_TO_SHRINK }
+
 /// The probe timeout, without backoff: three times it is what closing, idling and paths wait.
 pub fn Path.pto(p: Path) -> u64 { p.rtt.pto() + p.peer_delay }
 

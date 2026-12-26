@@ -284,9 +284,9 @@ priv fn Connection.gather_app(mut c: Connection, w: u64, main: bool, room: u64, 
     let due = c.ways[w].nums.got.ack_at()
     if due <= now || (go && due != NEVER) { put_owed_ack(mut c.scraps[APP], mut c.notes[APP], mut c.ways[w].nums.got, mut c.nums, c.ways[w].id, c.multi, room / 2, now) }
     if main && c.ways.len() > 1 {
-        // What still comes on a path that was given up is acknowledged elsewhere.
+        // What still comes on a path that was given up, or on which we are not heard, is acknowledged elsewhere.
         for i in 0..c.ways.len() {
-            if c.ways[i].stage != .Left { continue }
+            if c.ways[i].stage != .Left && (i == w || !c.ways[i].net.is_silent()) { continue }
             let at = c.ways[i].nums.got.ack_at()
             if at <= now || (go && at != NEVER) { put_owed_ack(mut c.scraps[APP], mut c.notes[APP], mut c.ways[i].nums.got, mut c.nums, c.ways[i].id, c.multi, room, now) }
         }

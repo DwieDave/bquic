@@ -61,12 +61,13 @@ fn Connection.at_path(c: Connection, id: u32) -> Option<u64> {
     .None
 }
 
-/// The way for all that belongs to no path. None while every path is gone.
+/// The way for all that belongs to no path. None while every path is gone. One on which nobody answers comes after every proven one
+/// that does, until something sent there is acknowledged: what we hear there does not say that we are heard.
 fn Connection.main(c: Connection) -> Option<u64> {
     let (best, rank): (Option<u64>, u64) = (.None, 0)
     for i in 0..c.ways.len() {
         if c.ways[i].stage != .Open || c.ways[i].theirs.is_empty() { continue }
-        let r: u64 = 1 + (if c.ways[i].proven { 8 } else { 0 }) + (if c.ways[i].backup { 0 } else { 4 }) + (if c.ways[i].their_backup { 0 } else { 2 })
+        let r: u64 = 1 + (if !c.ways[i].proven { 0 } else if c.ways[i].net.is_silent() { 8 } else { 16 }) + (if c.ways[i].backup { 0 } else { 4 }) + (if c.ways[i].their_backup { 0 } else { 2 })
         if r > rank {
             best = .Some(i)
             rank = r
