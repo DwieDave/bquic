@@ -1,5 +1,40 @@
 # Changes
 
+## 0.2.0
+
+Most of what noq 1.7.0 gives its applications and bquic did not. What is still missing is in [`status.md`](status.md). All that 0.1.2 mended is in it.
+
+### Look at your code
+
+- A `match` over events or settings has new cases: `HandshakeConfirmed` and `StreamsAvailable` from a connection, `Called` from `Server` (only with `hold_callers`), `CongestionControl.Reno`.
+- `Server.bind` also needs `std.sys.Clock`.
+- With sockets of your own, ask `Burst.is_full` whether there may be more to receive, not `len`: on Linux one `receive` can bring over a thousand packets.
+- A client takes nothing from an address of the server that it does not know. If yours sends its first packets to several addresses at once, name the one that answered with `Connection.answered_from`.
+- After the peer's goodbye, `write_packet` has one packet more to send: the answer. Whoever closed is done after one round trip instead of three timeouts.
+- A second path to an address that is known already ends with `PathClosed` when nobody answers there. Before, no event came if paths had no idle time.
+- From 256 unfinished handshakes on, `Server` sends new callers a Retry (`ServerConfig.retry_above`).
+
+### New
+
+- **Callers:** a server can look at whoever calls before there is a connection, and accept, refuse, ignore or send a Retry (`Caller`, `ServerConfig.hold_callers`). Clients that come back can bring a token and skip the Retry.
+- **Certificates of clients:** a server can ask for them, and `peer_certs` gives what the other side has proven.
+- **Networks that change:** `Connection.network_changed` replaces the paths that lead nowhere. `set_max_paths` raises their number while connected. The longest packet is searched for on every path, not only on the main one.
+- **Addresses:** a server on 0.0.0.0 or [::] answers from the address that was called, and it can name one where it would rather be called.
+- **Connection ids** can be replaced after a time, and a client with a socket of its own can do without.
+- **Settings:** when a packet counts as lost, how the longest packet is searched for, a top rate for the whole connection, how often the peer acknowledges, packets of one length, the spin bit, Reno.
+- **To look inside:** a qlog, frames by kind, losses that were none, black holes, and with BBR the rate of delivery.
+
+### Mended
+
+- After a long gap in the line a connection goes on within about two seconds. Before, it could take as long again as the gap.
+- 0-RTT that nobody answered could fill the window, so that the handshake's last message did not leave.
+- On Linux an IPv4 packet lost its ECN mark at a socket for both families.
+- An end that only receives keeps its ACKs short on a line with losses.
+
+### Faster
+
+- On Linux packets that are alike go out and come in as one piece, where the system allows it.
+
 ## 0.1.2, 26 December 2026
 
 Take it if you use 0.1.0 or 0.1.1, above all in a server that anybody may connect to. Nothing in the interface has changed.
