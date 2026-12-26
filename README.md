@@ -4,7 +4,7 @@ QUIC v1 written in [Blood](https://github.com/anomalyco/blood). It speaks to [ir
 
 **Pre-alpha and unaudited. Don't use it to protect anything.** Nobody has reviewed this code. The handshake is OpenSSL's; packets are sealed by Blood's `std.crypto`, which Blood itself calls unaudited.
 
-There is no release yet, and no measured speed: see [Not verified](#not-verified).
+There is no release yet, and little is known about its speed: see [Not verified](#not-verified).
 
 ## What it is
 
@@ -15,7 +15,7 @@ A `Connection` has no socket and no clock. The program gives it the packets that
 | `bquic` | `pkg/bquic` | the connection: handshake, streams, datagrams, ids, paths | none |
 | `bquic.wire` | `pkg/bquic/wire` | headers, frames, transport parameters, sealing and opening of packets | none |
 | `bquic.recovery` | `pkg/bquic/recovery` | what arrived, what is lost, how much may leave and when. BBR or CUBIC | none |
-| `bquic.native` | `pkg/bquic/native` | OpenSSL's TLS 1.3 handshake, one AES block for header protection, UDP in bursts | all of it: three files, and OpenSSL 3.5.10 |
+| `bquic.native` | `pkg/bquic/native` | OpenSSL's TLS 1.3, for the handshake and over byte streams, one AES block for header protection, UDP in bursts | all of it: three files, and OpenSSL 3.5.10 |
 | `bquic.speed` | `pkg/bquic/speed` | a program that times key presses beside a stream | none |
 
 [`CONTRACT.md`](pkg/bquic/CONTRACT.md) says how they fit together. It also lists what is not there yet.
@@ -52,17 +52,19 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 | What | By |
 |---|---|
 | Packets are those of the standard | the examples of RFC 9001, appendix A, to the byte, and those of RFC 9000 for its numbers |
-| Bytes from the network fail and never trap | generated input for headers, frames, transport parameters and acknowledgements. `blood test` runs eight cases of each |
+| Bytes from the network fail and never trap | generated input for headers, frames, transport parameters and acknowledgements. `blood test` runs eight cases of each. Also whole connections that get nonsense, on several paths and in 0-RTT |
 | Streams, datagrams, Retry, key updates and several paths work, over lines that lose, repeat and mix up packets | two connections in one test program, on a line and a clock that are made up |
 | Loss detection, BBR and CUBIC | a simulated line with a delay, a speed, a queue and losses. Also two connections on one line, and a path that becomes longer |
 | Address discovery and NAT traversal | two connections in one test program again, behind simulated routers, with no loss and with 20 %. Both with iroh too, see the next row |
 | It speaks with iroh 1.7.0 | `interop_tests.blood`, over UDP on 127.0.0.1: a handshake and an echo, with either side calling, and a connection that goes on over twelve more paths, one after another, while keys change. Five runs of five passed at commit `9e84760`. NAT traversal, ten runs of ten: we start behind a socket that passes packets on, find the way to iroh without it and go on there; and iroh, which was told one address of ours, opens a path to the other. 0-RTT with a ticket of its server, five of five, and from iroh to us, taken and refused. iroh tells us the address it sees us at, and confirms our ECN marks |
+| It speaks with ngtcp2 1.27.0 | `tools/interop/run.sh`, with blood-iroh's package `quic` around ngtcp2, both ends in one program, on macOS and not in the CI. Either side calls: handshakes with and without Retry, streams over a bad line, long packets, datagrams, key updates, closing. Six tests of six. No 0-RTT |
 | It carries a stream and key presses together, with bquic at both ends and with iroh at either | `bquic.speed` through blood-iroh's `line.c`, which delays packets between two programs on one Mac. One run of each, so it says that it works and not how well |
 
 ## Not verified
 
 - **Linux on x86-64:** nothing here has been built or run on it. The [CI](.github/workflows/ci.yml) is written to do that and has not run yet.
-- **Speed:** nobody has measured it under controlled conditions. The tests' numbers come from a simulation.
+- **Speed:** measured on one Mac only, and only from memory to memory: one stream, no sockets, against blood-iroh's binding of ngtcp2 (`tools/interop/run.sh … speed`). Nobody has measured it over a network under controlled conditions. The numbers in the tests come from a simulation.
+- **Certificates of the system:** when no roots are given, the system's are taken. That they refuse a certificate of ours is tested, that they take a real server's is not.
 - **Real networks:** every packet so far stayed on one machine. No real router and no real relay was in between.
 - **Other peers:** it has met iroh 1.7.0, ngtcp2 (`tools/interop`) and itself, no other QUIC implementation.
 - **Congestion marks** (ECN): `bquic.recovery` has the rules, tested by themselves, between two sockets on one machine each packet kept its mark, and iroh counted ours rightly. No router has set one.
