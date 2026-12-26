@@ -76,6 +76,7 @@ fn Web.step(mut p: Web) needs { bquic.native.Native } fails { Error } {
         if i == p.ends.len_linear() {
             let made = Connection.server_with_tls(p.ctx, f.bytes.view_of(), p.config, f.to, f.from, p.now)?
             p.ends.push_linear(move made)
+            continue
         }
         p.ends[i].read_packet(f.bytes.view_of(), f.to, f.from, p.now)?
     }

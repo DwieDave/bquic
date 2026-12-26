@@ -12,8 +12,6 @@ pub fn Connection.read_marked(mut c: Connection, pkt: [u8], ecn: bquic.recovery.
     let now = std.num.max(c.clock, now_ns)
     c.clock = now
     if c.life == .Closed || c.life == .Draining { return }
-    c.pkt_recv += 1
-    c.bytes_recv += pkt.len()
     // note: a packet that waits for its keys gets the mark of the one that brings them. A sender marks all or none.
     c.mark = ecn
     c.here = local_addr
@@ -246,6 +244,9 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
     }
     let fresh = if l == APP { c.ways[w].nums.got.on_packet(pn, eliciting, c.mark, now) } else { c.early[l].got.on_packet(pn, eliciting, c.mark, now) }
     if !fresh { return }
+    // Only here: whoever asks for this number wants to know whether the peer itself has spoken.
+    c.pkt_recv += 1
+    c.bytes_recv += h.end
     c.heard_at = now
     c.asked_at = NEVER
     c.ways[w].heard_at = now

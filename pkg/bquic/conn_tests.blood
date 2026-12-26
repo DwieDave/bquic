@@ -84,9 +84,10 @@ fn Pair.step(mut p: Pair) -> bool needs { bquic.native.Native } fails { Error } 
     for i in 0..2u64 {
         while p.land(i) is .Some(d) {
             if i == p.ends.len_linear() {
-                let made = try Connection.server_with_tls(p.ctx, d.view_of(), p.config, end_at(1), end_at(0), p.now)
+                let made = try Connection.server_marked(p.ctx, .None, d.view_of(), p.mark, p.config, end_at(1), end_at(0), p.now)
                 let .Ok(s) = move made else { continue }
                 p.ends.push_linear(move s)
+                continue
             }
             p.ends[i].read_marked(d.view_of(), p.mark, end_at(i), end_at(1 - i), p.now)?
         }
@@ -286,7 +287,6 @@ test "a client comes back after a Retry, and only from where it was" {
         assert refused(p.ctx, [8; 32], first, 0, p.now)
         let s = Connection.server_after_retry(secret, p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now)?
         p.ends.push_linear(move s)
-        p.ends[1].read_packet(first.view_of(), end_at(1), end_at(0), p.now)?
         p.shake_hands()?
     }
 }

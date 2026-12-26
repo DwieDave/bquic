@@ -1,0 +1,36 @@
+/// What the tests of `quic` took from the inside of their package, from outside.
+namespace bquic.from_quic
+
+priv fn bytes_from_str(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+/// How many streams the connection still knows.
+priv fn conn_tracked_streams(c: bquic.Connection) -> u64 {
+    let n: u64 = 0
+    for raw in 0..1_000u64 { if (try c.stream_state(bquic.wire.StreamId.from_raw(raw) ?? continue)) is .Ok(_) { n += 1 } }
+    n
+}
+
+/// Whether it took a packet out of this datagram.
+priv fn conn_read_packet_accepted(mut c: bquic.Connection, pkt: [u8], local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64) -> bool needs { bquic.native.Native } fails { bquic.Error } {
+    let before = c.stats().pkt_recv
+    c.read_packet(pkt, local_addr, remote_addr, now_ns)?
+    c.stats().pkt_recv > before
+}
+
+priv struct Decoded { value: u64, len: u64 }
+
+priv fn encode_varint(value: u64, mut out: std.bytes.Bytes) -> u64 {
+    let before = out.len()
+    bquic.wire.put_varint(mut out, value)
+    out.len() - before
+}
+
+priv fn decode_varint(src: [u8], offset: u64) -> Decoded fails { bquic.wire.Error } {
+    let at = offset
+    let value = bquic.wire.take_varint(src, mut at)?
+    Decoded { value, len: at - offset }
+}

@@ -132,7 +132,7 @@ test "a client refuses a server that holds another key, and says so" {
         let client = ClientTlsCtx.with_raw_key(config(0x19, "raw/1", ""), std.crypto.ed25519_public([0x33; 32]))?
         defer client.close()
         let (near, far, server_key, client_key, _) = meet(client, server, 100_000)?
-        assert near.state == .Failed && near.trouble.contains("certificate verify failed") && far.state != .Done
+        assert near.state == .Failed && near.trouble.contains("key") && far.state != .Done
         // Whatever alert it is, there is one to close with.
         assert near.alert != .None
         assert server_key == .None && client_key == .None

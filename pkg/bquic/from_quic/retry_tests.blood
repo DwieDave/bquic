@@ -1,0 +1,48 @@
+/// Tests for the Retry this copy adds to `quic` (changes.patch).
+// From blood-iroh v0.2.1 (1a8c323), vendor/quic, which has it from Blood's pkg/quic: see LICENSE.quic in pkg/bquic/native. What
+// differs, and why, is in pkg/bquic/CONTRACT.md.
+namespace bquic.from_quic
+
+/// Whether `packet` counts as an answer to a Retry made with `secret`.
+priv fn is_answer(secret: [u8; 32], server: bquic.ServerTlsCtx, packet: std.bytes.Bytes, from: std.sys.SocketAddr, now: u64) -> bool needs { bquic.native.Native } {
+    let r = try bquic.Connection.server_after_retry(secret, server, packet.view_of(), bquic.TransportConfig {}, test_server_addr(), from, now)
+    match move r {
+        .Ok(s) => {
+            s.destroy()
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+test "after a Retry only the address it went to can go on, and not for long" {
+    provide { bquic.native.Native } {
+        let server = bquic.ServerTlsCtx.with_raw_key(raw_cfg(0x42, ""))?
+        defer server.close()
+        let client = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, ""), std.crypto.ed25519_public([0x42; 32]))?
+        defer client.close()
+        let (here, there, secret) = (test_client_addr(), test_server_addr(), [7u8; 32])
+        let now: u64 = 1_000_000_000
+        let c = bquic.Connection.client_with_tls(client, "", bquic.TransportConfig {}, here, there, now)?
+        defer c.destroy()
+        let first = std.bytes.Bytes.new()
+        let _ = c.write_packet(mut first, now)?
+        // A first packet without a token is none.
+        assert !is_answer(secret, server, first, here, now)
+        let retry = std.bytes.Bytes.new()
+        let n = bquic.write_retry(secret, first.view_of(), here, now, mut retry)?
+        assert n == retry.len() && n < first.len()
+        c.read_packet(retry.view_of(), here, there, now)?
+        let second = std.bytes.Bytes.new()
+        let _ = c.write_packet(mut second, now)?
+        assert bquic.wire.parse_packet_header(second.view_of(), 16)?.token_len > 0
+        let elsewhere = here.with_port(here.port() + 1)
+        for (key, from, at) in [([8u8; 32], here, now), (secret, elsewhere, now), (secret, here, now + 11_000_000_000)] {
+            assert !is_answer(key, server, second, from, at)
+        }
+        let s = bquic.Connection.server_after_retry(secret, server, second.view_of(), bquic.TransportConfig {}, there, here, now)?
+        defer s.destroy()
+        pump_pair(mut c, mut s, mut now, 32)?
+        assert c.is_handshake_completed() && s.is_handshake_completed()
+    }
+}

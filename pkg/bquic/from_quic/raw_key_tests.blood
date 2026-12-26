@@ -1,0 +1,80 @@
+/// Tests for the raw-public-key contexts this copy adds to `quic` (changes.patch).
+// From blood-iroh v0.2.1 (1a8c323), vendor/quic, which has it from Blood's pkg/quic: see LICENSE.quic in pkg/bquic/native. What
+// differs, and why, is in pkg/bquic/CONTRACT.md.
+namespace bquic.from_quic
+
+priv fn raw_cfg(seed: u8, groups: str) -> bquic.RawKeyConfig {
+    bquic.RawKeyConfig { seed: [seed; 32], alpn: ["raw/1"], groups: groups.clone() }
+}
+
+/// Handshakes and says what each side took the other's key to be, or `.None` if it was refused.
+priv fn raw_pair(client: bquic.ClientTlsCtx, server: bquic.ServerTlsCtx) -> Option<([u8; 32], [u8; 32])> needs { bquic.native.Native } {
+    let now: u64 = 1_000_000_000u64
+    let r: Result<(bquic.Connection, bquic.Connection), bquic.Error> = try { .Ok(handshake_pair(client, server, "", bquic.TransportConfig {}, mut now)?) } catch { e => .Err(e) }
+    match move r {
+        .Err(_) => .None,
+        .Ok((c, s)) => {
+            let seen = if c.peer_raw_key() is .Some(server_key) && s.peer_raw_key() is .Some(client_key) { .Some((server_key, client_key)) } else { .None }
+            c.destroy()
+            s.destroy()
+            seen
+        },
+    }
+}
+
+test "raw keys authenticate both sides, with a chosen group" {
+    provide { bquic.native.Native } {
+        let a = std.crypto.ed25519_public([0x19; 32])
+        let b = std.crypto.ed25519_public([0x42; 32])
+        for groups in ["", "X25519MLKEM768"] {
+            let server = bquic.ServerTlsCtx.with_raw_key(raw_cfg(0x42, groups))?
+            defer server.close()
+            let client = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, groups), b)?
+            defer client.close()
+            assert raw_pair(client, server) == .Some((b, a))
+        }
+    }
+}
+
+test "a client refuses a server that holds another key" {
+    provide { bquic.native.Native } {
+        let server = bquic.ServerTlsCtx.with_raw_key(raw_cfg(0x42, ""))?
+        defer server.close()
+        let client = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, ""), std.crypto.ed25519_public([0x33; 32]))?
+        defer client.close()
+        assert raw_pair(client, server) == .None
+    }
+}
+
+test "raw keys and certificates do not mix, and share no groups" {
+    provide { bquic.native.Native } {
+        let raw_server = bquic.ServerTlsCtx.with_raw_key(raw_cfg(0x42, "X25519MLKEM768"))?
+        defer raw_server.close()
+        // A client without a key of its own, which does not even check the server.
+        let anonymous = bquic.ClientTlsCtx.new(bquic.ClientConfig { alpn: ["raw/1"], verify: .InsecureSkipVerify })?
+        defer anonymous.close()
+        assert raw_pair(anonymous, raw_server) == .None
+        let classic = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, "X25519"), std.crypto.ed25519_public([0x42; 32]))?
+        defer classic.close()
+        assert raw_pair(classic, raw_server) == .None
+        let cert_server = bquic.ServerTlsCtx.new(test_server_cfg(bquic.TransportConfig {}, ["raw/1"]))?
+        defer cert_server.close()
+        let raw_client = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, ""), std.crypto.ed25519_public([0x42; 32]))?
+        defer raw_client.close()
+        assert raw_pair(raw_client, cert_server) == .None
+    }
+}
+
+test "a certificate connection has no raw key" {
+    provide { bquic.native.Native } {
+        let server = bquic.ServerTlsCtx.new(test_server_cfg(bquic.TransportConfig {}, ["raw/1"]))?
+        defer server.close()
+        let client = bquic.ClientTlsCtx.new(test_client_cfg(bquic.TransportConfig {}, ["raw/1"]))?
+        defer client.close()
+        let now: u64 = 1_000_000_000u64
+        let (c, s) = handshake_pair(client, server, "localhost", bquic.TransportConfig {}, mut now)?
+        defer c.destroy()
+        defer s.destroy()
+        assert c.is_handshake_completed() && c.peer_raw_key() == .None && s.peer_raw_key() == .None
+    }
+}

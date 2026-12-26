@@ -1,0 +1,61 @@
+/// Address discovery: a server tells a client where it sees it, if both said in the handshake that they do that.
+// From blood-iroh v0.2.1 (1a8c323), vendor/quic, which has it from Blood's pkg/quic: see LICENSE.quic in pkg/bquic/native. What
+// differs, and why, is in pkg/bquic/CONTRACT.md.
+namespace bquic.from_quic
+
+/// A client and a server on made-up addresses after the handshake, each with address discovery or without.
+priv fn asked(client: bquic.ClientTlsCtx, server: bquic.ServerTlsCtx, asks: bool, tells: bool, mut p: Paths, mut now: u64) -> (bquic.Connection, bquic.Connection) needs { bquic.native.Native } fails { std.Malformed, bquic.Error } {
+    let c = bquic.Connection.client_with_tls(client, "", bquic.TransportConfig { take_observed: asks }, at("[fd00::1]:1")?, at("[fd00::2]:1")?, now)?
+    errdefer c.destroy()
+    let first = std.bytes.Bytes.new()
+    let _ = c.write_packet(mut first, now)?
+    let s = bquic.Connection.server_with_tls(server, first.view_of(), bquic.TransportConfig { send_observed: tells, allow_migration: true }, at("[fd00::2]:1")?, at("[fd00::1]:1")?, now)?
+    errdefer s.destroy()
+    carry(mut c, mut s, mut p, mut now, 300)?
+    (move c, move s)
+}
+
+test "a client learns where the server sees it, and the latest report counts" {
+    provide { bquic.native.Native } {
+        let server = bquic.ServerTlsCtx.with_raw_key(raw_cfg(0x42, ""))?
+        defer server.close()
+        let client = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, ""), std.crypto.ed25519_public([0x42; 32]))?
+        defer client.close()
+        let (now, p): (u64, Paths) = (1_000_000_000, Paths { relay: true, direct: false })
+        let (c, s) = asked(client, server, true, true, mut p, mut now)?
+        defer c.destroy()
+        defer s.destroy()
+        assert c.is_handshake_completed() && s.is_handshake_completed()
+        // Not as in `quic`: there a program says what to tell (`Connection.report`), here the server tells what it sees by itself.
+        assert c.seen_at() == .Some(at("[fd00::1]:1")?)
+        // On another path it is another address. Its first packets are lost, and come when they are sent again.
+        c.migrate(at("10.0.0.1:1")?, at("10.0.0.2:2")?, now)?
+        carry(mut c, mut s, mut p, mut now, 5)?
+        assert c.seen_at() == .Some(at("[fd00::1]:1")?)
+        p.direct = true
+        carry(mut c, mut s, mut p, mut now, 2_000)?
+        assert c.seen_at() == .Some(at("10.0.0.1:1")?)
+        // Streams go on as ever.
+        let id = c.open_bidi_stream()?
+        say(mut c, mut s, id, "still here")?
+        carry(mut c, mut s, mut p, mut now, 100)?
+        assert heard(mut s, id)? == "still here"
+    }
+}
+
+test "without both sides' word for it nothing is reported" {
+    provide { bquic.native.Native } {
+        let server = bquic.ServerTlsCtx.with_raw_key(raw_cfg(0x42, ""))?
+        defer server.close()
+        let client = bquic.ClientTlsCtx.with_raw_key(raw_cfg(0x19, ""), std.crypto.ed25519_public([0x42; 32]))?
+        defer client.close()
+        for (asks, tells) in [(true, false), (false, true), (false, false)] {
+            let (now, p): (u64, Paths) = (1_000_000_000, Paths { relay: true, direct: false })
+            let (c, s) = asked(client, server, asks, tells, mut p, mut now)?
+            defer c.destroy()
+            defer s.destroy()
+            assert c.is_handshake_completed() && s.is_handshake_completed()
+            assert c.seen_at().is_none()
+        }
+    }
+}

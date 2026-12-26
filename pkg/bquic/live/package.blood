@@ -1,0 +1,14 @@
+/// A client and a server for programs that have no sockets of their own.
+Package {
+    name: "bquic.live"
+    version: "0.0.1"
+    caps: [.Clock, .Net]
+    test_caps: [.Scheduler]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bquic", allow_ffi: true }
+        Dep { name: "bquic.wire", allow_ffi: true }
+        Dep { name: "bquic.recovery" }
+        Dep { name: "bquic.native", allow_ffi: true }
+    ]
+}

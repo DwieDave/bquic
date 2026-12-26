@@ -171,7 +171,6 @@ test "0-RTT goes on after a Retry" {
         assert p.ends[0].write_packet(mut first, p.now)? > 0
         let server = Connection.server_after_retry(secret, p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now)?
         p.ends.push_linear(move server)
-        p.ends[1].read_packet(first.view_of(), end_at(1), end_at(0), p.now)?
         let (got, early) = (std.bytes.Bytes.new(), 0u64)
         for _ in 0..40u64 {
             if p.ends[1].streams.by_id.contains(id.raw()) { let _ = p.ends[1].stream_read(id, mut got, 10_000)? }
