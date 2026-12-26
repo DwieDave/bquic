@@ -39,7 +39,7 @@ A `Connection` has no socket and no clock: you move the packets. `bquic.live` (`
 | Several paths, address discovery and NAT traversal, as iroh has them | Sharing the load between equal paths |
 | macOS on Apple silicon, Linux | Windows |
 
-No speed is told here until it has been measured once more.
+What was measured of its speed, and what was not, is in [`docs/status.md`](docs/status.md#not-verified).
 
 More: [what is proved and what is not](docs/status.md), [building and testing](docs/building.md), [names and shapes](pkg/bquic/CONTRACT.md).
 
