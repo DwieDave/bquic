@@ -79,7 +79,6 @@ priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now:
             if c.ways[w].stuck {
                 c.ways[w].stuck = false
                 c.ways[w].net.amplification_blocked(false, now)
-                if c.ways[w].asks == 0 && c.ways[w].before is .Some(_) { c.ways[w].ask_at = now }
             }
         }
         let frame: u64 = 0
