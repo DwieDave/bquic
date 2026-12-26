@@ -14,6 +14,8 @@ struct Tap {
     held: Vec<Parcel>,
     /// Nothing gets to these.
     gone: Vec<std.sys.SocketAddr>,
+    /// Packets with a PING that went elsewhere than their path does.
+    astray: u64 = 0,
 }
 
 fn tap() -> Tap { Tap { said: [], told: [[], []], packets: 0, hold: .None, held: [], gone: [] } }
@@ -49,7 +51,10 @@ fn Tap.read(mut t: Tap, by: u64, ends: Vec<Connection>, bytes: [u8], now: u64) n
         let .Ok(bare) = try k.unmask(pkt, h.pn_at, .Some(std.u64.saturating_sub(ends[by].ways[m].nums.log.next(), 1)), mut head) else { continue }
         if (try k.open(way, bare.pn, head.view_of(), pkt[h.pn_at + bare.pn_len..pkt.len()], mut plain)).is_err() { continue }
         let i: u64 = 0
-        while (bquic.wire.next_frame(plain.view_of(), mut i) ?? .None) is .Some(frame) { t.said.push(Said { by, way, packet: t.packets, at: now, frame }) }
+        while (bquic.wire.next_frame(plain.view_of(), mut i) ?? .None) is .Some(frame) {
+            if frame is .Ping && ends[by].addressed() != (ends[by].ways[m].local, ends[by].ways[m].remote) { t.astray += 1 }
+            t.said.push(Said { by, way, packet: t.packets, at: now, frame })
+        }
     }
 }
 
@@ -135,6 +140,8 @@ fn at_ease_on_two(config: TransportConfig, backup: bool, mut t: Tap) -> Web need
     assert p.ends[0].open_path(end_at(2), end_at(1), backup, p.now)? == 1
     p.go(mut t, 200)?
     assert t.told[0].contains(.PathOpened { id: 1 }) && t.told[1].contains(.PathOpened { id: 1 })
+    // Each packet went over its own path: otherwise the peer thinks that we have moved.
+    assert t.astray == 0
     t = tap()
     p
 }
@@ -724,5 +731,6 @@ test "the longest packet is searched for on every path" {
             for path in 0..2u32 { assert (p.ends[i].path_stats(path) ?? { assert false; return }).packet_size > 1_400 }
             assert !p.ends[i].paths()[1].in_use
         }
+        assert t.astray == 0
     }
 }

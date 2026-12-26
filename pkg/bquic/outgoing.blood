@@ -537,6 +537,9 @@ priv fn Connection.search_length(mut c: Connection, w: u64, mut out: std.bytes.B
 
 /// A packet of `len` bytes that only finds out whether such a one arrives.
 priv fn Connection.write_mtu_probe(mut c: Connection, w: u64, len: u64, mut out: std.bytes.Bytes, now: u64) -> u64 needs { bquic.native.Native } {
+    c.sent_from = c.ways[w].local
+    c.sent_to = c.ways[w].remote
+    c.sent_mark = c.ways[w].net.ecn()
     let (pn, start) = (c.ways[w].nums.log.next(), out.len())
     let n = bquic.wire.pn_len(pn, c.ways[w].nums.acked)
     c.scraps[APP].clear()
