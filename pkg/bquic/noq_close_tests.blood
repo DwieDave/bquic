@@ -81,7 +81,8 @@ test "once the peer has ended the connection a packet that breaks the rules chan
             assert c.is_draining()
             if !together { c.read_packet(second.view_of(), end_at(1), end_at(0), 2_000)? }
             let out = std.bytes.Bytes.new()
-            assert c.is_draining() && c.write_packet(mut out, 2_000)? == 0
+            // That it heard the goodbye, once.
+            assert c.is_draining() && c.write_packet(mut out, 2_000)? > 0 && c.write_packet(mut out, 2_000)? == 0
             assert c.close_info() == .Some(CloseInfo { is_application: false, code: 0x0a, frame_type: 0, reason: "" })
         }
     }
@@ -264,5 +265,36 @@ test "a stateless reset that comes twice is told once" {
         assert p.ends[0].write_packet(mut packet, p.now)? > 0 && write_stateless_reset(key, packet.view_of(), mut out) > 0
         for _ in 0..2u64 { p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)? }
         assert p.news(0) == [.ConnectionClosed { is_application: false, code: 0 }]
+    }
+}
+
+/// noq: timely_graceful_close. RFC 9000, section 10.2.2, lets the other end answer a goodbye with one of its own.
+test "whoever says goodbye knows after one round trip that it was heard" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        let (bye, start) = (std.bytes.Bytes.new(), p.now)
+        assert p.ends[0].close(0, "done", mut bye, p.now)? > 0
+        p.put(1, bye)
+        assert p.wait(11) == .None
+        assert p.now - start == 11 * MS && !p.ends[0].is_closing()
+    }
+}
+
+/// noq: connection_close_sends_acks.
+test "a goodbye takes the ACKs along that are owed, so that the other end knows what arrived" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        let (out, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, "all there is", true)?
+        assert p.ends[0].write_packet(mut out, p.now)? > 0
+        p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)?
+        assert p.ends[1].stream_read(id, mut got, 100)?.fin
+        out.clear()
+        assert p.ends[1].close(0, "thanks", mut out, p.now)? > 0
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        assert p.news(0).contains(.StreamDelivered { id })
     }
 }

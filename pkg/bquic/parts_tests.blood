@@ -100,7 +100,11 @@ test "a client that leaves before the end of the handshake says so without its r
         p.ends[1].read_packet(bye.view_of(), end_at(1), end_at(0), p.now)?
         assert p.ends[1].close_info() == .Some(CloseInfo { is_application: false, code: 0x0c, frame_type: 0, reason: "" })
         assert p.ends[1].is_draining()
-        // Neither says another word.
+        // One word that it was heard, and no more.
+        let out = std.bytes.Bytes.new()
+        assert p.ends[1].write_packet(mut out, p.now)? > 0 && p.ends[1].write_packet(mut out, p.now)? == 0
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        assert p.ends[0].is_draining() && p.ends[0].close_info() == .None
         assert !p.flush()
         assert p.wait(5_000) == .None
         assert p.ends[0].life == .Closed && p.ends[1].life == .Closed

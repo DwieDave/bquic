@@ -220,6 +220,21 @@ priv fn Connection.drain(mut c: Connection, move why: CloseInfo, now: u64) {
     c.until = now + 3 * c.longest_pto()
 }
 
+/// The peer said goodbye. It gets one answer, so that it need not wait to know that it was heard (RFC 9000, section 10.2.2). Whoever
+/// said it first gets none back.
+priv fn Connection.on_bye(mut c: Connection, move why: CloseInfo, now: u64) {
+    if c.life == .Closing && !why.is_application && why.code == 0 {
+        // Only that ours was heard, and no reason of its own.
+        c.bye_owed = false
+        c.life = .Draining
+        c.until = now + 3 * c.longest_pto()
+        return
+    }
+    c.bye_owed = c.life == .Open
+    if c.bye_owed { c.bye = .Some(CloseInfo { is_application: false, code: 0, frame_type: 0, reason: "" }) }
+    c.drain(move why, now)
+}
+
 /// The server wants to see that we are where we say (RFC 9000, section 17.2.5).
 priv fn Connection.take_retry(mut c: Connection, pkt: [u8], h: bquic.wire.PacketHeader, now: u64) needs { bquic.native.Native } {
     if c.role is .Server || c.met || c.retry_scid != .None || h.dcid != c.ways[0].mine[0].cid || h.scid == c.first_dcid { return }
@@ -342,8 +357,8 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.F
         // Nothing to do: whatever we allow we have said already.
         .PathsBlocked { max } => { let _ = c.named(.Some(max))? },
         .PathCidsBlocked { path, .. } => { let _ = c.named(.Some(path))? },
-        .Close { code, frame, at, len } => c.drain(CloseInfo { is_application: false, code, frame_type: frame, reason: text_of(plain[at..at + len]) }, now),
-        .CloseByApp { code, at, len } => c.drain(CloseInfo { is_application: true, code, frame_type: 0, reason: text_of(plain[at..at + len]) }, now),
+        .Close { code, frame, at, len } => c.on_bye(CloseInfo { is_application: false, code, frame_type: frame, reason: text_of(plain[at..at + len]) }, now),
+        .CloseByApp { code, at, len } => c.on_bye(CloseInfo { is_application: true, code, frame_type: 0, reason: text_of(plain[at..at + len]) }, now),
         .HandshakeDone => {
             if c.role is .Server { fail Violation { code: 0x0a, why: "only a server says HANDSHAKE_DONE" } }
             c.confirm(now)

@@ -10,7 +10,7 @@ priv const COPIED: u64 = 300
 pub fn Connection.write_packet(mut c: Connection, mut out: std.bytes.Bytes, now_ns: u64) -> u64 needs { bquic.native.Native } fails { Error } {
     let now = std.num.max(c.clock, now_ns)
     c.clock = now
-    if c.life == .Closing && c.bye_owed {
+    if (c.life == .Closing || c.life == .Draining) && c.bye_owed {
         c.bye_owed = false
         return c.write_bye(mut out, now)
     }
@@ -543,6 +543,16 @@ fn Connection.write_bye(mut c: Connection, mut out: std.bytes.Bytes, now: u64) -
         // Before the end of the handshake a client cannot read 1-RTT packets, and we don't know how far it is.
         let open = if l == APP { c.app.write is .Some(_) && (c.tls_done || c.role is .Server) } else { c.can_write(l) }
         if !open { continue }
+        // What arrived is worth knowing: the last of a stream may have.
+        if l == APP {
+            for i in 0..c.ways.len() {
+                // The goodbye itself has to fit behind them.
+                let left = std.u64.saturating_sub(room, 150 + c.around(w, l) + c.scraps[l].len())
+                if c.ways[i].nums.got.ack_at() != NEVER { put_owed_ack(mut c.scraps[l], mut c.notes[l], mut c.ways[i].nums.got, mut c.nums, c.ways[i].id, c.multi, left / 2, now) }
+            }
+        } else if c.early[l].got.ack_at() != NEVER {
+            put_owed_ack(mut c.scraps[l], mut c.notes[l], mut c.early[l].got, mut c.nums, 0, false, 100, now)
+        }
         if why.is_application && l == APP {
             bquic.wire.put_close_by_app(mut c.scraps[l], why.code, short)
         } else if why.is_application {

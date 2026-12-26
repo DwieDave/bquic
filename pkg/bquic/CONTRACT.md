@@ -144,6 +144,8 @@ New, for the order of streams: `Connection.set_stream_priority(id, priority)`, h
 
 When the peer may open another stream: for each of its streams that is over, once the application is done with it. That is when it read the stream to its end, stopped or reset it itself, or, if the peer reset it, took its `StreamClosed`. Write afterwards, since the word to the peer is owed then. Streams left unread count against `initial_max_streams_*` for as long as they lie.
 
+When the peer says goodbye, one `write_packet` more has something to send: the answer, by which the peer knows at once that it was heard. Whoever said goodbye first is `is_draining` when that answer came, and need not wait any longer. It is no reason of the peer's: `close_info` stays empty.
+
 New, for settings: `TransportConfig.initial_rtt_ms`, `.initial_packet_size`, `.packet_size_search`, `.send_window` (all streams together), `.datagram_send_buffer` and `.datagram_receive_buffer` (bytes, each datagram counts 64 more than it is long). While connected: `Connection.set_max_streams(uni, n)`, `.set_receive_window(n)`, `.set_send_window(n)`; a limit that the peer was told is never taken back. `Connection.send_datagram(data, drop_oldest)`: without the second it fails with `WouldBlock` when full, and `Event.DatagramWritable` says when there is room. `TransportConfig.allow_spin` (the spin bit; off, where noq has it on), `.pad_packets` (each packet with more than an ACK as long as the path takes) and `.handshake_buffer`.
 
 New, to look at a connection: `Connection.path_stats(id)`. New, for the application's own keys: `Connection.export_keying_material(label, context, len)`.
