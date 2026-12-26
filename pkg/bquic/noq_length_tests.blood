@@ -220,3 +220,30 @@ test "when the server's first answer gets lost both ask again, in datagrams of 1
         assert p.now < 3_000 * MS
     }
 }
+
+/// Nothing of a full stream stands between a key and the line: not the window, not the pacer, not the stream's own bytes.
+test "a key pressed beside a full stream leaves at once" {
+    provide { bquic.native.Native } {
+        for how in [CongestionControl.Cubic, CongestionControl.Bbr] {
+            let p = on_line(TransportConfig { congestion_control: how }, Line { loses: 1, ..Line {} })?
+            defer p.part()
+            let (bulk, much, got) = (p.ends[0].open_bidi_stream()?, std.bytes.Bytes.zeroed(65_536), std.bytes.Bytes.new())
+            let (dice, next, pressed) = (Dice { state: 7 }, p.now + 500 * MS, 0u64)
+            while pressed < 30 {
+                while p.ends[0].stream_write(bulk, much.view_of(), false)? > 0 {}
+                let _ = p.step()?
+                got.clear()
+                let _ = try p.ends[1].stream_read(bulk, mut got, 10_000_000)
+                if p.now < next { continue }
+                pressed += 1
+                next = p.now + 20 * MS + dice.below(20 * MS)
+                // Everything that may go of the stream is gone, then comes the key.
+                let _ = p.flush()
+                let key = p.ends[0].open_uni_stream()?
+                let _ = p.ends[0].stream_write(key, "k", true)?
+                let _ = p.flush()
+                assert p.ends[0].stream_state(key)?.tx_fin_sent
+            }
+        }
+    }
+}
