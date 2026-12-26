@@ -1,0 +1,143 @@
+/// The second connection of a client: what becomes of it and of its 0-RTT, whatever happens to the first datagrams of either end.
+namespace bquic
+
+/// What the line does with one datagram: `Late` ones come after those that follow.
+@derive(Copy, Eq, Show)
+enum Luck { Goes, Lost, Twice, Late }
+
+/// What becomes of the 0-RTT. `Again`: refused by a server that asks for a second first message.
+@derive(Copy, Eq, Show)
+enum Early { Taken, Refused, Again }
+
+/// `before`: how many of the three things that the application does with its stream (open, write, finish) it does at once. The others
+/// follow when the server's answer to the 0-RTT is here. `slow`: the server reads nothing for a second, so that the client asks again.
+@derive(Copy, Show)
+struct Second { early: Early, before: u64, server: [Luck; 3], client: [Luck; 3], slow: bool, small_key: bool, len: u64 }
+
+const LUCKS: [Luck; 4] = [.Goes, .Lost, .Twice, .Late]
+const CASES: u64 = 3 * 4 * 64 * 7 * 2 * 2
+
+fn Second.nth(n: u64) -> Second {
+    let (k, early, before) = (n / 12, [Early.Taken, .Refused, .Again][n % 3], n / 3 % 4)
+    let (server, k) = ([LUCKS[k % 4], LUCKS[k / 4 % 4], LUCKS[k / 16 % 4]], k / 64)
+    let client: [Luck; 3] = match k % 7 {
+        0 => [.Goes, .Goes, .Goes],
+        // The second Initial overtakes the first.
+        1 => [.Late, .Goes, .Goes],
+        2 => [.Twice, .Twice, .Goes],
+        3 => [.Lost, .Goes, .Goes],
+        4 => [.Goes, .Lost, .Goes],
+        5 => [.Goes, .Late, .Lost],
+        _ => [.Goes, .Goes, .Goes],
+    }
+    // A server can only ask for another key where the client has named one that it did not send.
+    Second { early, before, server, client, slow: k % 7 == 6, small_key: k / 7 % 2 == 1 && early != .Again, len: if k / 14 % 2 == 0 { 10 } else { 20_000 } }
+}
+
+fn off(what: str) -> Error { .InvalidState { detail: what.clone() } }
+
+/// How long it took until the server had all, and the client all of it back.
+fn Second.run(s: Second) -> u64 needs { bquic.native.Native } fails { Error } {
+    let p = pair_up(early_config(), Line {}, 1, "echo", "echo")?
+    defer p.part()
+    p.shake_hands()?
+    p.run(500)?
+    let ticket = p.ends[0].next_ticket() ?? fail off("no ticket")
+    let key = if s.small_key { RawKeyConfig { groups: "X25519", ..raw_key(1, "echo") } } else { raw_key(1, "echo") }
+    let client = ClientTlsCtx.with_raw_key(key, std.crypto.ed25519_public([2; 32]))?
+    defer client.close()
+    // Another server than before knows no ticket.
+    if s.early != .Taken {
+        let other = ServerTlsCtx.with_raw_key(if s.early == .Again { RawKeyConfig { groups: "P-256", ..raw_key(2, "echo") } } else { raw_key(2, "echo") })?
+        std.mem.replace(mut p.ctx, move other).close()
+    }
+    let c = Connection.client_with_ticket(client, "", p.config, end_at(0), end_at(1), p.now, ticket.view_of())?
+    std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+    p.ends.push_linear(move c)
+    p.ways = [[], []]
+    if !p.ends[0].can_send_early() { fail off("nothing can go early") }
+    let (start, block, out) = (p.now, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for i in 0..s.len { block.push_byte((i % 251).to_u8()) }
+    let (did, id, wrote, sent, shook) = (0u64, bquic.wire.StreamId.from_raw(0) ?? fail off("no such id"), 0u64, [0u64, 0], [0u64, 0])
+    let (got, back, ended, opened) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), false, false)
+    while !ended {
+        if p.now > start + 20_000 * MS { fail off("it takes for ever") }
+        // The application, between what was read and what is written.
+        while did < 3 && (did < s.before || p.ends[0].early_taken() != .None) {
+            if did == 0 { id = p.ends[0].open_bidi_stream()? }
+            if did == 1 {
+                wrote = p.ends[0].stream_write(id, block.view_of(), false)?
+                if wrote != s.len { fail off("only $wrote bytes were taken") }
+            }
+            if did == 2 { let _ = p.ends[0].stream_write(id, "", true)? }
+            did += 1
+        }
+        for i in 0..p.ends.len_linear() {
+            loop {
+                out.clear()
+                if p.ends[i].write_packet(mut out, p.now)? == 0 { break }
+                let luck: Luck = if sent[i] >= 3 { .Goes } else if i == 0 { s.client[sent[i]] } else { s.server[sent[i]] }
+                sent[i] += 1
+                let at = if s.slow && i == 0 { std.num.max(p.now + 5 * MS, start + 1_000 * MS) } else { p.now + 5 * MS }
+                if luck == .Goes || luck == .Twice { p.ways[1 - i].push(Flying { at, bytes: out.clone(), mark: .NotEct }) }
+                if luck == .Twice || luck == .Late { p.ways[1 - i].push(Flying { at: at + 3 * MS, bytes: out.clone(), mark: .NotEct }) }
+            }
+        }
+        let _ = p.step()?
+        for i in 0..p.ends.len_linear() {
+            while p.ends[i].next_event() is .Some(e) {
+                match e {
+                    .HandshakeCompleted => shook[i] += 1,
+                    .StreamOpened { .. } => {
+                        if opened { fail off("the stream is opened twice") }
+                        opened = true
+                        if s.early != .Taken && !p.ends[1].is_handshake_completed() { fail off("what was refused was read") }
+                    },
+                    .StreamReset { .. } | .StreamStopSending { .. } | .ConnectionClosed { .. } => fail off("end $i hears $e"),
+                    .StreamReadable { id: x, .. } => {
+                        if i == 0 { ended = p.ends[0].stream_read(x, mut back, 100_000)?.fin } else {
+                            let from = got.len()
+                            let r = p.ends[1].stream_read(x, mut got, 100_000)?
+                            if p.ends[1].stream_write(x, got.view_of()[from..got.len()], r.fin)? != r.bytes_read { fail off("no room for the answer") }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    let took = p.now - start
+    if got.view_of() != block.view_of() || back.view_of() != block.view_of() { fail off("other bytes") }
+    p.run(3_000)?
+    for i in 0..2u64 {
+        while p.ends[i].next_event() is .Some(e) { if e is .HandshakeCompleted { shook[i] += 1 } }
+        if shook[i] != 1 { fail off("end $i heard ${shook[i]} times that the handshake is over") }
+        if p.ends[i].is_closed() || !p.ends[i].confirmed || p.ends[i].ways[0].net.stats().in_flight > 0 { fail off("end $i is not at rest") }
+    }
+    if p.ends[0].early_taken() != .Some(s.early == .Taken) { fail off("the client takes the 0-RTT for ${p.ends[0].early_taken()}") }
+    took
+}
+
+/// Every `every`th case. Gives the faults and the longest time.
+fn seconds(every: u64) -> (Vec<str>, u64) needs { bquic.native.Native } {
+    let (bad, n, most): (Vec<str>, u64, u64) = ([], 0, 0)
+    while n < CASES {
+        match try Second.nth(n).run() {
+            .Ok(took) => {
+                most = std.num.max(most, took)
+                // What went early and was thrown away fills the window, so that the client's last word may have to wait for the timer.
+                if took > 6_500 * MS { bad.push("case $n: ${took / MS} ms for ${Second.nth(n)}") }
+            },
+            .Err(e) => bad.push("case $n: $e in ${Second.nth(n)}"),
+        }
+        n += every
+    }
+    (bad, most)
+}
+
+test "a second connection comes about and its early stream arrives once, whatever befalls the first datagrams and whenever the 0-RTT is answered" {
+    provide { bquic.native.Native } {
+        // All of them were run once.
+        assert seconds(53).0 == []
+    }
+}
