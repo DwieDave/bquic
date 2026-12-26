@@ -26,6 +26,10 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#if defined(__linux__) && !defined(UDP_SEGMENT)
+#define UDP_SEGMENT 103
+#endif
+
 #define BQ_OK 0
 #define BQ_ERR_INVALID_ARG -1
 #define BQ_ERR_INVALID_STATE -5
@@ -176,10 +180,11 @@ int32_t bquic_udp_beside(int32_t fd, const bq_addr *remote) {
 
 #define BQ_UDP_BATCH_MAX 64u
 
-/* Room for what we ask of the system beside a packet, or tell it: its ECN bits, and which of our addresses it came to or
- * leaves from. They go with each packet, since a socket serves many connections and not every path takes the bits. */
+/* Room for what we ask of the system beside a packet, or tell it: its ECN bits, which of our addresses it came to or leaves
+ * from, and for how long the packets of one piece are. They go with each packet, since a socket serves many connections and
+ * not every path takes the bits. */
 typedef union {
-    char bytes[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct in6_pktinfo))];
+    char bytes[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct in6_pktinfo)) + CMSG_SPACE(sizeof(uint16_t))];
     struct cmsghdr head;
 } bq_notes;
 
@@ -301,6 +306,19 @@ int32_t bquic_udp_recv_each(int32_t fd, uint8_t *buf, size_t slot_stride, uint32
     return BQ_OK;
 }
 
+#ifdef __linux__
+/* No UDP packet over IPv4 holds more, nor does a piece. */
+#define BQ_PIECE_MAX 65507u
+
+/* How many of the packets can go as one piece, and its length: all as long as the first, only the last may be shorter. */
+static size_t bq_piece(const uint32_t *lens, size_t count, size_t *len) {
+    size_t n = 1;
+    *len = lens[0];
+    while (n < count && lens[n] > 0 && lens[n] <= lens[0] && lens[n - 1] == lens[0] && *len + lens[n] <= BQ_PIECE_MAX) *len += lens[n++];
+    return n;
+}
+#endif
+
 int32_t bquic_udp_send_batch(
     int32_t fd,
     const bq_addr *remote,
@@ -354,6 +372,28 @@ int32_t bquic_udp_send_batch(
     *sent_out = (size_t)n;
     return BQ_OK;
 #elif defined(__linux__)
+    size_t whole = 0, alike = bq_piece(lens, count, &whole);
+    if (alike > 1) {
+        /* One way through the system for all of them. It cuts them apart at the end, or the network card does. */
+        bq_notes with = notes;
+        uint16_t each = (uint16_t)lens[0];
+        struct iovec iov = { .iov_base = (void *)buf, .iov_len = whole };
+        struct msghdr piece;
+        memset(&piece, 0, sizeof(piece));
+        piece.msg_name = msg_name;
+        piece.msg_namelen = slen;
+        piece.msg_iov = &iov;
+        piece.msg_iovlen = 1;
+        piece.msg_control = &with;
+        piece.msg_controllen = bq_put_note(&with, notes_len, IPPROTO_UDP, UDP_SEGMENT, &each, sizeof(each));
+        if (sendmsg(fd, &piece, MSG_DONTWAIT) >= 0) {
+            *sent_out = alike;
+            return BQ_OK;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) return BQ_OK;
+        /* An old system, a card or a tunnel that cannot, or a path for shorter packets: then each by itself.
+         * note: it is asked again for the next piece, at the price of one call. */
+    }
     struct iovec iovs[BQ_UDP_BATCH_MAX];
     struct mmsghdr hdrs[BQ_UDP_BATCH_MAX];
     size_t off = 0;

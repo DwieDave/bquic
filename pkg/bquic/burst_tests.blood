@@ -288,3 +288,20 @@ test "packets from different addresses of ours go apart, and a socket with one a
         assert one_at(to, std.sys.SocketAddr.unspecified(place(to)?.port()))? == (place(to)?, place(from)?)
     }
 }
+
+test "more packets than one piece can hold arrive in their order" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (from, to) = (udp()?, udp()?)
+        defer close(move from)
+        defer close(move to)
+        tune(from)
+        tune(to)
+        let sizes = [1_200u64; 64]
+        sizes[63] = 7
+        let out = packets(sizes, place(to)?)
+        assert out.alike(0) == 64
+        out.send(from, 0, 64)
+        let all = arrivals(to, 64) { mut b => (try b.receive(to)).is_ok() }?
+        assert [c.first.to_u64() for c in all] == [i for i in 0..64u64] && all[62].len == 1_200 && all[63].len == 7
+    }
+}

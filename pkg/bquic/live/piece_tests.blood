@@ -1,0 +1,73 @@
+/// What only Linux does: several packets in one piece, and what becomes of them when it refuses. Here and not beside the C, as
+/// it needs sockets and their options.
+namespace bquic.live
+
+priv const NONE: bquic.native.Addr = bquic.native.Addr { ip: [0; 16], scope_id: 0, port: 0, family: 0, ecn: 0 }
+
+/// Sends packets of these sizes, each full of its own number, to ::1 as a caller does that goes on behind what cannot go.
+priv fn send_all(fd: std.os.Fd, port: u16, sizes: [u32]) -> Vec<u64> needs { bquic.native.Native } {
+    let (bytes, calls): (Vec<u8>, Vec<u64>) = ([], [])
+    for i in 0..sizes.len() { for _ in 0..sizes[i] { bytes.push(i.to_u8()) } }
+    let (to, any) = (bquic.native.Addr { ip: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], port, family: 6, ..NONE }, NONE)
+    let (i, at) = (0u64, 0u64)
+    while i < sizes.len() {
+        let sent = std.ffi.CSize.from_u64(0)
+        let _ = bquic.native.Native.udp_send_batch(fd.borrow().raw_fd(), mut to, mut any, bytes.view_of()[at..bytes.len()], sizes[i..sizes.len()], std.ffi.CSize.from_u64(sizes.len() - i), mut sent)
+        calls.push(sent.to_u64())
+        for _ in 0..std.num.max(sent.to_u64(), 1) {
+            at += sizes[i].to_u64()
+            i += 1
+        }
+    }
+    calls
+}
+
+/// The first byte of each packet that comes within a moment, and how long it is.
+priv fn take_all(fd: std.os.Fd) -> Vec<(u8, u32)> needs { bquic.native.Native, std.sys.Clock } {
+    let (all, until): (Vec<(u8, u32)>, u64) = ([], std.sys.Clock.now() + 100_000_000)
+    let (bytes, sizes, addrs, locals): (Vec<u8>, Vec<u32>, Vec<bquic.native.Addr>, Vec<bquic.native.Addr>) = (Vec.filled(64 * 2_048, 0), Vec.filled(64, 0), Vec.filled(64, NONE), Vec.filled(64, NONE))
+    while std.sys.Clock.now() < until {
+        let got = std.ffi.CSize.from_u64(0)
+        let _ = bquic.native.Native.udp_recv_batch(fd.borrow().raw_fd(), mut bytes.items.slice_mut(0, 64 * 2_048), std.ffi.CSize.from_u64(2_048), mut sizes.items.slice_mut(0, 64), mut addrs.items.slice_mut(0, 64), mut locals.items.slice_mut(0, 64), std.ffi.CSize.from_u64(64), mut got)
+        for i in 0..got.to_u64() { all.push((bytes[i * 2_048], sizes[i])) }
+    }
+    all
+}
+
+priv fn udp6() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost_v6(0))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+test "a piece that the system refuses goes packet by packet, and none is lost" {
+    if !std.os.linux() { return }
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
+        let (from, to) = (udp6()?, udp6()?)
+        defer std.sys.Net.close_quiet(move from)
+        defer std.sys.Net.close_quiet(move to)
+        let port = std.sys.Net.local_port(to)?
+        let want = [(0u8, 1_200u32), (1, 1_200), (2, 1_200), (3, 1_200), (4, 300)]
+        assert send_all(from, port, [1_200, 1_200, 1_200, 1_200, 300]) == [5] && take_all(to) == want
+        // UDP_NO_CHECK6_TX: whoever sends without checksums cannot have a piece cut apart (EINVAL).
+        let _ = std.os.Libc.setsockopt(from.borrow().raw_fd(), 17, 101, std.os.SockOpt { value: 1 }, 4)?
+        let _ = std.os.Libc.setsockopt(to.borrow().raw_fd(), 17, 102, std.os.SockOpt { value: 1 }, 4)?
+        assert send_all(from, port, [1_200, 1_200, 1_200, 1_200, 300]) == [5] && take_all(to) == want
+    }
+}
+
+test "of a piece too long for the path all that fits still goes" {
+    if !std.os.linux() { return }
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
+        let (from, to) = (udp6()?, udp6()?)
+        defer std.sys.Net.close_quiet(move from)
+        defer std.sys.Net.close_quiet(move to)
+        let port = std.sys.Net.local_port(to)?
+        bquic.native.Native.whole_udp_fd(from.borrow().raw_fd())
+        // IPV6_MTU: 1,400 bytes with the headers, which are 48.
+        let _ = std.os.Libc.setsockopt(from.borrow().raw_fd(), 41, 24, std.os.SockOpt { value: 1_400 }, 4)?
+        let _ = send_all(from, port, [1_353, 1_353, 1_353, 300, 1_352, 1_352, 1_352])
+        assert take_all(to) == [(3u8, 300u32), (4, 1_352), (5, 1_352), (6, 1_352)]
+    }
+}
