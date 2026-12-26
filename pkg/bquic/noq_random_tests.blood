@@ -1,0 +1,457 @@
+/// What noq 1.7.0 found with random steps on two connections (`noq-proto/src/tests/proptests.rs`), asked of bquic: each sequence that once
+/// broke noq, and then random ones of our own. Written anew from what each sequence is.
+namespace bquic
+
+/// What may happen. `by`: 0 is the client, 1 the server. `to`: which of the peer's addresses. `nth`: of the paths that are open.
+@derive(Copy, Show)
+enum Step {
+    Open { to: u64, backup: bool }
+    Shut { by: u64, nth: u64 }
+    Status { by: u64, nth: u64, backup: bool }
+    /// This end reads what is there, does what is due, and writes.
+    Turn { by: u64 }
+    /// Time goes on to the next thing that happens.
+    Wait
+    /// What flies to this end gets lost.
+    Lose { by: u64 }
+    /// The first that flies to this end comes last.
+    Swap { by: u64 }
+    Keys { by: u64 }
+    /// This address of `by` is another one from now on, and only the others notice.
+    Move { by: u64, at: u64 }
+    Bye { by: u64 }
+    Name { by: u64, at: u64 }
+    Reach
+    Say { by: u64, uni: bool, len: u64, fin: bool }
+    Hear { by: u64 }
+    Reset { by: u64 }
+    Stop { by: u64 }
+}
+
+/// Two ends with several addresses each. A packet leaves from whichever address leads to where it goes, as with a socket that is
+/// bound to none.
+linear struct Maze {
+    ends: Vec<Connection>,
+    ctx: ServerTlsCtx,
+    config: TransportConfig,
+    air: [Vec<Parcel>; 2],
+    now: u64,
+    /// What each end takes for its addresses, and what the others see.
+    own: [Vec<std.sys.SocketAddr>; 2],
+    shown: [Vec<std.sys.SocketAddr>; 2],
+    /// Which address of the peer leads to this one.
+    from: [Vec<u64>; 2],
+    moves: u64,
+    /// How often an end wanted to be called again at once, and that a hundred times in a row.
+    stood: u64,
+    sent: u64,
+    /// The last stream that each end opened.
+    last: [Option<bquic.wire.StreamId>; 2],
+}
+
+/// How the addresses are linked: each with its counterpart, or all of the peer's with the first one only, so that the way back from the
+/// others is another than the way there.
+@derive(Copy, Show)
+enum Links { Pairs, First, TwoToOne }
+
+priv fn spot(n: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.parse("192.0.2.$n:9") ?? end_at(n) }
+
+fn maze(links: Links, nat: bool) -> Maze needs { bquic.native.Native } fails { Error } {
+    let config = TransportConfig { max_paths: 8, path_idle_ms: 15_000, path_keep_alive_ms: 5_000, max_peer_addresses: if nat { 32 } else { 0 } }
+    let Pair { ends, ctx, .. } = pair_up(config, Line {}, 1, "echo", "echo")?
+    let own: [Vec<std.sys.SocketAddr>; 2] = [[end_at(0), spot(1), spot(2)], [end_at(1), spot(11), spot(12)]]
+    let from: [Vec<u64>; 2] = match links { .Pairs => [[0, 1, 2], [0, 1, 2]], .First => [[0, 0, 0], [0, 0, 0]], .TwoToOne => [[0, 0], [0]] }
+    let m = Maze { ends: move ends, ctx: move ctx, config, air: [[], []], now: 1_000, shown: [own[0].clone(), own[1].clone()], own: move own, from: move from, moves: 0, stood: 0, sent: 0, last: [.None, .None] }
+    errdefer m.part()
+    m.rest(1_000)?
+    assert m.ends[0].is_handshake_completed() && m.ends[1].is_handshake_completed()
+    m
+}
+
+fn Maze.part(move m: Maze) needs { bquic.native.Native } {
+    let Maze { ends, ctx, .. } = move m
+    std.Vec.drain_with(move ends) { move c => c.destroy() }
+    ctx.close()
+}
+
+/// What end `by` sends to `to`: at which of the peer's addresses it comes in, and from where as the peer sees it.
+fn Maze.route(m: Maze, by: u64, to: std.sys.SocketAddr) -> Option<(std.sys.SocketAddr, std.sys.SocketAddr)> {
+    let peer = 1 - by
+    for k in 0..m.from[peer].len() {
+        if m.shown[peer][k] == to { return .Some((m.own[peer][k], m.shown[by][m.from[peer][k]])) }
+    }
+    .None
+}
+
+/// One end's turn. An end that has given up in silence is no error.
+fn Maze.turn(mut m: Maze, by: u64) needs { bquic.native.Native } fails { Error } {
+    let later: Vec<Parcel> = []
+    for f in std.mem.replace(mut m.air[by], []) {
+        if f.at > m.now {
+            later.push(Parcel { at: f.at, from: f.from, to: f.to, bytes: f.bytes.clone() })
+        } else if by == m.ends.len_linear() {
+            let made = Connection.server_with_tls(m.ctx, f.bytes.view_of(), m.config, f.to, f.from, m.now)?
+            m.ends.push_linear(move made)
+        } else {
+            m.ends[by].read_packet(f.bytes.view_of(), f.to, f.from, m.now)?
+        }
+    }
+    m.air[by] = move later
+    if by >= m.ends.len_linear() { return }
+    if (m.ends[by].next_expiry_ns() ?? std.u64.MAX) <= m.now && (try m.ends[by].handle_expiry(m.now)) is .Err(e) && !(e is .Timeout) { fail e }
+    let out = std.bytes.Bytes.new()
+    for n in 0..1_000u64 {
+        out.clear()
+        if m.ends[by].write_packet(mut out, m.now)? == 0 { return }
+        m.sent += 1
+        if m.route(by, m.ends[by].addressed().1) is .Some((to, from)) { m.air[1 - by].push(Parcel { at: m.now + MS, from, to, bytes: out.clone() }) }
+    }
+    fail .InvalidState { detail: "it never stops writing" }
+}
+
+/// When something happens next.
+fn Maze.next(m: Maze) -> u64 {
+    let at = std.u64.MAX
+    for i in 0..m.ends.len_linear() { at = std.num.min(at, m.ends[i].next_expiry_ns() ?? std.u64.MAX) }
+    for i in 0..2u64 { for f in m.air[i] { at = std.num.min(at, f.at) } }
+    at
+}
+
+/// Lets `ms` go by.
+fn Maze.rest(mut m: Maze, ms: u64) needs { bquic.native.Native } fails { Error } {
+    let (until, stands) = (m.now + ms * MS, 0u64)
+    loop {
+        m.turn(0)?
+        m.turn(1)?
+        let at = m.next()
+        if at > until {
+            m.now = until
+            return
+        }
+        stands = if at > m.now { 0 } else { stands + 1 }
+        if stands > 100 { m.stood += 1 }
+        // Then a clock goes on all the same.
+        m.now = std.num.max(m.now, at) + (if stands > 100 { MS } else { 0 })
+    }
+}
+
+/// The path of end `by` that a step names.
+priv fn Maze.path(m: Maze, by: u64, nth: u64) -> Option<u32> {
+    let all = m.ends[by].paths()
+    if all.is_empty() { return .None }
+    .Some(all[std.num.min(nth, all.len() - 1)].id)
+}
+
+/// Does `step`. That the application may be told no is part of it.
+fn Maze.take(mut m: Maze, step: Step) needs { bquic.native.Native } fails { Error } {
+    let now = m.now
+    match step {
+        .Open { to, backup } => {
+            if to >= m.from[1].len() { return }
+            let _ = try m.ends[0].open_path(m.own[0][m.from[1][to]], m.shown[1][to], backup, now)
+        },
+        .Shut { by, nth } => { if m.path(by, nth) is .Some(id) { let _ = try m.ends[by].close_path(id, PATH_NOT_WANTED, now) } },
+        .Status { by, nth, backup } => { if m.path(by, nth) is .Some(id) { let _ = try m.ends[by].set_path_backup(id, backup) } },
+        .Turn { by } => m.turn(by)?,
+        .Wait => {
+            let at = m.next()
+            if at < std.u64.MAX { m.now = std.num.max(now, at) }
+        },
+        .Lose { by } => m.air[by].clear(),
+        .Swap { by } => {
+            if m.air[by].len() < 2 { return }
+            let f = m.air[by].remove(0) ?? fail Error.InvalidState { detail: "nothing flies" }
+            f.at = m.air[by][m.air[by].len() - 1].at
+            m.air[by].push(move f)
+        },
+        .Keys { by } => { let _ = try m.ends[by].initiate_key_update(now) },
+        .Move { by, at } => {
+            if at >= m.shown[by].len() { return }
+            m.moves += 1
+            m.shown[by][at] = spot(20 + m.moves)
+        },
+        .Bye { by } => {
+            let out = std.bytes.Bytes.new()
+            let _ = try m.ends[by].close(0, "", mut out, now)
+            if !out.is_empty() && m.route(by, m.ends[by].addressed().1) is .Some((to, from)) { m.air[1 - by].push(Parcel { at: now + MS, from, to, bytes: move out }) }
+        },
+        .Name { by, at } => { if at < m.shown[by].len() { let _ = try m.ends[by].add_address(m.shown[by][at]) } },
+        .Reach => { let _ = try m.ends[0].reach_out(now) },
+        .Say { by, uni, len, fin } => {
+            let made = if uni { try m.ends[by].open_uni_stream() } else { try m.ends[by].open_bidi_stream() }
+            if made is .Ok(id) { m.last[by] = .Some(id) }
+            if m.last[by] is .Some(id) { let _ = try m.ends[by].stream_write(id, std.bytes.Bytes.zeroed(len).view_of(), fin) }
+        },
+        .Hear { by } => {
+            let got = std.bytes.Bytes.new()
+            if m.last[1 - by] is .Some(id) { let _ = try m.ends[by].stream_read(id, mut got, 100_000) }
+        },
+        .Reset { by } => { if m.last[by] is .Some(id) { let _ = try m.ends[by].stream_reset(id, 7) } },
+        .Stop { by } => { if m.last[1 - by] is .Some(id) { let _ = try m.ends[by].stream_stop_sending(id, 7) } },
+    }
+}
+
+/// What has to hold whatever happened: neither end takes the other for a liar, both come to rest, and either they talk both ways or both
+/// find out that it is over. Gives whether they talk.
+fn Maze.holds(mut m: Maze) -> bool needs { bquic.native.Native } fails { Error } {
+    m.rest(60_000)?
+    let before = m.sent
+    m.rest(30_000)?
+    // Every five seconds a question and its answer on each path, from both sides.
+    let most: u64 = 10
+    for i in 0..2u64 {
+        most += 24 * m.ends[i].paths().len()
+        if m.ends[i].close_info() is .Some(why) && !why.is_application { fail .InvalidState { detail: "one end takes the other for a liar" } }
+    }
+    if m.sent - before > most { fail .InvalidState { detail: "they do not come to rest" } }
+    if !m.ends[0].is_closed() && !m.ends[1].is_closed() {
+        for by in 0..2u64 {
+            let id = m.ends[by].open_uni_stream()?
+            let _ = m.ends[by].stream_write(id, "a word", true)?
+            m.rest(5_000)?
+            let got = std.bytes.Bytes.new()
+            let .Ok(r) = try m.ends[1 - by].stream_read(id, mut got, 100) else { fail .InvalidState { detail: "a word does not arrive" } }
+            if !r.fin || got.view_of() != b"a word" { fail .InvalidState { detail: "half a word arrives" } }
+        }
+        return true
+    }
+    m.rest(60_000)?
+    if !m.ends[0].is_closed() || !m.ends[1].is_closed() { fail .InvalidState { detail: "one end does not notice that the other is gone" } }
+    false
+}
+
+/// Whether they still talk after `steps`.
+fn after(links: Links, nat: bool, steps: [Step]) -> bool needs { bquic.native.Native } fails { Error } {
+    let m = maze(links, nat)?
+    defer m.part()
+    for s in steps { m.take(s)? }
+    let goes_on = m.holds()?
+    // Nothing was ever due that could not be done.
+    assert m.stood == 0
+    goes_on
+}
+
+/// Whether `steps` may be the end of the connection: somebody closed it, the server is elsewhere and the client cannot know, or each end gave
+/// up the other's last path.
+fn may_end(steps: [Step]) -> bool {
+    let shut = [false, false]
+    for s in steps {
+        if s is .Bye { .. } | .Move { by: 1, .. } { return true }
+        if s is .Shut { by, .. } { shut[by] = true }
+    }
+    shut[0] && shut[1]
+}
+
+/// Steps by chance, always the same for a `seed`.
+fn by_chance(seed: u64) -> (Links, bool, Vec<Step>) {
+    let dice = Dice { state: seed * 7_919 + 1 }
+    for _ in 0..8u64 { let _ = dice.below(2) }
+    let links: Links = match dice.below(4) { 0 => .First, 1 => .TwoToOne, _ => .Pairs }
+    let nat = dice.below(2) == 0
+    let steps: Vec<Step> = []
+    for _ in 0..1 + dice.below(60) {
+        let (by, at, yes) = (dice.below(2), dice.below(3), dice.below(2) == 0)
+        steps.push(match dice.below(24) {
+            0 | 1 | 2 => .Open { to: at, backup: yes },
+            3 | 4 => .Shut { by, nth: at },
+            5 => .Status { by, nth: at, backup: yes },
+            6 | 7 | 8 | 9 => .Turn { by },
+            10 | 11 | 12 => .Wait,
+            13 => .Lose { by },
+            14 => .Swap { by },
+            15 => .Keys { by },
+            16 => .Move { by, at },
+            17 => if dice.below(8) == 0 { .Bye { by } } else { .Wait },
+            18 => .Name { by, at },
+            19 => .Reach,
+            20 | 21 => .Say { by, uni: yes, len: dice.below(10_000), fin: at == 0 },
+            22 => .Hear { by },
+            _ => if yes { .Reset { by } } else { .Stop { by } },
+        })
+    }
+    (links, nat, move steps)
+}
+
+/// noq: regression_unset_packet_acked.
+test "the first path is given up for a second one between the same addresses, and the answers get lost" {
+    provide { bquic.native.Native } {
+        assert after(.First, false, [.Open { to: 0, backup: false }, .Shut { by: 0, nth: 0 }, .Turn { by: 0 }, .Wait, .Turn { by: 1 }, .Lose { by: 0 }])?
+    }
+}
+
+/// noq: regression_invalid_key.
+test "a second path to the same address is opened while the first one of them is on its way" {
+    provide { bquic.native.Native } {
+        assert after(.First, false, [.Open { to: 0, backup: false }, .Wait, .Turn { by: 0 }, .Open { to: 0, backup: false }])?
+    }
+}
+
+/// noq: regression_invalid_key2.
+test "whoever has closed the connection can neither open nor close a path, and nothing breaks" {
+    provide { bquic.native.Native } {
+        assert !after(.Pairs, false, [.Bye { by: 0 }, .Wait, .Turn { by: 0 }, .Open { to: 0, backup: false }, .Shut { by: 0, nth: 0 }])?
+    }
+}
+
+/// noq: regression_key_update_error.
+test "the server changes its keys while a path is being opened" {
+    provide { bquic.native.Native } {
+        assert after(.First, false, [.Open { to: 0, backup: false }, .Turn { by: 0 }, .Keys { by: 1 }])?
+    }
+}
+
+/// noq: regression_never_idle.
+test "the client gives up its first path for one whose answers come from elsewhere, and the server makes the first a backup" {
+    provide { bquic.native.Native } {
+        // Whether they still talk depends on what the client makes of answers from another address of the server.
+        let _ = after(.First, false, [.Open { to: 1, backup: false }, .Status { by: 1, nth: 0, backup: true }, .Shut { by: 0, nth: 0 }])?
+    }
+}
+
+/// noq: regression_never_idle2.
+test "the same with a backup, and what the client says about both gets lost" {
+    provide { bquic.native.Native } {
+        // Whether they still talk depends on what the client makes of answers from another address of the server.
+        let _ = after(.First, false, [.Open { to: 1, backup: true }, .Shut { by: 0, nth: 0 }, .Turn { by: 0 }, .Lose { by: 1 }, .Status { by: 0, nth: 0, backup: false }])?
+    }
+}
+
+/// noq: regression_packet_number_space_missing.
+test "two backups are opened, their first packets get lost, and the first path is given up" {
+    provide { bquic.native.Native } {
+        assert after(.Pairs, false, [.Open { to: 0, backup: true }, .Open { to: 0, backup: true }, .Turn { by: 0 }, .Lose { by: 1 }, .Shut { by: 0, nth: 0 }])?
+    }
+}
+
+/// noq: regression_peer_failed_to_respond_with_path_abandon.
+test "the client gives up its first path for one whose answers come from elsewhere" {
+    provide { bquic.native.Native } {
+        // Whether they still talk depends on what the client makes of answers from another address of the server.
+        let _ = after(.First, false, [.Open { to: 1, backup: false }, .Shut { by: 0, nth: 0 }])?
+    }
+}
+
+/// noq: regression_peer_failed_to_respond_with_path_abandon2.
+test "the server closes the connection, that gets lost, and the client gives up a path" {
+    provide { bquic.native.Native } {
+        assert !after(.Pairs, false, [.Open { to: 0, backup: false }, .Turn { by: 0 }, .Bye { by: 1 }, .Lose { by: 1 }, .Wait, .Turn { by: 1 }, .Shut { by: 0, nth: 0 }, .Turn { by: 1 }, .Lose { by: 0 }])?
+    }
+}
+
+/// noq: regression_path_validation.
+test "the server gives up the first path although the others do not lead back" {
+    provide { bquic.native.Native } {
+        // Whether they still talk depends on what the client makes of answers from another address of the server.
+        let _ = after(.First, false, [.Open { to: 1, backup: false }, .Turn { by: 0 }, .Wait, .Turn { by: 1 }, .Open { to: 1, backup: false }, .Shut { by: 1, nth: 0 }])?
+    }
+}
+
+/// noq: regression_never_idle3.
+test "the server has closed, the client did not hear it and goes from one path to the next" {
+    provide { bquic.native.Native } {
+        assert !after(.Pairs, false, [.Bye { by: 1 }, .Turn { by: 1 }, .Lose { by: 0 }, .Open { to: 0, backup: false }, .Shut { by: 0, nth: 0 }, .Wait])?
+    }
+}
+
+/// noq: regression_frame_encoding_error.
+test "two paths are opened and the first is given up, all at once" {
+    provide { bquic.native.Native } {
+        assert after(.Pairs, false, [.Open { to: 1, backup: false }, .Open { to: 0, backup: false }, .Shut { by: 0, nth: 0 }])?
+    }
+}
+
+/// noq: regression_there_should_be_at_least_one_path.
+test "the client gets another address and closes the connection" {
+    provide { bquic.native.Native } {
+        assert !after(.Pairs, false, [.Move { by: 0, at: 0 }, .Bye { by: 0 }])?
+    }
+}
+
+/// noq: regression_conn_never_idle5.
+test "the server's address changes, and the client opens a path to the new one" {
+    provide { bquic.native.Native } {
+        assert after(.Pairs, false, [.Move { by: 1, at: 0 }, .Open { to: 0, backup: false }])?
+    }
+}
+
+/// noq: regression_peer_ignored_path_abandon.
+test "the client gets another address just when the server gives up the second path" {
+    provide { bquic.native.Native } {
+        assert after(.Pairs, false, [.Open { to: 0, backup: false }, .Turn { by: 0 }, .Status { by: 0, nth: 0, backup: true }, .Wait, .Turn { by: 1 }, .Move { by: 0, at: 0 }, .Shut { by: 1, nth: 1 }])?
+    }
+}
+
+/// noq: regression_never_idle4.
+test "the client's address changes twice while it goes from one path to the next" {
+    provide { bquic.native.Native } {
+        assert after(.TwoToOne, false, [.Open { to: 0, backup: true }, .Status { by: 0, nth: 0, backup: true }, .Turn { by: 0 }, .Lose { by: 1 }, .Move { by: 0, at: 0 }, .Wait, .Shut { by: 0, nth: 0 }, .Turn { by: 0 }, .Move { by: 0, at: 0 }])?
+    }
+}
+
+/// noq: regression_infinite_loop.
+test "two paths are opened and the server's first address changes" {
+    provide { bquic.native.Native } {
+        assert after(.Pairs, false, [.Open { to: 0, backup: false }, .Open { to: 1, backup: false }, .Move { by: 1, at: 0 }])?
+    }
+}
+
+/// noq: regression_qnt_revalidating_path_forever.
+test "a round of questions to an address of the server that has just changed" {
+    provide { bquic.native.Native } {
+        assert !after(.Pairs, true, [.Name { by: 1, at: 0 }, .Turn { by: 1 }, .Wait, .Turn { by: 0 }, .Move { by: 1, at: 0 }, .Name { by: 0, at: 0 }, .Reach])?
+    }
+}
+
+/// noq: regression_migration_probing_loop.
+test "the client's address changes before and after it goes from one path to the next" {
+    provide { bquic.native.Native } {
+        assert after(.Pairs, true, [.Open { to: 0, backup: false }, .Move { by: 0, at: 0 }, .Turn { by: 0 }, .Shut { by: 0, nth: 0 }, .Move { by: 0, at: 0 }])?
+    }
+}
+
+/// noq: regression_challenge_resend_loop.
+test "one path after the other is opened to an address whose answers come from elsewhere" {
+    provide { bquic.native.Native } {
+        assert after(.First, false, [.Open { to: 1, backup: false }, .Open { to: 0, backup: false }, .Turn { by: 0 }, .Open { to: 1, backup: false }, .Lose { by: 1 }, .Turn { by: 0 }, .Wait, .Turn { by: 0 }, .Turn { by: 1 }, .Open { to: 1, backup: false }, .Shut { by: 0, nth: 0 }, .Turn { by: 0 }, .Open { to: 1, backup: false }, .Wait])?
+    }
+}
+
+/// noq: random_interaction.
+test "whatever happens to the paths, both ends talk on or both come to an end" {
+    provide { bquic.native.Native } {
+        let talked: u64 = 0
+        for seed in 0..300u64 {
+            let (links, nat, steps) = by_chance(seed)
+            let goes_on = after(links, nat, steps) catch { e => {
+                dbg("seed $seed")
+                fail e
+            } }
+            if !goes_on && !may_end(steps) { dbg("seed $seed") }
+            assert goes_on || may_end(steps)
+            if goes_on { talked += 1 }
+        }
+        assert talked * 2 > 300
+    }
+}
+
+/// The question on the second path is due, and what the client sent to a server that is gone fills the window.
+test "a question that finds no room in the window does not call for a turn again and again" {
+    provide { bquic.native.Native } {
+        let m = maze(.Pairs, false)?
+        defer m.part()
+        for s in [Step.Open { to: 0, backup: true }, .Move { by: 1, at: 0 }, .Say { by: 0, uni: true, len: 9_000, fin: true }] { m.take(s)? }
+        m.rest(40_000)?
+        assert m.stood == 0
+    }
+}
+
+/// The server's ACK for a path that was given up can only go on one whose new address the client has not proven, and there is no room.
+test "an ACK that cannot leave yet does not call for a turn again and again" {
+    provide { bquic.native.Native } {
+        let m = maze(.Pairs, false)?
+        defer m.part()
+        for s in [Step.Open { to: 0, backup: false }, .Turn { by: 0 }, .Status { by: 0, nth: 0, backup: true }, .Wait, .Turn { by: 1 }, .Move { by: 0, at: 0 }, .Shut { by: 1, nth: 1 }] { m.take(s)? }
+        m.rest(5_000)?
+        assert m.stood == 0
+    }
+}

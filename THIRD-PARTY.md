@@ -18,8 +18,9 @@ The source is written from the RFCs and drafts of the IETF, except what the tabl
 |---|---|
 | Constants, tables, test vectors and algorithms of QUIC, its recovery, CUBIC, HyStart++ and BBR | the RFCs and drafts that the source names where it uses them |
 | Numbers of frames and transport parameters, the order of their fields and which values are refused, for multipath, address discovery and NAT traversal; for NAT traversal also 9 questions for each address and round, the first pause of a tenth of the initial round trip and 2 seconds as the longest | noq-proto 1.7.0, the QUIC of [iroh](https://github.com/n0-computer/iroh), MIT or Apache-2.0. Read for what it does and which numbers it uses; no code was copied. Five numbers of `recovery` are the same as there: 64 ranges in an ACK, 3 losses until a path counts as too narrow, 20 bytes as the end of the search, and 2 and 10 ms as the least and the most that the pacer makes up for after a late wake |
-| The situations that `pkg/bquic/noq_paths_tests.blood` and `noq_close_tests.blood` try, and some in the other tests that name noq | noq-proto 1.7.0, `src/tests/multipath.rs` and `src/tests/mod.rs`, MIT or Apache-2.0. Written anew; no code was copied |
+| The situations that `pkg/bquic/noq_*_tests.blood` try, and some in the other tests that name noq | noq-proto 1.7.0, `src/tests` and the tests beside its code, MIT or Apache-2.0. Written anew; no code was copied |
 | The names and the order of the frame counters in `FrameStats` | noq-proto 1.7.0, `FrameStats`, MIT or Apache-2.0, so that whoever knows them there finds them here |
+| 2 seconds as the longest wait between two timeouts, 1 where a silence of 25 seconds or less ends the connection, one and a half round trips on a slow line; 65,536 callers, 10 MiB for each and 100 MiB for all; 15 seconds and two weeks for tokens | noq-proto 1.7.0, MIT or Apache-2.0; numbers only |
 | An ACK after ten packets | what biroh sets on ngtcp2 |
 | An ACK after an eighth of the round trip at the latest | ngtcp2 1.27.0, as measured from outside |
 

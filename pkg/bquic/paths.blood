@@ -54,7 +54,7 @@ fn new_net(role: bquic.wire.Role, config: TransportConfig, now: u64) -> bquic.re
 fn blank_way(id: u32, stage: Stage, move net: bquic.recovery.Path, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) -> Way {
     Way {
         id, stage, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [], mine_next: 0, theirs: [], retired_to: 0
-        proven: false, before: .None, came: 0, went: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, spin: 0, stuck: false, phase_from: .None, pace_at: NEVER
+        proven: false, before: .None, came: 0, went: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, spin: 0, stuck: false, full: false, phase_from: .None, pace_at: NEVER
         answer: .None, asked: [], ask_at: NEVER, asks: 0, asked_wide: false, told: false, ping: false, heard_at: now, kept_at: now
         backup: false, status_seq: 0, their_backup: false, their_seq: .None, tell: false, seen_seq: .None, seen_as: .None, until: NEVER
     }
@@ -252,11 +252,12 @@ priv fn Connection.way_ping_at(c: Connection, w: u64) -> u64 {
 fn Connection.way_at(c: Connection, w: u64) -> u64 {
     match c.ways[w].stage {
         .Spare => NEVER,
-        .Left => std.num.min(c.ways[w].until, if c.main() is .Some(_) { c.ways[w].nums.got.ack_at() } else { NEVER }),
+        // Its ACKs go on another, when that one may send.
+        .Left => std.num.min(c.ways[w].until, if c.main() is .Some(m) && !c.ways[m].stuck { c.ways[w].nums.got.ack_at() } else { NEVER }),
         .Open => {
             let at = std.num.min(std.num.min(c.ways[w].net.timer(), c.ways[w].pace_at), std.num.min(c.way_idle_at(w), c.way_ping_at(w)))
             // Nothing leaves while the peer first has to make room for it, or has given us no id, or before the handshake is over.
-            if c.ways[w].stuck || c.ways[w].theirs.is_empty() || !c.can_write(APP) { at } else { std.num.min(at, std.num.min(c.ways[w].nums.got.ack_at(), c.ways[w].ask_at)) }
+            if c.ways[w].stuck || c.ways[w].theirs.is_empty() || !c.can_write(APP) { at } else { std.num.min(at, std.num.min(c.ways[w].nums.got.ack_at(), if c.ways[w].full { NEVER } else { c.ways[w].ask_at })) }
         },
     }
 }
