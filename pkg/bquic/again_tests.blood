@@ -45,3 +45,26 @@ test "ids are used in the order of their numbers, in whatever order they come" {
         }
     }
 }
+
+test "a peer that names ever more ids below those that count is stopped" {
+    provide { bquic.native.Native } {
+        // By its own word they do not count any more, or since a later one is in use.
+        for retires in [true, false] {
+            let p = at_rest(TransportConfig { keep_alive_ms: 1_000 })?
+            defer p.part()
+            let far: u64 = 1_000_000
+            if !retires { while p.ends[1].ways[0].theirs.len() > 1 { p.ends[1].fresh_cid(0) } }
+            p.ends[1].take_new_id(0, Theirs { seq: far, cid: random_cid(), token: .Some([1; 16]) }, if retires { far } else { 0 }) catch { Violation { .. } => assert false }
+            if !retires { p.ends[1].fresh_cid(0) }
+            assert p.ends[1].ways[0].theirs[0].seq == far
+            let stopped: Option<u64> = .None
+            for i in 0..5_000u64 {
+                p.ends[1].take_new_id(0, Theirs { seq: 1_000 + i, cid: random_cid(), token: .Some([1; 16]) }, 0) catch { Violation { code, .. } => {
+                    stopped = .Some(code)
+                    break
+                } }
+            }
+            assert stopped == .Some(0x09) && p.ends[1].owed.len() < 100
+        }
+    }
+}
