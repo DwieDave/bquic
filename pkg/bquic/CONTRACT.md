@@ -50,6 +50,7 @@ To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and
 | Text in `TlsError` for a wrong raw key | `TLS 1.3 handshake or verification failed` | `the peer holds another key` | It says what is wrong. Compare the kind, not the text |
 | `CongestionControl.Reno` | there | none | CUBIC is no slower than it (RFC 9438, 4.3), and blood-iroh does not offer it |
 | Congestion control unless set | `.Cubic` | `.Cubic` | No difference. blood-iroh sets `Config.congestion` itself, and its default there is `.Bbr` |
+| BBR's measuring of the line, every ten seconds | halves its window each time | not while the round trip stays the shortest it has seen | Nothing new would be learned. A key pressed beside a stream does not wait for it |
 | `ConnStats` | | also `probe_rtts` | |
 | `ERR_*`, `VERSION_2`, `DEFAULT_MAX_CONNECTIONS` | constants | none; `max_connections` is 1,024 unless set | blood-iroh uses none of them. Codes are numbers as in RFC 9000, 20.1 |
 
@@ -68,6 +69,8 @@ Changed in them, beyond the names of the first rows:
 - `discovery_tests`: the server tells by itself. Instead of calling `report` a second time, the client moves.
 - `conn_tests`: the length of a datagram's message. The test that counts ACKs first gives both sides a round trip of a millisecond.
 - `endpoint_tests`: three look into the server and use its fields' names here.
+
+blood-iroh's own tests of `iroh` and `iroh.live` ran on bquic as well, in a copy, with iroh 1.7.0 as the other side: at 9b0aab2 all 140 pass, at 1257e38 143 of 144. Three things had to change there beyond the names: the text of a wrong key, an arm for the new events, and three tests that read a client's first packet a second time. The one that fails wants BBR to halve its window after nine seconds (the row above). Of the two tests of `iroh_speed` one passes. In the other, a CUBIC that joins our BBR gets 551 thousandths of the line where the test allows less than 550; with three other starting times it got 544 to 548.
 
 The two that do not apply: one splits an array of C addresses into runs for `write_packets_batch`, which `Burst.alike` does here, with its own tests. The other calls the function that checks the ALPN a server chose. OpenSSL refuses a wrong one, which "without a protocol in common both sides learn why" shows.
 
