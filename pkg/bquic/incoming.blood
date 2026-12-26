@@ -435,6 +435,7 @@ fn Connection.take_new_id(mut c: Connection, w: u64, id: Theirs, retire_to: u64)
     // What is below the one in use was given back before, or comes too late to be used.
     if id.seq < c.ways[w].retired_to || c.ways[w].stage == .Open && !c.ways[w].theirs.is_empty() && id.seq < c.ways[w].theirs[0].seq {
         if !known { c.owe(.RetireId { path, seq: id.seq }) }
+        c.few_back()?
         return
     }
     if !known {
@@ -447,11 +448,17 @@ fn Connection.take_new_id(mut c: Connection, w: u64, id: Theirs, retire_to: u64)
         for t in std.mem.replace(mut c.ways[w].theirs, []) { if t.seq < retire_to { c.owe(.RetireId { path, seq: t.seq }) } else { kept.push(t) } }
         c.ways[w].theirs = move kept
     }
-    let back: u64 = 0
-    for x in c.owed { if x is .RetireId { .. } { back += 1 } }
-    if c.ways[w].theirs.len() > CIDS || back > 4 * CIDS * c.ways.len() { fail Violation { code: 0x09, why: "more ids than we keep" } }
+    if c.ways[w].theirs.len() > CIDS { fail Violation { code: 0x09, why: "more ids than we keep" } }
+    c.few_back()?
     // The id a client begins with has no token, so by that one it could never say that it has lost the connection.
     if c.role is .Server && c.confirmed && c.ways[w].theirs[0].token is .None { c.fresh_cid(w) }
+}
+
+/// Whether we still have few ids to give back: a peer can name more than we ever get to send.
+priv fn Connection.few_back(c: Connection) fails { Violation } {
+    let back: u64 = 0
+    for x in c.owed { if x is .RetireId { .. } { back += 1 } }
+    if back > 4 * CIDS * c.ways.len() { fail Violation { code: 0x09, why: "more ids than we can give back" } }
 }
 
 fn id_none() -> Mine { Mine { seq: 0, cid: bquic.wire.ConnectionId.empty(), token: [0; 16] } }
