@@ -14,6 +14,13 @@ const MARGIN: f64 = 0.99
 /// the start is slower on every line tried, with 8 it loses too much where a queue holds 30 kB.
 const FIRST_FLIGHT: f64 = 4.0
 const LOSS_THRESHOLD: f64 = 0.02
+/// Not in the draft: the same where losses are rare. A full queue drops much in few round trips, and a CUBIC beside us has stepped back
+/// long before 2 %. A path that loses by itself does so in many of them, and with so little allowed 1 % of that costs four fifths
+/// of the rate.
+const RARE_LOSS_THRESHOLD: f64 = 0.001
+/// Losses are rare when they came in less than this part of about the last `LOSSY_ROUNDS` round trips.
+const RARE: f64 = 0.1
+const LOSSY_ROUNDS: f64 = 32.0
 const BBR_BETA: f64 = 0.7
 const HEADROOM: f64 = 0.15
 const STARTUP_LOSSES: u64 = 6
@@ -22,7 +29,7 @@ const PROBE_RTT_FOR: u64 = 200_000_000
 const EXTRA_ROUNDS: u64 = 10
 /// After so many round trips without a queue the shortest one needs no probe.
 const EMPTY_ROUNDS: u64 = 10
-/// So many packets waiting are no queue.
+/// So many packets waiting are no queue, and so many lost without one are no sign of too much.
 const FEW_PACKETS: f64 = 4.0
 
 @derive(Copy, Eq, Show)
@@ -116,6 +123,9 @@ struct Bbr {
     priv loss_round_start: bool = false
     priv loss_in_round: bool = false
     priv losses: u64 = 0
+    /// In which part of the latest round trips something was lost. Not judged by how long they take: on a path that wavers or has
+    /// become longer a queue would seem to stand for good.
+    priv lossy: f64 = 0.0
     // Whether the pipe is full.
     priv filled: bool = false
     priv full_now: bool = false
@@ -348,6 +358,7 @@ priv fn Bbr.congestion_signals(mut b: Bbr, a: Ack, o: Orders) {
         b.most_bw = std.f64.max(b.cycle_bw, b.last_cycle_bw)
     }
     if !b.loss_round_start { return }
+    b.lossy += (if b.loss_in_round { 1.0 } else { 0.0 } - b.lossy) / LOSSY_ROUNDS
     if b.loss_in_round && !(b.phase is .Startup | .Refill | .Up) {
         if b.bw_short == std.f64.INFINITY { b.bw_short = b.most_bw }
         if b.flight_short == NEVER { b.flight_short = o.window }
@@ -383,10 +394,20 @@ priv fn Bbr.check_full(mut b: Bbr, a: Ack) {
     if b.full_now { b.filled = true }
 }
 
-priv fn too_much_lost(lost: u64, flight: u64) -> bool { lost.to_f64() > flight.to_f64() * LOSS_THRESHOLD }
+/// Not in the draft: a few packets lost while no queue stands do not count, where losses are not rare. With little under way each of
+/// them is more than 2 %, and BBR, once slow on such a path, stayed so. note: judged by the shortest of the last 10 s, so on a path that
+/// wavers they do count; without this condition BBR took from a CUBIC beside it on a slow line.
+priv fn Bbr.beyond(b: Bbr, a: Ack) -> bool {
+    let few = if b.lossy >= RARE && a.smoothed <= std.u64.saturating_add(b.least_rtt, b.least_rtt / 16) { FEW_PACKETS } else { 0.0 }
+    too_much_lost(a, b.loss_threshold()) && a.lost.to_f64() > few * a.packet.to_f64()
+}
+
+priv fn too_much_lost(a: Ack, threshold: f64) -> bool { a.lost.to_f64() > a.flight_then.to_f64() * threshold }
+
+priv fn Bbr.loss_threshold(b: Bbr) -> f64 { if b.lossy < RARE { RARE_LOSS_THRESHOLD } else { LOSS_THRESHOLD } }
 
 priv fn Bbr.check_startup_done(mut b: Bbr, a: Ack, o: Orders) {
-    if !b.filled && b.loss_round_start && a.recovering && b.losses >= STARTUP_LOSSES && too_much_lost(a.lost, a.flight_then) {
+    if !b.filled && b.loss_round_start && a.recovering && b.losses >= STARTUP_LOSSES && too_much_lost(a, LOSS_THRESHOLD) {
         b.undo.phase = .Some(.Startup)
         b.filled = true
         b.flight_long = std.num.max(b.pipe(b.bw, 1.0), b.flight_latest)
@@ -444,7 +465,7 @@ priv fn Bbr.adapt_long(mut b: Bbr, a: Ack, o: Orders) -> bool {
             }
         }
     }
-    if b.flight_long == NEVER || !a.has || too_much_lost(a.lost, a.flight_then) { return false }
+    if b.flight_long == NEVER || !a.has || b.beyond(a) { return false }
     b.flight_long = std.num.max(b.flight_long, a.flight_then)
     if b.phase is .Up && a.limited && o.window >= b.flight_long {
         b.up_acked += a.acked
@@ -579,11 +600,12 @@ priv fn Bbr.note(mut b: Bbr, delivered: u64) {
 fn Bbr.on_lost(mut b: Bbr, a: Ack, bytes: u64, o: Orders) {
     b.save(a.recovering, o)
     b.note(a.delivered)
-    if !b.check_loss || !too_much_lost(a.lost, a.flight_then) { return }
+    let threshold = b.loss_threshold()
+    if !b.check_loss || !b.beyond(a) { return }
     // The flight at which losses crossed the threshold may lie inside this packet [InflightAtLoss].
     let before = std.u64.saturating_sub(a.flight_then, bytes).to_f64()
     let lost = std.u64.saturating_sub(a.lost, bytes).to_f64()
-    let part = std.f64.max((LOSS_THRESHOLD * before - lost) / (1.0 - LOSS_THRESHOLD), 0.0)
+    let part = std.f64.max((threshold * before - lost) / (1.0 - threshold), 0.0)
     b.on_too_high(Ack { flight_then: (before + part).to_u64(), ..a }, o)
 }
 

@@ -13,8 +13,9 @@ priv enum Load { Chunk { n: u64 }, Key, Nothing }
 
 priv struct Parcel { due: u64, pn: u64, load: Load, ranges: Vec<Range> = [], delay: u64 = 0, credit: u64 = 0, echo: u64 = 0 }
 
-/// One direction. `rate`: bytes a second, 0 for any number. What finds more than `queue` bytes waiting is dropped.
-priv struct Way { delay: u64, rate: u64 = 0, queue: u64 = NEVER, lose: u64 = 0, seed: u64 = 88_172_645_463_325_252, free: u64 = 0, on: Vec<Parcel> = [], came: u64 = 0, dropped: u64 = 0, longest: u64 = 0, given: u64 = 0 }
+/// One direction. `rate`: bytes a second, 0 for any number. What finds more than `queue` bytes waiting is dropped. `waver`: up to
+/// so much more delay, another every 10 ms, as on Wi-Fi.
+priv struct Way { delay: u64, rate: u64 = 0, queue: u64 = NEVER, lose: u64 = 0, seed: u64 = 88_172_645_463_325_252, free: u64 = 0, on: Vec<Parcel> = [], came: u64 = 0, dropped: u64 = 0, longest: u64 = 0, given: u64 = 0, waver: u64 = 0, last: u64 = 0 }
 
 priv fn Way.put(mut w: Way, move p: Parcel, bytes: u64, now: u64) {
     w.given += bytes
@@ -30,14 +31,18 @@ priv fn Way.put(mut w: Way, move p: Parcel, bytes: u64, now: u64) {
     }
     if w.rate > 0 { w.free += bytes * 1_000_000_000 / w.rate }
     w.longest = std.num.max(w.longest, waits)
-    p.due = w.free + w.delay
+    // Nothing overtakes what left before it.
+    let more = w.waver / 1_000 * ((now / (10 * MS) + 1) * 7_919 % 1_009 * 48_271 % 1_001)
+    p.due = std.num.max(w.last, w.free + w.delay + more)
+    w.last = p.due
     w.on.push(move p)
 }
 
 priv fn Way.due(w: Way) -> u64 { if w.came < w.on.len() { w.on[w.came].due } else { NEVER } }
 
-/// What is measured, and how. `from`: the second from which `late_bytes` counts. At `change_at` the way becomes `then_delay`.
-priv struct Trial { congestion: Congestion = .Bbr, delay: u64 = FAR, rate: u64 = 0, queue: u64 = NEVER, lose: u64 = 0, window: u64 = 1_250_000, seconds: u64 = 12, press: u64 = 5_000_000, from: u64 = 2, change_at: u64 = NEVER, then_delay: u64 = 0 }
+/// What is measured, and how. `from`: the second from which `late_bytes` counts. At `change_at` the way becomes `then_delay`,
+/// and loses `then_lose` of 1,000.
+priv struct Trial { congestion: Congestion = .Bbr, delay: u64 = FAR, rate: u64 = 0, queue: u64 = NEVER, lose: u64 = 0, window: u64 = 1_250_000, seconds: u64 = 12, press: u64 = 5_000_000, from: u64 = 2, change_at: u64 = NEVER, then_delay: u64 = 0, then_lose: u64 = 0, waver: u64 = 0 }
 
 @derive(Show)
 priv struct Outcome { keys: u64, slowest_us: u64, median_us: u64, bytes: u64, late_bytes: u64, first_second: u64, dropped: u64, queued_us: u64, lost: u64 }
@@ -56,7 +61,7 @@ priv fn all(t: Trial) -> Outcome fails { Violation } {
 priv fn run(t: Trial) -> Outcome fails { Violation } {
     let p = Path.new(Config { client: true, congestion: t.congestion, packet: LONG, packet_most: LONG, seed: 11 }, 0)
     let news = News {}
-    let (up, down) = (Way { delay: t.delay, rate: t.rate, queue: t.queue, lose: t.lose }, Way { delay: t.delay })
+    let (up, down) = (Way { delay: t.delay, rate: t.rate, queue: t.queue, lose: t.lose, waver: t.waver }, Way { delay: t.delay })
     let r = Received.new(25 * MS)
     r.round_trip(2 * t.delay)
     // The handshake gives the first round trip.
@@ -80,6 +85,7 @@ priv fn run(t: Trial) -> Outcome fails { Violation } {
     while now < end {
         if t.change_at != NEVER && now >= start + t.change_at {
             up.delay = t.then_delay
+            up.lose = t.then_lose
             down.delay = t.then_delay
         }
         while up.due() <= now {
@@ -244,6 +250,29 @@ test "one packet in a hundred lost: BBR keeps the line in use" {
     assert bbr.late_bytes > 5_000_000 && bbr.late_bytes > 5 * cubic.late_bytes
 }
 
+test "packets lost at random on a long line without a queue cost BBR little" {
+    // 100 Mbit/s and 40 ms: 1 and 0.1 of 100 lost. Held to what it may lose while a queue stands, it carried 1.8 and 8.4 MB/s.
+    let t = Trial { delay: 20 * MS, rate: 12_500_000, queue: 2_500_000, window: 10_000_000, seconds: 42 }
+    assert run(Trial { lose: 10, ..t })?.late_bytes > 9_000_000
+    assert run(Trial { lose: 1, ..t })?.late_bytes > 10_800_000
+}
+
+test "a path that loses by itself is not taken for a full queue because its round trip wavers or has become longer" {
+    // Judged by a round trip an eighth above the shortest, these were 2.0 and 4.2 to 5.1 MB/s.
+    let t = Trial { delay: 20 * MS, rate: 12_500_000, queue: 2_500_000, window: 10_000_000, seconds: 42 }
+    assert run(Trial { lose: 10, waver: 20 * MS, ..t })?.late_bytes > 9_000_000
+    let longer = run(Trial { delay: 10 * MS, change_at: 4_000 * MS, then_delay: FAR, then_lose: 1, seconds: 64, from: 24, ..t })?
+    assert longer.late_bytes > 10_000_000
+}
+
+test "a BBR that has become slow on a path that loses becomes fast again" {
+    // While each lost packet was too much for the little under way, this was 0.3 to 4 MB/s.
+    for press in [5u64, 11, 17] {
+        let t = Trial { delay: 10 * MS, rate: 12_500_000, queue: 2_500_000, window: 10_000_000, press: press * MS, change_at: 4_000 * MS, then_delay: FAR, then_lose: 10, seconds: 64, from: 24 }
+        assert run(t)?.late_bytes > 6_500_000
+    }
+}
+
 /// One of several that share a line: an endless stream without a limit of its own. Nothing is sent again, only counted.
 /// `hello`: when its first packet is answered, `start`: from when on it sends.
 priv struct Flow { p: Path, r: Received, back: Way, pn: u64 = 0, got: u64 = 0, hello: u64 = NEVER, start: u64 = NEVER, wake: u64 = 0 }
@@ -270,7 +299,7 @@ priv fn Flow.shake_hands(mut f: Flow, mut line: Way, at: u64, now: u64) fails { 
     f.start = now
 }
 
-/// Mbit/s of each from second 20 on, or 15 s after the last one came, then the queue there in ms: its mean over the packets of
+/// Which part of the line in % each got from second 20 on, or 15 s after the last one came, then the queue there in ms: its mean over the packets of
 /// that time.
 priv fn share(kinds: [Congestion], delay: u64, rate: u64, queue: u64, apart: u64, seconds: u64) -> Vec<u64> fails { Violation } {
     let line = Way { delay, rate, queue }
@@ -342,7 +371,7 @@ priv fn share(kinds: [Congestion], delay: u64, rate: u64, queue: u64, apart: u64
         sent += s.delivered_bytes + s.lost_bytes + s.in_flight
     }
     assert sent == line.given
-    let out = [f.got * 8_000 / ((end - from) / MS) / 1_000_000 for f in flows]
+    let out = [f.got * 100_000 / ((end - from) / MS) / rate for f in flows]
     out.push(waited / std.num.max(packets, 1) / 1_000)
     move out
 }
@@ -371,7 +400,7 @@ test "a CUBIC that comes to a line with a BBR on it is not starved" {
     assert one[1] >= 25
     // At 20 Mbit/s, where four packets may wait on what counts as an empty line.
     let slow = share([.Bbr, .Cubic], 20 * MS, 2_500_000, 1_250_000, 937 * MS, 80)?
-    assert slow[1] >= 6
+    assert slow[1] >= 30
 }
 
 test "a CUBIC that comes late to a line with a BBR on it is not starved" {
@@ -381,6 +410,21 @@ test "a CUBIC that comes late to a line with a BBR on it is not starved" {
     for start in [5_480u64, 7_454, 8_112, 38_856, 201_360, 4_493, 8_535] {
         let one = share([.Bbr, .Cubic], 20 * MS, 12_500_000, 2_500_000, start * MS, start / 1_000 + 60)?
         assert one[1] >= 33
+    }
+}
+
+test "a CUBIC that comes to a BBR where the queue is short keeps a fifth" {
+    // The draft leaves it 11 to 17 of 100 Mbit/s, two CUBICs leave each other at least 35. note: more than a fifth costs BBR rate.
+    for start in [733u64, 4_247, 20_011] {
+        let one = share([.Bbr, .Cubic], 20 * MS, 12_500_000, 250_000, start * MS, start / 1_000 + 60)?
+        assert one[1] >= 20
+    }
+}
+
+test "on a slow line with a queue of seven packets a CUBIC keeps its part beside a BBR" {
+    // If BBR took no notice of a few packets lost while the queue is full, the CUBIC would keep 20 to 28 %.
+    for start in [1_100u64, 1_720, 2_960] {
+        assert share([.Bbr, .Cubic], 20 * MS, 625_000, 10_000, start * MS, 60)?[1] >= 32
     }
 }
 
