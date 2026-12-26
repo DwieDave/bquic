@@ -429,3 +429,20 @@ test "only a client can do without ids, and only on one path" {
         }
     }
 }
+
+test "nor does the preferred address send more than three times what came to one that nobody has proven" {
+    provide { bquic.native.Native } {
+        for asks in [0u64, 1, 16] {
+            for padding in [1u64, 400] {
+                let t = tap()
+                let p = at_ease(TransportConfig { max_idle_timeout_ms: 0 }, mut t)?
+                defer p.part()
+                p.ends[1].config.preferred_v4 = .Some(end_at(41))
+                let frames: Vec<bquic.wire.Frame> = [.Ping, .Padding { count: padding }]
+                for i in 0..asks { frames.push(.PathChallenge { data: i }) }
+                let (came, went) = p.lure(frames)?
+                assert went > 0 && went <= 3 * came
+            }
+        }
+    }
+}

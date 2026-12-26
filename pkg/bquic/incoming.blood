@@ -345,7 +345,7 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
     }
     // Only the client moves (RFC 9000, section 9).
     if kind is .Short && more && c.role is .Server && c.ways[w].stage == .Open && c.ways[w].nums.got.largest() == .Some(pn) {
-        if c.is_called_there(w) { c.answer_there(w, whole, now) } else if c.there != c.ways[w].remote { c.follow(w, c.here, c.there, whole, now) }
+        if c.is_called_there(w) { c.answer_there(w, now) } else if c.there != c.ways[w].remote { c.follow(w, c.here, c.there, whole, now) }
     }
     frame = 0
     if crypto { c.shake(now)? }

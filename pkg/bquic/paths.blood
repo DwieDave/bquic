@@ -271,16 +271,15 @@ fn Connection.is_called_there(c: Connection, w: u64) -> bool {
     c.here != c.ways[w].local && (c.config.preferred_v4 == .Some(c.here) || c.config.preferred_v6 == .Some(c.here))
 }
 
-/// The client went to the address that we prefer, and has sent `len` bytes. We ask from there, and until it answers all else goes
+/// The client went to the address that we prefer. We ask from there, and until it answers all else goes
 /// where it went before (RFC 9000, section 9.6.2). It may have another address now, which nobody has proven: then no more goes
 /// there than three times what came.
-fn Connection.answer_there(mut c: Connection, w: u64, len: u64, now: u64) {
+fn Connection.answer_there(mut c: Connection, w: u64, now: u64) {
     let id = c.ways[w].id
     let room = NEVER
     if c.there != c.ways[w].remote || !c.ways[w].proven {
-        room = 3 * len
-        // What the answers to its own questions take.
-        for i in 0..c.strays.len() { if c.strays.get(i) is .Some(s) && s.remote == c.there { room = std.u64.saturating_sub(room, s.most) } }
+        room = c.back
+        c.spend(w, room)
     }
     for p in mut c.probes {
         if p.path != id || p.local != c.here || p.remote != c.there { continue }
