@@ -102,7 +102,7 @@ pub fn Server.drive_once(mut s: Server, timeout_ms: u64) needs { bquic.native.Na
     if !s.take_in()? {
         // note: everybody is asked each time. With many thousand connections a heap of their times is better.
         let due = std.u64.MAX
-        for p in s.peers.view_linear() { due = std.num.min(due, p.conn.next_expiry_ns() ?? std.u64.MAX) }
+        for p in s.peers.view_linear() { due = std.num.min(due, if p.dirty { 0 } else { p.conn.next_expiry_ns() ?? std.u64.MAX }) }
         s.port.wait(std.num.min(std.u64.saturating_sub(due, std.sys.Clock.now()), std.u64.saturating_mul(timeout_ms, MS)))?
         let _ = s.take_in()?
     }
@@ -124,13 +124,15 @@ pub fn Server.drive_once(mut s: Server, timeout_ms: u64) needs { bquic.native.Na
     s.flush_all()?
 }
 
-/// Sends what the connections have to send now, and lets go of those that are over.
+/// Sends a burst for each connection that has something to send, and lets go of those that are over. What is left goes with the next
+/// `flush_all` or `drive_once`.
 pub fn Server.flush_all(mut s: Server) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     let (now, i) = (std.sys.Clock.now(), 0u64)
     while i < s.peers.len_linear() {
         if s.peers[i].dirty {
             s.peers[i].dirty = false
             let sent = try s.port.flush(mut s.peers[i].conn, now)
+            s.peers[i].dirty = s.port.more
             s.hear(i)
             // While it is closing it stays: a client that missed our goodbye gets it again.
             if sent is .Err(_) || s.peers[i].conn.is_closed() && !s.peers[i].conn.is_closing() {

@@ -107,6 +107,8 @@ struct Way {
     spin: u8,
     /// That limit is reached.
     stuck: bool,
+    /// How many packets in a row went out that nobody has to answer.
+    unasked: u64,
     /// What was due found no room in the window, or its turn has not come. An ACK or a timer changes that, not the clock.
     full: bool,
     /// The first packet number that came with the present keys.

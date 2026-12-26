@@ -57,7 +57,7 @@ fn new_net(role: bquic.wire.Role, config: TransportConfig, now: u64) -> bquic.re
 fn blank_way(id: u32, stage: Stage, move net: bquic.recovery.Path, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) -> Way {
     Way {
         id, stage, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [], mine_next: 0, theirs: [], retired_to: 0
-        proven: false, before: .None, came: 0, went: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, spin: 0, stuck: false, full: false, phase_from: .None, pace_at: NEVER
+        proven: false, before: .None, came: 0, went: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, spin: 0, stuck: false, unasked: 0, full: false, phase_from: .None, pace_at: NEVER
         answer: .None, asked: [], ask_at: NEVER, asks: 0, asked_wide: false, told: false, ping: false, heard_at: now, kept_at: now
         backup: false, status_seq: 0, their_backup: false, their_seq: .None, tell: false, seen_seq: .None, seen_as: .None, until: NEVER
     }

@@ -152,6 +152,8 @@ When the peer may open another stream: for each of its streams that is over, onc
 
 When the peer says goodbye, one `write_packet` more has something to send: the answer, by which the peer knows at once that it was heard. Whoever said goodbye first is `is_draining` when that answer came, and need not wait any longer. It is no reason of the peer's: `close_info` stays empty.
 
+**Send one burst, then read.** `write_burst` gives up to 64 packets and says whether there are more. Whoever asks until nothing is left sends a whole window, a thousand packets or so, before it looks at what came, and a key press or its echo waits that long. So: one `write_burst`, read what is there, then the next, without a wait in between when there was more.
+
 New, for settings: `TransportConfig.initial_rtt_ms`, `.initial_packet_size`, `.packet_size_search`, `.send_window` (all streams together), `.datagram_send_buffer` and `.datagram_receive_buffer` (bytes, each datagram counts 64 more than it is long). While connected: `Connection.set_max_streams(uni, n)`, `.set_receive_window(n)`, `.set_send_window(n)`; a limit that the peer was told is never taken back. `Connection.send_datagram(data, drop_oldest)`: without the second it fails with `WouldBlock` when full, and `Event.DatagramWritable` says when there is room. `TransportConfig.allow_spin` (the spin bit; off, where noq has it on), `.pad_packets` (each packet with more than an ACK as long as the path takes) and `.handshake_buffer`.
 
 New, to look at a connection: `Connection.path_stats(id)`. New, for the application's own keys: `Connection.export_keying_material(label, context, len)`.

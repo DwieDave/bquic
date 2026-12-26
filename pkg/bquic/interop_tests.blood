@@ -29,7 +29,9 @@ fn heard(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str, wait:
 
 fn said(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str) -> str needs { std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
     for _ in 0..50 { if heard(mut child, mut seen, word, 200_000_000)? is .Some(text) { return text } }
-    std.test.fail_msg("iroh's end did not say '$word' within 10 s, but: '${seen.to_str()?.trim()}'. $OLD_PEER")
+    let why = std.bytes.Bytes.new()
+    for _ in 0..5 { let _ = child.read_stderr_within(mut why, 100_000_000) catch { std.sys.IoError { .. } => 0 } }
+    std.test.fail_msg("iroh's end did not say '$word' within 10 s, but: '${seen.to_str()?.trim()}', and why: '${why.to_str()?.trim()}'. $OLD_PEER")
     ""
 }
 
@@ -218,6 +220,15 @@ test "iroh comes back to us with 0-RTT, taken or not" {
                 }
                 send_from(mut lines[last], fd, fd)?
                 if lines[last].next_expiry_ns() is .Some(at) && at <= std.sys.Clock.now() { lines[last].handle_expiry(std.sys.Clock.now())? }
+            }
+            // Our refusal can be quicker than iroh's app writes. That program ends with what it was told, which says as much.
+            if !same {
+                let why = std.bytes.Bytes.new()
+                let _ = child.read_stderr_within(mut why, 200_000_000) catch { std.sys.IoError { .. } => 0 }
+                if why.to_str()?.contains("ZeroRttRejected") || why.to_str()?.contains("ClosedStream") {
+                    assert lines.len_linear() == 2 && lines[1].is_handshake_completed() && !early
+                    continue
+                }
             }
             assert said(mut child, mut seen, "early")? == if same { "taken" } else { "refused" }
             for _ in 0..25u64 { if !seen.to_str()?.contains("echo early") { let _ = heard(mut child, mut seen, "echo early", 200_000_000)? } }

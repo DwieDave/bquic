@@ -16,6 +16,8 @@ linear struct Port {
     ready: Vec<std.sys.PollEvent>,
     out: bquic.Burst,
     got: bquic.Burst,
+    /// The last `flush` left something for the next.
+    more: bool = false,
 }
 
 fn Port.open(at: std.sys.SocketAddr) -> Port needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { bquic.Error } {
@@ -37,17 +39,16 @@ fn Port.close(move p: Port) needs { std.sys.Net, std.sys.Poll } {
     std.sys.Net.close_quiet(move fd)
 }
 
-/// Sends what `c` has to send now. What the socket has no room for is lost, as any packet can be.
+/// Sends one burst of what `c` has to send now, so that whatever came is read before the next: a window can be a thousand packets.
+/// What the socket has no room for is lost, as any packet can be.
 fn Port.flush(mut p: Port, mut c: bquic.Connection, now: u64) needs { bquic.native.Native } fails { bquic.Error } {
-    loop {
-        let more = c.write_burst(mut p.out, now)?
-        let i: u64 = 0
-        while i < p.out.len() {
-            let n = p.out.alike(i)
-            p.out.send(p.fd, i, n)
-            i += n
-        }
-        if !more { return }
+    p.more = false
+    p.more = c.write_burst(mut p.out, now)?
+    let i: u64 = 0
+    while i < p.out.len() {
+        let n = p.out.alike(i)
+        p.out.send(p.fd, i, n)
+        i += n
     }
 }
 
@@ -148,12 +149,13 @@ pub fn Client.stream_read_to_end(mut c: Client, id: bquic.wire.StreamId, mut out
     }
 }
 
+/// Sends one burst. What is left goes with the next, or with `drive_once`.
 pub fn Client.flush(mut c: Client) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } { c.port.flush(mut c.conn, std.sys.Clock.now())? }
 
 /// Sends, takes in what came, after waiting up to `timeout_ms` for something, and sends again. Fails when the connection is over.
 pub fn Client.drive_once(mut c: Client, timeout_ms: u64) needs { bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     c.flush()?
-    if !c.take_in()? {
+    if !c.take_in()? && !c.port.more {
         let now = std.sys.Clock.now()
         let due = c.conn.next_expiry_ns() ?? std.u64.MAX
         c.port.wait(std.num.min(std.u64.saturating_sub(due, now), std.u64.saturating_mul(timeout_ms, MS)))?
