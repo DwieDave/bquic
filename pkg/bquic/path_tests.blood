@@ -510,3 +510,94 @@ test "what comes from elsewhere during the handshake gives no room for the addre
         }
     }
 }
+
+/// Sends `frames` twice as the client could, from `end_at(7)`, to one address of the server and then to another. Nobody answers from
+/// there. Gives how many bytes that was, and how many the server sends there within 20 s.
+fn Web.lure(mut p: Web, frames: Vec<bquic.wire.Frame>) -> (u64, u64) needs { bquic.native.Native } fails { Error } {
+    // Enough to say, wherever it may go.
+    let id = p.ends[1].open_uni_stream()?
+    let _ = p.ends[1].stream_write(id, std.bytes.Bytes.zeroed(50_000).view_of(), true)?
+    let came = p.slip_from(0, 0, frames, end_at(1), end_at(7))?
+    came += p.slip_from(0, 0, frames, end_at(41), end_at(7))?
+    (came, sent_there(mut p.ends[1], p.now)?)
+}
+
+/// How many bytes `c` sends to `end_at(7)` within 20 s in which it hears nothing.
+fn sent_there(mut c: Connection, from: u64) -> u64 needs { bquic.native.Native } fails { Error } {
+    let (out, went, now, until) = (std.bytes.Bytes.new(), 0u64, from, from + 20_000 * MS)
+    while now < until {
+        loop {
+            out.clear()
+            let n = c.write_packet(mut out, now)?
+            if n == 0 { break }
+            if c.addressed().1 == end_at(7) { went += n }
+        }
+        now = std.num.max(now + 1, std.num.min(until, c.next_expiry_ns() ?? until))
+        c.handle_expiry(now)?
+    }
+    went
+}
+
+/// RFC 9000, sections 8.1 and 9.3.1: whoever has the keys can write any address on a packet, and must not make us flood it.
+test "to an address that nobody has proven goes three times what came from there at most, whatever was in it" {
+    provide { bquic.native.Native } {
+        for asks in [0u64, 1, 2, 16] {
+            for padding in [0u64, 30, 400, 1_000] {
+                for moves in [false, true] {
+                    let t = tap()
+                    let p = at_ease(TransportConfig { max_idle_timeout_ms: 0 }, mut t)?
+                    defer p.part()
+                    let frames: Vec<bquic.wire.Frame> = []
+                    for i in 0..asks { frames.push(.PathChallenge { data: i }) }
+                    if moves { frames.push(.Ping) }
+                    if padding > 0 { frames.push(.Padding { count: padding }) }
+                    if frames.is_empty() { continue }
+                    let (came, went) = p.lure(frames)?
+                    if went > 3 * came { fail Error.InvalidState { detail: "$asks questions, $padding more, moves $moves: $came came, $went went" } }
+                    assert went > 0 || (asks == 0 && !moves)
+                }
+            }
+        }
+    }
+}
+
+test "nor does it get more for several packets in one datagram" {
+    provide { bquic.native.Native } {
+        for early in [1u64, 5] {
+            for moves in [false, true] {
+                let p = back_again(TransportConfig { early_data: true, keep_alive_ms: 1_000 }, Line {}, 1)?
+                defer p.part()
+                // Only 0-RTT packets say where they end, so that others can follow. The client loses its keys for them with the handshake.
+                let hello = std.bytes.Bytes.new()
+                while p.ends[0].write_packet(mut hello, p.now)? > 0 {
+                    p.put(1, hello)
+                    hello.clear()
+                }
+                let (datagram, frames) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+                bquic.wire.put_frame(mut frames, .PathChallenge { data: 1 })
+                frames.resize(60, 0)
+                while p.ends.len_linear() < 2 { let _ = p.step()? }
+                for k in 0..early {
+                    let start = datagram.len()
+                    let _ = bquic.wire.put_long_header(mut datagram, .ZeroRtt, p.ends[1].ways[0].mine[0].cid, p.ends[0].ways[0].mine[0].cid, b"", 100 + k, 4)
+                    let .Some(keys) = p.ends[0].zero.write else { fail Error.InvalidState { detail: "no keys for 0-RTT" } }
+                    keys.seal(0, 100 + k, 4, start, frames.view_of(), "", "", mut datagram)
+                }
+                while !p.ends[0].is_handshake_completed() || !p.ends[1].is_handshake_completed() { let _ = p.step()? }
+                assert p.ends[1].zero.read is .Some(_)
+                if moves { bquic.wire.put_frame(mut frames, .Ping) }
+                let start = datagram.len()
+                bquic.wire.put_short_header(mut datagram, p.ends[1].ways[0].mine[0].cid, 110, 4, false)
+                if p.ends[0].app.write is .Some(keys) { keys.seal(0, 110, 4, start, frames.view_of(), "", "", mut datagram) }
+                let id = p.ends[1].open_uni_stream()?
+                let _ = p.ends[1].stream_write(id, std.bytes.Bytes.zeroed(50_000).view_of(), true)?
+                let before = p.ends[1].stats().pkt_recv
+                p.ends[1].read_packet(datagram.view_of(), end_at(1), end_at(7), p.now)?
+                assert p.ends[1].stats().pkt_recv == before + early + 1
+                let went = sent_there(mut p.ends[1], p.now)?
+                if went > 3 * datagram.len() { fail Error.InvalidState { detail: "$early early ones, moves $moves: ${datagram.len()} came, $went went" } }
+                assert went > 0
+            }
+        }
+    }
+}

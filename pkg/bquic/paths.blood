@@ -300,7 +300,8 @@ fn Connection.follow(mut c: Connection, w: u64, here: std.sys.SocketAddr, there:
     c.ways[w].remote = there
     c.ways[w].proven = returns
     c.ways[w].came = len
-    c.ways[w].went = 0
+    // What the answers to its questions take.
+    c.ways[w].went = 3 * len - c.back
     c.fresh_cid(w)
     if returns {
         c.ways[w].asked.clear()
@@ -513,10 +514,20 @@ fn Connection.probe_at(c: Connection) -> u64 {
     at
 }
 
-/// What came with a question from elsewhere than the path's address is answered there, with no more than three times as much.
-fn Connection.on_stray(mut c: Connection, w: u64, data: u64, len: u64) {
-    if c.strays.len() >= STRAYS_MOST { return }
-    c.strays.push_back(Stray { path: c.ways[w].id, data, local: c.here, remote: c.there, most: std.num.min(bquic.wire.MIN_INITIAL_DATAGRAM, 3 * len) })
+/// What came with a question from elsewhere than the path's address is answered there, with no more than `back` allows.
+fn Connection.on_stray(mut c: Connection, w: u64, data: u64) {
+    // An answer, and maybe a question of our own along with it.
+    if c.strays.len() >= STRAYS_MOST || c.back < QUESTION + 9 { return }
+    let most = std.num.min(bquic.wire.MIN_INITIAL_DATAGRAM, c.back)
+    c.spend(w, most)
+    c.strays.push_back(Stray { path: c.ways[w].id, data, local: c.here, remote: c.there, most })
+}
+
+/// `n` bytes of `back` are given away.
+priv fn Connection.spend(mut c: Connection, w: u64, n: u64) {
+    c.back -= n
+    // What comes from the path's address counts for the path as well.
+    if c.there == c.ways[w].remote { c.ways[w].went += n }
 }
 
 // For the application.

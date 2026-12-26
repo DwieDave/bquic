@@ -101,6 +101,12 @@ fn Web.release(mut p: Web, mut t: Tap) {
 
 /// A packet for path `way` with `frames`, as end `by` could have sent it, straight into the other's hands.
 fn Web.slip(mut p: Web, by: u64, way: u32, frames: Vec<bquic.wire.Frame>) needs { bquic.native.Native } fails { Error } {
+    let w = p.ends[1 - by].at_path(way) ?? 0
+    let _ = p.slip_from(by, way, frames, p.ends[1 - by].ways[w].local, p.ends[1 - by].ways[w].remote)?
+}
+
+/// The same between two other addresses. Gives how long it was.
+fn Web.slip_from(mut p: Web, by: u64, way: u32, frames: Vec<bquic.wire.Frame>, to: std.sys.SocketAddr, from: std.sys.SocketAddr) -> u64 needs { bquic.native.Native } fails { Error } {
     let (plain, packet) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     for f in frames { bquic.wire.put_frame(mut plain, f) }
     let (w, m) = (p.ends[1 - by].at_path(way) ?? 0, p.ends[by].at_path(way) ?? 0)
@@ -110,8 +116,8 @@ fn Web.slip(mut p: Web, by: u64, way: u32, frames: Vec<bquic.wire.Frame>) needs 
     p.ends[by].ways[m].net.on_sent(.App, bquic.recovery.Packet { pn, bytes: plain.len(), eliciting: false, in_flight: false }, p.now)
     bquic.wire.put_short_header(mut packet, p.ends[1 - by].ways[w].mine[0].cid, pn, 4, p.ends[by].phase)
     if p.ends[by].app.write is .Some(k) { k.seal(way, pn, 4, 0, plain.view_of(), "", "", mut packet) }
-    let (to, from) = (p.ends[1 - by].ways[w].local, p.ends[1 - by].ways[w].remote)
     p.ends[1 - by].read_packet(packet.view_of(), to, from, p.now)?
+    packet.len()
 }
 
 /// Whether what end `by` says on a new stream reaches the other within `ms`.
