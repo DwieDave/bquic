@@ -11,12 +11,12 @@ const MS: u64 = 1_000_000
 /// How long an ACK of 1-RTT packets waits at most, in ms.
 const ACK_DELAY: u64 = 25
 /// How much handshake may come out of order.
-priv const CRYPTO_ROOM: u64 = 65_536
+const CRYPTO_ROOM: u64 = 65_536
 /// How many packets wait for keys that the handshake has yet to bring.
 priv const HELD_MOST: u64 = 16
 /// How many tickets wait for the app.
 priv const TICKETS: u64 = 4
-priv const DATAGRAM_COST: u64 = 64
+const DATAGRAM_COST: u64 = 64
 
 const INITIAL: u64 = 0
 const HANDSHAKE: u64 = 1
@@ -380,22 +380,23 @@ fn first_packet(pkt: [u8]) -> bquic.wire.PacketHeader fails { Error } {
     h
 }
 
-/// `original`: where the client's very first packet went, when this one answers a Retry.
-priv fn serve(
-    tls: ServerTlsCtx, h: bquic.wire.PacketHeader, original: Option<bquic.wire.ConnectionId>, transport: TransportConfig, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
+/// `scid` and `dcid`: those of the client's packet. `original`: where its very first one went, when this one answers a Retry.
+/// `proven`: it is known to be at `remote`.
+fn serve(
+    tls: ServerTlsCtx, scid: bquic.wire.ConnectionId, dcid: bquic.wire.ConnectionId, original: Option<bquic.wire.ConnectionId>, proven: bool, transport: TransportConfig, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
     check_config(transport)?
     let me = new_mine(transport.reset_key, 0)
     let params = std.bytes.Bytes.new()
     bquic.wire.Params {
-        original_dcid: .Some(original ?? h.dcid), retry_scid: if original is .Some(_) { .Some(h.dcid) } else { .None }, reset_token: .Some(me.token), ..params_of(transport, me.cid)
+        original_dcid: .Some(original ?? dcid), retry_scid: if original is .Some(_) { .Some(dcid) } else { .None }, reset_token: .Some(me.token), ..params_of(transport, me.cid)
     }.encode(mut params)
     // An old ticket only counts while all we allow is as it was. No ids in it, they are new each time.
     let limits = std.bytes.Bytes.new()
     if transport.early_data { params_of(transport, bquic.wire.ConnectionId.empty()).encode(mut limits) }
     let session = Tls.server(tls, params.view_of(), limits.view_of())?
-    let c = begin(.Server, move session, [], transport, me, h.scid, h.dcid, local, remote, now)
-    if original is .Some(_) {
+    let c = begin(.Server, move session, [], transport, me, scid, dcid, local, remote, now)
+    if proven {
         c.ways[0].proven = true
         c.ways[0].net.peer_validated()
     }
@@ -427,7 +428,7 @@ pub fn Connection.server_marked(
     let h = first_packet(initial_pkt)?
     let original: Option<bquic.wire.ConnectionId> = if secret is .Some(s) { original_of(s, initial_pkt[h.token_at..h.token_at + h.token_len], remote_addr, now_ns) } else { .None }
     if secret is .Some(_) && original is .None { fail .ProtocolError { detail: "not a token of ours" } }
-    let c = serve(tls, h, original, transport, local_addr, remote_addr, now_ns)?
+    let c = serve(tls, h.scid, h.dcid, original, original is .Some(_), transport, local_addr, remote_addr, now_ns)?
     // An error says that the client broke the rules: then the connection closes, and has to say so.
     let read = try c.read_marked(initial_pkt, ecn, local_addr, remote_addr, now_ns)
     if read.is_ok() && c.pkt_recv == 0 {

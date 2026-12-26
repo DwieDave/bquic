@@ -132,7 +132,7 @@ priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], w
     done?
 }
 
-priv fn open_early(k: bquic.wire.Keys, pkt: [u8], pn_at: u64, largest: Option<u64>, mut head: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> bquic.wire.Bare needs { bquic.native.Native } fails { bquic.wire.Error } {
+fn open_early(k: bquic.wire.Keys, pkt: [u8], pn_at: u64, largest: Option<u64>, mut head: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> bquic.wire.Bare needs { bquic.native.Native } fails { bquic.wire.Error } {
     let bare = k.unmask(pkt, pn_at, largest, mut head)?
     k.open(0, bare.pn, head.view_of(), pkt[pn_at + bare.pn_len..pkt.len()], mut plain)?
     bare
