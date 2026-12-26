@@ -163,6 +163,8 @@ New, for settings: `TransportConfig.initial_rtt_ms`, `.initial_packet_size`, `.p
 
 New, to look at a connection: `Connection.path_stats(id)`. New, for the application's own keys: `Connection.export_keying_material(label, context, len)`.
 
+New, for ACKs (draft-ietf-quic-ack-frequency): `TransportConfig.ack_frequency`, an `AckFrequency { threshold, max_delay_ms, reorder }`, asks the peer how often to acknowledge, if it takes such wishes. Fewer ACKs cost both sides less, and a loss is noticed later. Without it nothing is asked. We always take the wishes of a peer, and then its word goes before our own rule: also the first ECN mark of a row is told at once, and not each one.
+
 New, for ECN: `Burst.ecn(i)` gives the mark a packet came with, and `Connection.read_marked(packet, ecn, local, remote, now)` takes it. `write_burst` marks what goes out and `Burst.send` puts it on the wire. `read_packet` is `read_marked` without a mark: then the peer hears of none and stops marking, and nothing else changes.
 
 New, for a server that has lost its connections: with `TransportConfig.reset_key` set, `Resets.new(key, per_second, now)` and `.answer(packet, mut out, now)` answer a packet that belongs to no connection, and the peer ends its side at once. Keep one for each socket: it gives no more than `per_second` answers, whoever asks.
