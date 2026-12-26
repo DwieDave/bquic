@@ -51,7 +51,7 @@ To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and
 | `CongestionControl.Reno` | there | none | CUBIC is no slower than it (RFC 9438, 4.3), and biroh does not offer it |
 | Congestion control unless set | `.Cubic` | `.Cubic` | No difference. biroh sets `Config.congestion` itself |
 | BBR's measuring of the line, every ten seconds | halves its window each time | not while the round trip stays the shortest it has seen | Nothing new would be learned. A key pressed beside a stream does not wait for it |
-| `ConnStats` | | also `probe_rtts` | |
+| `ConnStats` | | also `probe_rtts`, `udp_recv`, `udp_bytes_recv`, `frames_sent`, `frames_recv` | The frames by kind (`FrameStats`), as noq counts them; `PathStats` has them for one path. What was lost is of all paths, those that are over too |
 | Keys for Wireshark (`SSLKEYLOGFILE`) | none | none, on purpose | It would write every connection's keys to a file, in programs whose users did not ask for it. Should debugging need it, then as a switch when building tests, never as an environment variable of a shipped program |
 | qlog | none | not yet, on purpose | A piece of work of its own, for later |
 | `ERR_*`, `VERSION_2`, `DEFAULT_MAX_CONNECTIONS` | constants | none; `max_connections` is 1,024 unless set | biroh uses none of them. Codes are numbers as in RFC 9000, 20.1 |

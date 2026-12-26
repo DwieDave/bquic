@@ -98,6 +98,8 @@ struct Way {
     bytes_sent: u64,
     pkt_recv: u64,
     bytes_recv: u64,
+    frames_sent: FrameStats,
+    frames_recv: FrameStats,
     /// That limit is reached.
     stuck: bool,
     /// The first packet number that came with the present keys.
@@ -243,6 +245,13 @@ pub linear struct Connection {
     bytes_sent: u64,
     pkt_recv: u64,
     bytes_recv: u64,
+    udp_recv: u64,
+    udp_bytes_recv: u64,
+    frames_sent: FrameStats,
+    frames_recv: FrameStats,
+    /// Lost on paths that are over.
+    pkt_gone: u64,
+    bytes_gone: u64,
 
     // Buffers that are used again and again.
     /// What is in `scraps` has to go in a datagram of 1,200 bytes.
@@ -343,6 +352,7 @@ priv fn begin(
         streams: Streams { fair: config.send_fairness, held_most: if config.send_window == 0 { std.u64.MAX } else { config.send_window }, ..Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window, config.max_connection_window, now) }, owed: []
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false, datagrams_out_cost: 0, datagrams_in_cost: 0, datagrams_full: false
         heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
+        udp_recv: 0, udp_bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, pkt_gone: 0, bytes_gone: 0
         wide: false, plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), scraps: move scraps, notes: move notes
         news: bquic.recovery.News {}, items: [], nums: [], ranges: []
     }
@@ -749,12 +759,19 @@ pub fn Connection.local_scids(c: Connection) -> Vec<bquic.wire.ConnectionId> {
     all
 }
 
-/// Times and window are those of the path in use.
+/// Times and window are those of the path in use, the rest is of all paths, those that are over too.
 pub fn Connection.stats(c: Connection) -> ConnStats {
     let s = c.ways[c.chief()].net.stats()
+    let (pkt_lost, bytes_lost) = (c.pkt_gone, c.bytes_gone)
+    for i in 0..c.ways.len() {
+        let one = c.ways[i].net.stats()
+        pkt_lost += one.lost_packets
+        bytes_lost += one.lost_bytes
+    }
     ConnStats {
         latest_rtt_ns: s.latest_rtt, min_rtt_ns: s.least_rtt, smoothed_rtt_ns: s.smoothed_rtt, rttvar_ns: s.rtt_variation, cwnd: s.window, bytes_in_flight: s.in_flight
-        pkt_sent: c.pkt_sent, bytes_sent: c.bytes_sent, pkt_recv: c.pkt_recv, bytes_recv: c.bytes_recv, pkt_lost: s.lost_packets, bytes_lost: s.lost_bytes
+        pkt_sent: c.pkt_sent, bytes_sent: c.bytes_sent, pkt_recv: c.pkt_recv, bytes_recv: c.bytes_recv, pkt_lost, bytes_lost
+        udp_recv: c.udp_recv, udp_bytes_recv: c.udp_bytes_recv, frames_sent: c.frames_sent.clone(), frames_recv: c.frames_recv.clone()
         probe_rtts: s.probe_rtts
     }
 }

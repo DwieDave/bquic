@@ -1,0 +1,60 @@
+namespace bquic
+
+test "each side counts the frames that the other sent" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { enable_datagrams: true, keep_alive_ms: 100, initial_max_stream_data_bidi_remote: 20_000, initial_max_streams_bidi: 2 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        p.run(500)?
+        let (first, there) = (p.ends[0].stats(), p.ends[1].stats())
+        assert first.frames_sent.crypto > 0 && first.frames_recv.crypto > 0 && first.frames_recv.handshake_done == 1 && there.frames_sent.handshake_done == 1
+        let id = p.ends[0].open_bidi_stream()?
+        let (data, out, put) = (std.bytes.Bytes.zeroed(100_000), std.bytes.Bytes.new(), 0u64)
+        p.ends[0].send_datagram(b"one")?
+        p.ends[0].send_datagram(b"two")?
+        while out.len() < 100_000 && p.now < 20_000_000_000 {
+            if put < 100_000 { put += p.ends[0].stream_write(id, data.view_of()[put..100_000], true) catch { Error.WouldBlock => 0, _ => ? } }
+            let _ = p.step()?
+            p.echo()?
+            let _ = p.ends[0].stream_read(id, mut out, 1_000_000)?
+        }
+        p.run(1_000)?
+        for i in 0..2u64 {
+            let (sent, came) = (p.ends[i].stats(), p.ends[1 - i].stats())
+            // What came once the keys of the handshake were gone is not counted, and there is none of it after the handshake.
+            let (a, b) = (sent.frames_sent.clone(), came.frames_recv.clone())
+            assert a.stream == b.stream && a.stream > 70 && a.datagram == b.datagram && a.max_stream_data == b.max_stream_data && a.max_data == b.max_data
+            assert a.new_connection_id == b.new_connection_id && a.new_connection_id > 0 && a.ping == b.ping && a.stream_data_blocked == b.stream_data_blocked
+            assert a.connection_close == 0 && a.path_acks == 0 && a.acks > 0 && b.acks > 0
+            assert sent.udp_recv <= sent.pkt_recv && sent.udp_bytes_recv >= sent.bytes_recv && came.udp_recv == sent.pkt_sent && came.udp_bytes_recv == sent.bytes_sent
+            // With one path its numbers are those of the connection.
+            let .Some(way) = p.ends[i].path_stats(0) else { assert false; return }
+            assert way.frames_sent == sent.frames_sent && way.frames_recv == sent.frames_recv
+        }
+        assert p.ends[0].stats().frames_sent.datagram == 2 && p.ends[1].stats().frames_sent.max_stream_data > 0
+    }
+}
+
+test "what was lost and counted on a path still counts when the path is gone" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        p.run(200)?
+        let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+        p.run(100)?
+        p.loses = 10
+        let id = p.ends[0].open_bidi_stream()?
+        let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(300_000).view_of(), true)?
+        p.run(3_000)?
+        p.loses = 0
+        p.run(1_000)?
+        let (.Some(a), .Some(b), all) = (p.ends[0].path_stats(0), p.ends[0].path_stats(1), p.ends[0].stats()) else { assert false; return }
+        assert a.pkt_lost > 0 && a.bytes_lost > 0 && all.pkt_lost == a.pkt_lost + b.pkt_lost && all.bytes_lost == a.bytes_lost + b.bytes_lost
+        assert all.frames_sent.stream == a.frames_sent.stream + b.frames_sent.stream && a.frames_sent.path_acks > a.frames_sent.acks
+        p.ends[0].close_path(0, PATH_NOT_WANTED, p.now)?
+        p.run(1_000)?
+        let .Some(left) = p.ends[0].path_stats(1) else { assert false; return }
+        assert p.ends[0].path_stats(0) == .None && p.ends[0].stats().pkt_lost == a.pkt_lost + left.pkt_lost && p.ends[0].stats().bytes_lost == a.bytes_lost + left.bytes_lost
+        assert p.ends[0].stats().frames_sent.path_abandon > 0
+    }
+}

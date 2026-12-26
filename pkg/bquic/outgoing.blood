@@ -423,6 +423,7 @@ priv fn Connection.seal_early(mut c: Connection, w: u64, l: u64, mut out: std.by
         let _ = bquic.wire.put_long_header(mut out, .Handshake, dcid, scid, b"", pn, len)
         if c.handshake.write is .Some(k) { k.seal(0, pn, len, start, c.scraps[l].view_of(), b"", b"", mut out) }
     }
+    c.count_frames(w, l)
     let eliciting = wants_answer(c.notes[l])
     c.early[l].log.open()
     for item in c.notes[l] { c.early[l].log.note(item) }
@@ -452,6 +453,7 @@ priv fn Connection.seal_app(mut c: Connection, w: u64, tail: Option<(u64, Piece)
     } else if c.app.write is .Some(k) {
         c.seal_with(k, w, pn, len, start, tail, mut out)
     }
+    c.count_frames(w, APP)
     let eliciting = wants_answer(c.notes[APP])
     c.ways[w].nums.log.open()
     for item in c.notes[APP] { c.ways[w].nums.log.note(item) }
@@ -473,6 +475,7 @@ fn Connection.seal_aside(mut c: Connection, w: u64, cid: u64, len: u64, mut out:
     c.scraps[APP].resize(std.num.max(c.scraps[APP].len(), std.u64.saturating_sub(len, 1 + c.ways[w].theirs[cid].cid.len() + n + bquic.wire.TAG_LEN)), 0)
     bquic.wire.put_short_header(mut out, c.ways[w].theirs[cid].cid, pn, n, c.phase)
     if c.app.write is .Some(k) { k.seal(c.ways[w].id, pn, n, start, c.scraps[APP].view_of(), b"", b"", mut out) }
+    c.count_frames(w, APP)
     c.ways[w].nums.log.open()
     let sent = out.len() - start
     c.ways[w].net.on_sent(.App, bquic.recovery.Packet { pn, bytes: sent, eliciting: false, in_flight: false }, now)
@@ -491,6 +494,7 @@ priv fn Connection.write_mtu_probe(mut c: Connection, w: u64, len: u64, mut out:
     c.scraps[APP].resize(len - (1 + c.ways[w].theirs[0].cid.len() + n + bquic.wire.TAG_LEN), 0)
     bquic.wire.put_short_header(mut out, c.ways[w].theirs[0].cid, pn, n, c.phase)
     if c.app.write is .Some(k) { k.seal(c.ways[w].id, pn, n, start, c.scraps[APP].view_of(), b"", b"", mut out) }
+    c.count_frames(w, APP)
     c.ways[w].nums.log.open()
     c.ways[w].nums.log.note(.Ping)
     c.ways[w].net.on_sent(.App, bquic.recovery.Packet { pn, bytes: len, eliciting: true, in_flight: true, mtu_probe: true }, now)

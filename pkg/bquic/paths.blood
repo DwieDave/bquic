@@ -52,7 +52,7 @@ fn new_net(role: bquic.wire.Role, config: TransportConfig, now: u64) -> bquic.re
 fn blank_way(id: u32, stage: Stage, move net: bquic.recovery.Path, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) -> Way {
     Way {
         id, stage, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [], mine_next: 0, theirs: [], retired_to: 0
-        proven: false, before: .None, came: 0, went: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0, stuck: false, phase_from: .None, pace_at: NEVER
+        proven: false, before: .None, came: 0, went: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, stuck: false, phase_from: .None, pace_at: NEVER
         answer: .None, asked: [], ask_at: NEVER, asks: 0, asked_wide: false, told: false, ping: false, heard_at: now, kept_at: now
         backup: false, status_seq: 0, their_backup: false, their_seq: .None, tell: false, seen_seq: .None, seen_as: .None, until: NEVER
     }
@@ -299,6 +299,9 @@ fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic.native.Native
 /// The path is over, and a new number takes its place.
 priv fn Connection.forget_way(mut c: Connection, w: u64, now: u64) needs { bquic.native.Native } {
     let id = c.ways[w].id
+    let s = c.ways[w].net.stats()
+    c.pkt_gone += s.lost_packets
+    c.bytes_gone += s.lost_bytes
     if c.phase_sent is .Some((path, _)) && path == id { c.phase_sent = .None }
     c.paths_ours += 1
     c.add_way(c.paths_ours, now)
@@ -451,6 +454,8 @@ pub struct PathStats {
     pub bytes_recv: u64,
     pub pkt_lost: u64,
     pub bytes_lost: u64,
+    pub frames_sent: FrameStats,
+    pub frames_recv: FrameStats,
     /// The longest that goes here now.
     pub packet_size: u64,
     /// How many times the window became smaller, or with BBR how many times it answered a loss.
@@ -466,6 +471,7 @@ pub fn Connection.path_stats(c: Connection, id: u32) -> Option<PathStats> {
     .Some(PathStats {
         latest_rtt_ns: s.latest_rtt, min_rtt_ns: s.least_rtt, smoothed_rtt_ns: s.smoothed_rtt, rttvar_ns: s.rtt_variation, cwnd: s.window, bytes_in_flight: s.in_flight
         pkt_sent: c.ways[w].pkt_sent, bytes_sent: c.ways[w].bytes_sent, pkt_recv: c.ways[w].pkt_recv, bytes_recv: c.ways[w].bytes_recv, pkt_lost: s.lost_packets, bytes_lost: s.lost_bytes
+        frames_sent: c.ways[w].frames_sent.clone(), frames_recv: c.ways[w].frames_recv.clone()
         packet_size: s.packet_size, congestion_events: s.congestion_events, probe_rtts: s.probe_rtts
     })
 }

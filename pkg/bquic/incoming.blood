@@ -21,6 +21,8 @@ pub fn Connection.read_marked(mut c: Connection, pkt: [u8], ecn: bquic.recovery.
         c.knocks += 1
         if c.knocks & (c.knocks - 1) == 0 { c.bye_owed = true }
     }
+    c.udp_recv += 1
+    c.udp_bytes_recv += pkt.len()
     c.take_datagram(pkt, true, now)?
     // The handshake may have brought keys for what waits.
     if (c.tls_done || c.zero.read is .Some(_)) && !c.held.is_empty() {
@@ -272,6 +274,8 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
         let .Some(f) = next else { break }
         if !f.allowed_in(kind) { fail Violation { code: 0x0a, why: "a frame that does not belong in this packet" } }
         if f is .Crypto { .. } { crypto = true }
+        c.frames_recv.count(f)
+        c.ways[w].frames_recv.count(f)
         c.take_frame(l, w, f, plain, h.dcid, whole, now)?
         if c.life == .Draining { return }
     }

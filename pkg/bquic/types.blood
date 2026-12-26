@@ -145,6 +145,11 @@ pub struct ConnStats {
     pub bytes_recv: u64,
     pub pkt_lost: u64,
     pub bytes_lost: u64,
+    /// UDP datagrams that came, whatever was in them; `pkt_recv` are the packets that could be opened. `pkt_sent` are datagrams.
+    pub udp_recv: u64,
+    pub udp_bytes_recv: u64,
+    pub frames_sent: FrameStats,
+    pub frames_recv: FrameStats,
     /// How many times BBR emptied the line to see the shortest round trip.
     pub probe_rtts: u64,
 }
