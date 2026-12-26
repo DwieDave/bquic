@@ -98,6 +98,8 @@ struct Bbr {
     priv empty: bool = false
     /// For how many round trips in a row that was so.
     priv empty_rounds: u64 = 0
+    /// How many times ProbeRTT was entered.
+    probe_rtts: u64 = 0
     priv flight_long: u64 = NEVER
     priv flight_short: u64 = NEVER
     // The latest round trip and what it lost.
@@ -494,6 +496,7 @@ priv fn Bbr.check_probe_rtt(mut b: Bbr, a: Ack, mut o: Orders) {
     if !(b.phase is .ProbeRtt) && b.least_expired && !b.idle_restart {
         b.save_window(a.recovering, o)
         b.phase = .ProbeRtt
+        b.probe_rtts += 1
         b.pace = 1.0
         b.gain = PROBE_RTT_GAIN
         b.probe_done_at = 0

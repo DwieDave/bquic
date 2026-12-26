@@ -85,6 +85,8 @@ pub struct Stats {
     pub lost_bytes: u64
     /// Reductions of the window, or in BBR losses answered.
     pub congestion_events: u64
+    /// How many times BBR emptied the line to see the shortest round trip.
+    pub probe_rtts: u64
     pub packet_size: u64
 }
 
@@ -511,10 +513,16 @@ pub fn Path.on_timer(mut p: Path, now: u64, mut news: News) {
     }
 }
 
-/// There was room to send and no data. Not for data that the peer's flow control holds back: the draft counts that as the path.
+/// There was room to send and no data. For data that the peer's flow control holds back there is `held_back`.
 pub fn Path.idle(mut p: Path, now: u64) {
     let _ = now
     if p.in_flight < p.orders.window { p.app_limited = std.num.max(p.delivered + p.in_flight, 1) }
+}
+
+/// There was room to send, and data that only the peer's flow control holds back. Its limit may be more than the line holds, or
+/// less, when the app there reads slowly. A queue tells: without one the line is not full, and what we send is not its rate.
+pub fn Path.held_back(mut p: Path, now: u64) {
+    if !p.rtt.known() || p.rtt.smoothed <= p.rtt.least + p.rtt.least / 16 { p.idle(now) }
 }
 
 /// The keys of a space are gone, and with them the packets.
@@ -611,6 +619,7 @@ pub fn Path.stats(p: Path) -> Stats {
         lost_packets: p.lost_packets
         lost_bytes: p.lost
         congestion_events: p.events
+        probe_rtts: p.bbr.probe_rtts
         packet_size: p.mtu.size
     }
 }
