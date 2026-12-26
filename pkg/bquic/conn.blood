@@ -731,7 +731,9 @@ pub fn Connection.is_closed(c: Connection) -> bool { c.life != .Open }
 /// Why the peer ended the connection.
 pub fn Connection.close_info(c: Connection) -> Option<CloseInfo> { c.ended.clone() }
 
-pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done { c.tls.alpn() } else { .None } }
+/// The application protocol. A server knows it once it has read the client's first message, so before its first word to the client
+/// and for 0-RTT; until the handshake is complete anybody may have written that message.
+pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done || c.role is .Server { c.tls.alpn() } else { .None } }
 
 /// The TLS name of the key exchange both agreed on, such as `X25519MLKEM768`.
 pub fn Connection.negotiated_group(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done { c.tls.group() } else { .None } }

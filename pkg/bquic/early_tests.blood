@@ -315,3 +315,20 @@ test "a client that called several addresses stays where the answer came from" {
         }
     }
 }
+
+test "a server knows the protocol from the first message, a client only at the end" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let (first, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let _ = p.ends[0].write_packet(mut first, p.now)?
+        let s = Connection.server_with_tls(p.ctx, first.view_of(), p.config, end_at(1), end_at(0), p.now)?
+        defer s.destroy()
+        // The first message may take two packets.
+        while p.ends[0].write_packet(mut out, p.now)? > 0 {
+            s.read_packet(out.view_of(), end_at(1), end_at(0), p.now)?
+            out.clear()
+        }
+        assert s.negotiated_alpn() == .Some("echo") && !s.is_handshake_completed() && p.ends[0].negotiated_alpn() == .None
+    }
+}
