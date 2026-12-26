@@ -605,29 +605,36 @@ test "iroh comes back after our Retry and gets its echo" {
         defer child.abort()
         let (seen, b, retry, retries) = (std.bytes.Bytes.new(), Burst.new(), std.bytes.Bytes.new(), 0u64)
         let until = std.sys.Clock.now() + 5_000_000_000
-        let lines: Vec<Connection> = Vec.new_linear()
+        let (lines, held): (Vec<Connection>, Vec<Caller>) = (Vec.new_linear(), [])
         defer std.Vec.drain_with(move lines) { move c => c.destroy() }
         while lines.len_linear() == 0 && std.sys.Clock.now() < until {
             b.receive(fd)?
             for i in 0..b.len() {
                 let .Some(from) = b.addr(i) else { continue }
-                let now = std.sys.Clock.now()
-                if lines.len_linear() == 0 {
-                    match try Connection.server_after_retry([9; 32], ctx, b.packet(i), TransportConfig {}, here, from, now) {
-                        .Ok(made) => {
-                            lines.push_linear(move made)
-                            continue
-                        },
-                        .Err(_) => {
-                            retry.clear()
-                            let _ = write_retry([9; 32], b.packet(i), from, now, mut retry)?
-                            let _ = std.sys.Net.send_to(fd, from, retry.view_of())?
-                            retries += 1
-                            continue
-                        },
-                    }
+                let (now, wall) = (std.sys.Clock.now(), std.time.wall_ns().to_u64())
+                if lines.len_linear() > 0 {
+                    lines[0].read_packet(b.packet(i), here, from, now)?
+                    continue
                 }
-                lines[0].read_packet(b.packet(i), here, from, now)?
+                if held.is_empty() {
+                    let who = Caller.new(b.packet(i), b.ecn(i), here, from, now)?
+                    if who.check(rules(), wall)? == .Nothing {
+                        retry.clear()
+                        let _ = who.retry(rules(), wall, mut retry)?
+                        let _ = std.sys.Net.send_to(fd, from, retry.view_of())?
+                        retries += 1
+                        continue
+                    }
+                    assert who.is_proven()
+                    held.push(move who)
+                } else {
+                    assert held[0].add(b.packet(i), b.ecn(i), from, 100_000)
+                }
+                if held[0].hello() is .Some(said) {
+                    assert said.alpn == ["interop/1"]
+                    let who = held.pop()?
+                    lines.push_linear(who.accept(ctx, TransportConfig {}, now)?)
+                }
             }
         }
         while !lines[0].is_draining() && std.sys.Clock.now() < until {

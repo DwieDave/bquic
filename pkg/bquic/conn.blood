@@ -10,12 +10,16 @@ const NEVER: u64 = std.u64.MAX
 const MS: u64 = 1_000_000
 /// How long an ACK of 1-RTT packets waits at most, in ms.
 const ACK_DELAY: u64 = 25
-/// How much handshake may come out of order.
+/// How much of a first message may come out of order before anybody has set `handshake_buffer`.
+const CRYPTO_ROOM: u64 = 65_536
 /// How many packets wait for keys that the handshake has yet to bring.
 priv const HELD_MOST: u64 = 16
 /// How many tickets wait for the app.
 priv const TICKETS: u64 = 4
-priv const DATAGRAM_COST: u64 = 64
+/// How many tokens a client keeps, and how long one may be: it has to go into each first packet.
+const TOKENS: u64 = 8
+const TOKEN_MOST: u64 = 512
+const DATAGRAM_COST: u64 = 64
 
 const INITIAL: u64 = 0
 const HANDSHAKE: u64 = 1
@@ -175,6 +179,10 @@ pub linear struct Connection {
     zero_until: u64,
     /// For the next connection to this server, each for one.
     tickets: std.VecDeque<std.bytes.Bytes>,
+    /// Client: the tokens that came last, and how many of them the app has. Server: those it gave, empty once they arrived.
+    tokens: Vec<std.bytes.Bytes>,
+    tokens_told: u64,
+    given: Vec<std.bytes.Bytes>,
     /// The server's limits of last time, by which we send 0-RTT.
     recalled: Option<Limits>,
     /// Whether the server took it.
@@ -349,7 +357,7 @@ priv fn begin(
         role, config: config.clone(), clock: now, began: now, life: .Open, until: NEVER, bye: .None, bye_owed: false, knocks: 0, ended: .None
         tls: move tls, tls_done: false, confirmed: false, alpn: move alpn
         initial: Guard { read: .Some(bquic.wire.Keys.initial(first_dcid, !client)), write: .Some(bquic.wire.Keys.initial(first_dcid, client)) }
-        handshake: Guard.new(), app: Guard.new(), zero: Guard.new(), zero_until: NEVER, tickets: std.VecDeque.new(), recalled: .None, taken: .None, after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
+        handshake: Guard.new(), app: Guard.new(), zero: Guard.new(), zero_until: NEVER, tickets: std.VecDeque.new(), tokens: [], tokens_told: 0, given: [], recalled: .None, taken: .None, after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
         crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: []
         ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], strays: std.VecDeque.new(), nat: Nat.new(), observed: 0
         here: local, there: remote, sent_from: local, sent_to: remote, mark: .NotEct, sent_mark: .NotEct, path_wish: .None, first_dcid, met: !client, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
@@ -376,12 +384,22 @@ pub fn Connection.client_with_tls(
 pub fn Connection.client_with_ticket(
     tls: ClientTlsCtx, server_name: str, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64, ticket: [u8],
 ) -> Connection needs { bquic.native.Native } fails { Error } {
+    Connection.client_returning(tls, server_name, transport, local_addr, remote_addr, now_ns, ticket, b"")?
+}
+
+/// The same with a `token` from `next_token` as well, by which the server knows that we are where we say. Either may be empty.
+/// A server that does not take the token does as if there were none.
+pub fn Connection.client_returning(
+    tls: ClientTlsCtx, server_name: str, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64, ticket: [u8], token: [u8],
+) -> Connection needs { bquic.native.Native } fails { Error } {
+    if token.len() > TOKEN_MOST { fail .InvalidArgument { detail: "a token has 512 bytes at most" } }
     check_config(transport)?
     let (me, dcid) = (new_mine(transport.reset_key, 0), random_cid())
     let params = std.bytes.Bytes.new()
     params_of(transport, me.cid).encode(mut params)
     let session = Tls.client(tls, server_name, params.view_of(), ticket)?
     let c = begin(.Client, move session, tls.alpn.clone(), transport, me, dcid, dcid, local_addr, remote_addr, now_ns)
+    c.token.push_bytes(token)
     let state = c.tls.step(b"")
     c.hear(state, now_ns) catch { v => c.fault(v, 0, now_ns) }
     c
@@ -394,22 +412,23 @@ fn first_packet(pkt: [u8]) -> bquic.wire.PacketHeader fails { Error } {
     h
 }
 
-/// `original`: where the client's very first packet went, when this one answers a Retry.
-priv fn serve(
-    tls: ServerTlsCtx, h: bquic.wire.PacketHeader, original: Option<bquic.wire.ConnectionId>, transport: TransportConfig, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
+/// `scid` and `dcid`: those of the client's packet. `original`: where its very first one went, when this one answers a Retry.
+/// `proven`: it is known to be at `remote`.
+fn serve(
+    tls: ServerTlsCtx, scid: bquic.wire.ConnectionId, dcid: bquic.wire.ConnectionId, original: Option<bquic.wire.ConnectionId>, proven: bool, transport: TransportConfig, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
     check_config(transport)?
     let me = new_mine(transport.reset_key, 0)
     let params = std.bytes.Bytes.new()
     bquic.wire.Params {
-        original_dcid: .Some(original ?? h.dcid), retry_scid: if original is .Some(_) { .Some(h.dcid) } else { .None }, reset_token: .Some(me.token), ..params_of(transport, me.cid)
+        original_dcid: .Some(original ?? dcid), retry_scid: if original is .Some(_) { .Some(dcid) } else { .None }, reset_token: .Some(me.token), ..params_of(transport, me.cid)
     }.encode(mut params)
     // An old ticket only counts while all we allow is as it was. No ids in it, they are new each time.
     let limits = std.bytes.Bytes.new()
     if transport.early_data { params_of(transport, bquic.wire.ConnectionId.empty()).encode(mut limits) }
     let session = Tls.server(tls, params.view_of(), limits.view_of())?
-    let c = begin(.Server, move session, [], transport, me, h.scid, h.dcid, local, remote, now)
-    if original is .Some(_) {
+    let c = begin(.Server, move session, [], transport, me, scid, dcid, local, remote, now)
+    if proven {
         c.ways[0].proven = true
         c.ways[0].net.peer_validated()
     }
@@ -441,7 +460,7 @@ pub fn Connection.server_marked(
     let h = first_packet(initial_pkt)?
     let original: Option<bquic.wire.ConnectionId> = if secret is .Some(s) { original_of(s, initial_pkt[h.token_at..h.token_at + h.token_len], remote_addr, now_ns) } else { .None }
     if secret is .Some(_) && original is .None { fail .ProtocolError { detail: "not a token of ours" } }
-    let c = serve(tls, h, original, transport, local_addr, remote_addr, now_ns)?
+    let c = serve(tls, h.scid, h.dcid, original, original is .Some(_), transport, local_addr, remote_addr, now_ns)?
     // An error says that the client broke the rules: then the connection closes, and has to say so.
     let read = try c.read_marked(initial_pkt, ecn, local_addr, remote_addr, now_ns)
     if read.is_ok() && c.pkt_recv == 0 {
@@ -731,6 +750,25 @@ pub fn Connection.early_taken(c: Connection) -> Option<bool> { c.taken }
 /// Client: a ticket for the next connection to this server. Use each once, and keep it as secret as a key. They come some time
 /// after the handshake.
 pub fn Connection.next_ticket(mut c: Connection) -> Option<std.bytes.Bytes> { c.tickets.pop_front() }
+
+/// Client: a token for the next connection to this server, for `client_returning`. Use each once, or whoever watches the line
+/// sees that both connections are ours. They come some time after the handshake, and there may be none.
+pub fn Connection.next_token(mut c: Connection) -> Option<std.bytes.Bytes> {
+    if c.tokens_told == c.tokens.len() { return .None }
+    c.tokens_told += 1
+    .Some(c.tokens[c.tokens_told - 1].clone())
+}
+
+/// Server: gives the client a token for its next connection, from `address_token` or one of your own, of 512 bytes at most.
+/// After the handshake, and again when the client has moved. Two are usual, for two connections at once.
+pub fn Connection.give_token(mut c: Connection, token: [u8]) fails { Error } {
+    if c.role is .Client || !c.tls_done || c.life != .Open { fail .InvalidState { detail: "only a server gives tokens, after the handshake" } }
+    if token.is_empty() || token.len() > TOKEN_MOST { fail .InvalidArgument { detail: "a token has 1 to 512 bytes" } }
+    let kept = std.bytes.Bytes.with_capacity(token.len())
+    kept.push_bytes(token)
+    c.given.push(move kept)
+    c.owe(.Token { at: c.given.len() - 1 })
+}
 
 pub fn Connection.is_closing(c: Connection) -> bool { c.life == .Closing }
 pub fn Connection.is_draining(c: Connection) -> bool { c.life == .Draining }

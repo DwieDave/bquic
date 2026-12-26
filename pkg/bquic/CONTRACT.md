@@ -41,6 +41,9 @@ To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and
 | `TransportConfig.address_discovery` | one switch: a client asks, a server tells | `take_observed` and `send_observed` | iroh's peers do either in both roles |
 | `Connection.report` | the server's application tells the client | none: `send_observed` tells by itself, also after a move | One call less to forget |
 | `Event` | 10 kinds | also `StreamDelivered`, `DatagramWritable`, `PathOpened`, `PathClosed`, `PathStatus`, `AddressAdded`, `AddressRemoved`, `ObservedAddress` | New abilities. A `match` needs an arm for them |
+| `ServerEvent` | 9 kinds | also `Called` | The same. It only comes with `ServerConfig.hold_callers` |
+| `Server.bind` | | also `needs { std.sys.Clock }`, as `drive_once` does | A Retry's token has a time in it |
+| Many handshakes at once | each caller is let in | from 256 unfinished ones on a new caller first gets a Retry: `ServerConfig.retry_above` | A flood of made-up addresses takes no places |
 | `Connection.write_packets_batch`, `PacketBatch` | there | none: `write_burst` | `write_burst` does the same, and marks for ECN |
 | `Connection.max_datagram_size` | the longest frame | the longest message: what `send_datagram` takes | The frame's head differs in length, and the caller has only the message |
 | `Connection.read_packet` when the connection is over | fails with `.Closed` | does nothing | A late packet is no error. `close_info` tells the reason |
@@ -94,6 +97,42 @@ The two that do not apply: one splits an array of C addresses into runs for `wri
 Types: `TransportConfig`, `RawKeyConfig`, `Error`, `Event`, `CloseInfo`, `ConnStats`, `RemoteParams`, `StreamState`, `StreamRead`.
 
 `bquic.live` has `Client` and `Server` for programs without sockets of their own, with all the functions of `quic`'s.
+
+New, for whoever wants a connection, before there is one: `Caller`. It needs no server and no socket, only the packets.
+
+```blood
+pub fn Caller.new(packet: [u8], ecn: Ecn, local, remote: SocketAddr, now_ns: u64) -> Caller needs { Native } fails { Error }
+pub fn Caller.add(mut c, packet: [u8], ecn: Ecn, remote: SocketAddr, most_bytes: u64) -> bool needs { Native }
+pub fn Caller.dcid, .local_addr, .remote_addr, .came_ns, .size, .hello -> Option<Hello>, .is_proven, .may_retry
+pub fn Caller.check(mut c, rules: TokenRules, wall_ns: u64) -> Proof fails { Error }   // then .trust(mut c) for a Token not used before
+pub fn Caller.accept(move c, tls: ServerTlsCtx, transport: TransportConfig, now_ns: u64) -> Connection needs { Native } fails { Error }
+pub fn Caller.refuse(c, mut out: Bytes, code: u64 = REFUSED) -> u64 needs { Native }
+pub fn Caller.retry(c, rules: TokenRules, wall_ns: u64, mut out: Bytes) -> u64 needs { Native } fails { Error }
+```
+
+- Whoever has the sockets keeps callers by `dcid`, and gives `add` all that goes there. To ignore a caller, drop it.
+- `hello` is None until the first message is whole. With X25519MLKEM768 that takes two packets. It may never become whole: give the caller up by `came_ns`.
+- How many callers and bytes there may be is for whoever keeps them, by `size`. `bquic.live.Server` takes 65,536, 10 MiB for each and 100 MiB for all.
+- `wall_ns` is the time since 1970, and not `now_ns`. A time before 2020 is an `InvalidArgument`.
+- `TokenRules`: the secret, and how long the tokens count, 15 s for a Retry's and two weeks for the others unless set.
+
+New, for clients that come back (RFC 9000, 8.1.3):
+
+```blood
+pub fn address_token(rules: TokenRules, remote: SocketAddr, wall_ns: u64) -> Bytes needs { Native } fails { Error }
+pub fn Connection.give_token(mut c, token: [u8]) fails { Error }                  // server, after the handshake
+pub fn Connection.next_token(mut c) -> Option<Bytes>                              // client, as next_ticket
+pub fn Connection.client_returning(tls, server_name, transport, local, remote, now_ns, ticket: [u8], token: [u8]) -> Connection needs { Native } fails { Error }
+pub fn UsedTokens.new(most: u64) -> UsedTokens
+pub fn UsedTokens.take(mut u, id: [u8; 16], until_ns: u64, wall_ns: u64) -> bool fails { Error }
+```
+
+- A token is for an address without its port. It shows where the client is, so there is no Retry and no limit of three times what came. It says nothing about who the client is.
+- `Caller.check` gives `Proof.Token`. It counts after `Caller.trust`, and whoever calls that has to know that it was not used before: with `UsedTokens`, or a record of their own that outlives a restart.
+- A lost token goes again. A client keeps the newest 8, each of 512 bytes at most, and drops what comes twice.
+- `bquic.live.Server` gives two to each client and does all this by itself. `ServerConfig.tokens` sets a secret that outlives it. `Client.next_token` and `ClientConfig.token` are the other side.
+
+`bquic.live.Server` with `ServerConfig.hold_callers` tells of each with `Called`, and waits for `accept`, `refuse`, `retry` or `ignore`. `Server.caller` gives the `Caller`.
 
 New, for multipath (`TransportConfig.max_paths` above 1, and the peer wants it too): `Connection.is_multipath`, `.open_path(local, remote, backup, now) -> u32` (client only), `.close_path(id, code, now)`, `.set_path_backup(id, backup)`, `.paths()`, `.addressed()` (from and to of the packet written last), and the events `PathOpened`, `PathClosed`, `PathStatus`. `answered_from(local, remote)` is for a client that sends its first packets to several addresses at once: it names the one that answered, before the handshake is confirmed, and changes nothing else. `migrate` stays: with a peer that has multipath it opens a path and moves there, with others it is RFC 9000's migration.
 

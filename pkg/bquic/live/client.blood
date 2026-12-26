@@ -77,7 +77,7 @@ priv fn begin(remote: std.sys.SocketAddr, config: bquic.ClientConfig) -> Client 
     errdefer port.close()
     let tls = bquic.ClientTlsCtx.new(config)?
     errdefer tls.close()
-    let conn = bquic.Connection.client_with_tls(tls, config.server_name, config.transport, port.here, remote, std.sys.Clock.now())?
+    let conn = bquic.Connection.client_returning(tls, config.server_name, config.transport, port.here, remote, std.sys.Clock.now(), b"", config.token)?
     Client { port, tls, conn, to: remote }
 }
 
@@ -90,6 +90,8 @@ pub fn Client.is_closed(c: Client) -> bool { c.conn.is_closed() }
 pub fn Client.close_info(c: Client) -> Option<bquic.CloseInfo> { c.conn.close_info() }
 pub fn Client.max_datagram_size(c: Client) -> u64 { c.conn.max_datagram_size() }
 pub fn Client.stream_state(c: Client, id: bquic.wire.StreamId) -> bquic.StreamState fails { bquic.Error } { c.conn.stream_state(id)? }
+/// For `ClientConfig.token` of the next connection. They come soon after the handshake.
+pub fn Client.next_token(mut c: Client) -> Option<std.bytes.Bytes> { c.conn.next_token() }
 pub fn Client.next_event(mut c: Client) -> Option<bquic.Event> { c.conn.next_event() }
 
 // What these ask for goes out with the next `flush` or `drive_once`.

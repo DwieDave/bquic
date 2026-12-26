@@ -1,0 +1,360 @@
+/// Callers before they have a connection, and tokens.
+namespace bquic
+
+/// Some day in 2027.
+const WALL: u64 = 1_800_000_000_000_000_000
+
+fn rules() -> TokenRules { TokenRules { secret: [9; 32] } }
+
+/// A client alone, that offers `alpn`, and a server that takes "echo".
+fn call_with(groups: str, alpn: Vec<str>, config: TransportConfig, line: Line) -> Pair needs { bquic.native.Native } fails { Error } {
+    let p = pair_up(config, line, 1, "echo", "echo")?
+    errdefer p.part()
+    let client = ClientTlsCtx.with_raw_key(RawKeyConfig { seed: [1; 32], alpn: alpn.clone(), groups: groups.clone() }, std.crypto.ed25519_public([2; 32]))?
+    defer client.close()
+    let c = Connection.client_with_tls(client, "", config, end_at(0), end_at(1), p.now)?
+    std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+    p.ends.push_linear(move c)
+    p
+}
+
+/// All that the client sends now.
+fn Pair.flight(mut p: Pair) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } fails { Error } {
+    let all: Vec<std.bytes.Bytes> = []
+    loop {
+        let one = std.bytes.Bytes.new()
+        if p.ends[0].write_packet(mut one, p.now)? == 0 { return all }
+        all.push(move one)
+    }
+}
+
+fn Pair.caller(p: Pair, packet: std.bytes.Bytes, from: u64) -> Caller needs { bquic.native.Native } fails { Error } {
+    Caller.new(packet.view_of(), p.ends[0].sent_mark, end_at(1), end_at(from), p.now)?
+}
+
+/// What the token of a new caller from there is worth.
+fn Pair.shown(p: Pair, packet: std.bytes.Bytes, from: u64, r: TokenRules, wall: u64) -> Proof needs { bquic.native.Native } fails { Error } {
+    let c = p.caller(packet, from)?
+    c.check(r, wall)?
+}
+
+test "a caller says what it wants, in one packet or in two, whichever comes first" {
+    provide { bquic.native.Native } {
+        for (groups, count) in [("X25519", 1u64), ("X25519MLKEM768", 2)] {
+            for first in 0..count {
+                let p = call_with(groups, ["other", "echo"], TransportConfig { keep_alive_ms: 100 }, Line { marks: true })?
+                defer p.part()
+                let sent = p.flight()?
+                assert sent.len() == count
+                let c = p.caller(sent[first], 0)?
+                assert (c.hello() is .Some(_)) == (count == 1) && c.came_ns() == p.now
+                assert c.remote_addr() == end_at(0) && c.local_addr() == end_at(1) && c.dcid() == p.ends[0].first_dcid
+                if count == 2 {
+                    // The same one again adds nothing.
+                    assert c.add(sent[first].view_of(), p.ends[0].sent_mark, end_at(0), 10_000) && c.hello() is .None
+                    assert c.add(sent[1 - first].view_of(), p.ends[0].sent_mark, end_at(0), 10_000)
+                }
+                assert c.hello() == .Some(Hello { alpn: ["other", "echo"], server_name: .None })
+                assert !c.is_proven() && c.may_retry()
+                let s = c.accept(p.ctx, p.config, p.now)?
+                p.ends.push_linear(move s)
+                assert !p.ends[1].ways[0].proven
+                p.shake_hands()?
+                p.run(300)?
+                assert p.ends[1].negotiated_alpn() == .Some("echo")
+                // No mark got lost, or the client had stopped sending them.
+                assert p.ends[0].ways[0].net.ecn() == .Ect0
+            }
+        }
+    }
+}
+
+test "a caller names the server it wants" {
+    provide { bquic.native.Native } {
+        let ctx = ClientTlsCtx.new(ClientConfig { alpn: ["echo"], verify: .InsecureSkipVerify })?
+        defer ctx.close()
+        let client = Connection.client_with_tls(ctx, "relay.example", TransportConfig {}, end_at(0), end_at(1), 1_000)?
+        defer client.destroy()
+        let packet = std.bytes.Bytes.new()
+        let _ = client.write_packet(mut packet, 1_000)?
+        let c = Caller.new(packet.view_of(), .NotEct, end_at(1), end_at(0), 1_000)?
+        packet.clear()
+        if client.write_packet(mut packet, 1_000)? > 0 { assert c.add(packet.view_of(), .NotEct, end_at(0), 10_000) }
+        assert c.hello() == .Some(Hello { alpn: ["echo"], server_name: .Some("relay.example") })
+    }
+}
+
+test "only what comes from the caller itself is kept, and only so much" {
+    provide { bquic.native.Native } {
+        let p = call_with("X25519MLKEM768", ["echo"], TransportConfig {}, Line {})?
+        defer p.part()
+        let q = call_with("X25519", ["echo"], TransportConfig {}, Line {})?
+        defer q.part()
+        let (sent, theirs) = (p.flight()?, q.flight()?)
+        let c = p.caller(sent[0], 0)?
+        let size = c.size()
+        assert size == sent[0].len() + 64
+        let next = sent[1].view_of()
+        assert !c.add(next, .NotEct, end_at(2), 10_000)
+        assert !c.add(theirs[0].view_of(), .NotEct, end_at(0), 10_000)
+        assert !c.add(next, .NotEct, end_at(0), size + next.len() + 63)
+        assert !c.add(next, .NotEct, end_at(0), 0)
+        assert !c.add(b"", .NotEct, end_at(0), 10_000) && !c.add(next[0..12], .NotEct, end_at(0), 10_000)
+        assert c.size() == size && c.hello() is .None
+        assert c.add(next, .NotEct, end_at(0), size + next.len() + 64) && c.hello() is .Some(_)
+        // What was changed on the way, is too short, or is no first packet, makes no caller.
+        let bad = sent[0].clone()
+        bad.set(700, bad.byte(700) ^ 1)
+        for b in [bad.view_of(), next[0..1_199], b""] { assert (try Caller.new(b, .NotEct, end_at(1), end_at(0), 0)) is .Err(.ProtocolError { .. }) }
+    }
+}
+
+test "a caller that is refused learns why" {
+    provide { bquic.native.Native } {
+        for code in [REFUSED, INVALID_TOKEN, NO_PROTOCOL] {
+            let p = call_with("X25519", ["echo"], TransportConfig {}, Line {})?
+            defer p.part()
+            let (c, out) = (p.caller(p.flight()?[0], 0)?, std.bytes.Bytes.new())
+            out.push_byte(7)
+            let n = c.refuse(mut out, code)
+            assert n + 1 == out.len() && n < 100
+            let _ = try p.ends[0].read_packet(out.view_of()[1..out.len()], end_at(0), end_at(1), p.now)
+            assert p.ends[0].is_draining()
+            let .Some(why) = p.ends[0].close_info() else { assert false; return }
+            assert why.code == code && !why.is_application
+        }
+    }
+}
+
+test "a caller that has to come back after a Retry is where it says" {
+    provide { bquic.native.Native } {
+        let p = call_with("X25519MLKEM768", ["echo"], TransportConfig {}, Line {})?
+        defer p.part()
+        let (c, out) = (p.caller(p.flight()?[0], 0)?, std.bytes.Bytes.new())
+        assert c.check(rules(), WALL)? == .Nothing
+        let n = c.retry(rules(), WALL, mut out)?
+        assert n == out.len() && n < 400
+        p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+        let sent = p.flight()?
+        assert p.shown(sent[0], 0, TokenRules { secret: [8; 32] }, WALL)? == .Nothing
+        // Another port is somebody else, and what is too old may be too.
+        assert p.shown(sent[0], 4, rules(), WALL)? == .Stale
+        assert p.shown(sent[0], 0, rules(), WALL + 15_001 * MS)? == .Stale
+        // A server beside us, whose clock is behind.
+        assert p.shown(sent[0], 0, rules(), WALL - 1_000 * MS)? == .Retried
+        let back = p.caller(sent[0], 0)?
+        assert back.check(rules(), WALL + 15_000 * MS)? == .Retried && back.is_proven() && !back.may_retry()
+        assert (try back.retry(rules(), WALL, mut out)) is .Err(.InvalidState { .. })
+        for i in 1..sent.len() { assert back.add(sent[i].view_of(), .NotEct, end_at(0), 10_000) }
+        let s = back.accept(p.ctx, p.config, p.now)?
+        p.ends.push_linear(move s)
+        assert p.ends[1].ways[0].proven
+        p.shake_hands()?
+    }
+}
+
+test "a token from an earlier connection counts for the address, and once" {
+    provide { bquic.native.Native } {
+        let used = UsedTokens.new(100)
+        let p = call_with("X25519", ["echo"], TransportConfig {}, Line {})?
+        defer p.part()
+        // It was given to another port.
+        p.ends[0].token = address_token(rules(), end_at(7), WALL)?
+        let first = p.flight()?[0].clone()
+        let day = 86_400_000 * MS
+        let c = p.caller(first, 0)?
+        let .Token { id, until_ns } = c.check(rules(), WALL + 13 * day)? else { assert false; return }
+        assert until_ns == WALL + 14 * day && !c.is_proven() && c.may_retry()
+        assert used.take(id, until_ns, WALL + 13 * day)? && !used.take(id, until_ns, WALL + 13 * day)?
+        c.trust()
+        assert c.is_proven()
+        assert p.shown(first, 0, rules(), WALL + 14 * day + 1)? == .Nothing
+        let elsewhere = Caller.new(first.view_of(), .NotEct, end_at(1), std.sys.SocketAddr.parse("127.0.0.2:1")?, 0)?
+        assert elsewhere.check(rules(), WALL)? == .Nothing
+        let s = c.accept(p.ctx, p.config, p.now)?
+        p.ends.push_linear(move s)
+        assert p.ends[1].ways[0].proven
+        p.shake_hands()?
+    }
+}
+
+fn token_of(seed: u64, len: u64) -> std.bytes.Bytes {
+    let (t, dice) = (std.bytes.Bytes.new(), Dice { state: seed })
+    for _ in 0..len { t.push_byte(dice.below(256).to_u8()) }
+    t
+}
+
+test "tokens reach the client on any line, once each, and lead back in" {
+    provide { bquic.native.Native } {
+        for seed in 1..9u64 {
+            let p = pair_up(TransportConfig { keep_alive_ms: 100 }, Line { loses: 30, doubles: 20, shuffles: 20 }, seed, "echo", "echo")?
+            defer p.part()
+            p.shake_hands()?
+            let ours = address_token(rules(), end_at(0), WALL)?
+            for t in [ours.clone(), token_of(seed, 512), ours.clone()] { p.ends[1].give_token(t.view_of())? }
+            let got: Vec<std.bytes.Bytes> = []
+            for _ in 0..50u64 {
+                p.run(100)?
+                while move p.ends[0].next_token() is .Some(t) { got.push(move t) }
+            }
+            assert got.len() == 2
+            let first = if got[0].len() == 512 { 1u64 } else { 0 }
+            assert got[first].view_of() == ours.view_of() && got[1 - first].view_of() == token_of(seed, 512).view_of()
+            for t in p.ends[1].given { assert t.is_empty() }
+            let tls = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
+            defer tls.close()
+            let again = Connection.client_returning(tls, "", p.config, end_at(0), end_at(1), p.now, b"", got[first].view_of())?
+            defer again.destroy()
+            let packet = std.bytes.Bytes.new()
+            assert again.write_packet(mut packet, p.now)? == 1_200
+            let c = Caller.new(packet.view_of(), .NotEct, end_at(1), end_at(3), p.now)?
+            assert c.check(rules(), WALL)? is .Token { .. }
+        }
+    }
+}
+
+test "a client keeps the newest tokens, and a server gives only what one can use" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { keep_alive_ms: 100 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        while p.ends.len_linear() < 2 { let _ = p.step()? }
+        assert (try p.ends[1].give_token(b"x")) is .Err(.InvalidState { .. })
+        p.shake_hands()?
+        assert p.ends[0].next_token() is .None && (try p.ends[0].give_token(b"x")) is .Err(.InvalidState { .. })
+        for len in [0u64, 513] { assert (try p.ends[1].give_token(token_of(1, len).view_of())) is .Err(.InvalidArgument { .. }) }
+        for i in 0..3u64 { p.ends[1].give_token(token_of(i, 500).view_of())? }
+        p.run(100)?
+        assert (p.ends[0].next_token() ?? std.bytes.Bytes.new()).view_of() == token_of(0, 500).view_of()
+        for i in 3..12u64 { p.ends[1].give_token(token_of(i, 500).view_of())? }
+        p.run(100)?
+        for i in 4..12u64 { assert (p.ends[0].next_token() ?? std.bytes.Bytes.new()).view_of() == token_of(i, 500).view_of() }
+        assert p.ends[0].next_token() is .None
+        let tls = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
+        defer tls.close()
+        match move (try Connection.client_returning(tls, "", p.config, end_at(0), end_at(1), p.now, b"", token_of(1, 513).view_of())) {
+            .Ok(c) => {
+                c.destroy()
+                assert false
+            },
+            .Err(e) => assert e is .InvalidArgument { .. },
+        }
+    }
+}
+
+test "used tokens are remembered as long as they would count, and no more than so many" {
+    let u = UsedTokens.new(2)
+    assert u.take([1; 16], WALL + 10, WALL)? && u.take([2; 16], WALL + 200_000 * MS, WALL)?
+    assert !u.take([3; 16], WALL + 200_000 * MS, WALL)?
+    // One is over, so there is room again, and the other is still known.
+    let later = WALL + 100_000 * MS
+    assert u.take([3; 16], later + 1, later)? && !u.take([2; 16], WALL + 200_000 * MS, later)?
+    assert !u.take([4; 16], later - 1, later)?
+}
+
+test "the wrong clock is an error and no answer" {
+    provide { bquic.native.Native } {
+        let p = call_with("X25519", ["echo"], TransportConfig {}, Line {})?
+        defer p.part()
+        let (c, out) = (p.caller(p.flight()?[0], 0)?, std.bytes.Bytes.new())
+        // Ten years since the machine started.
+        let steady = 315_360_000_000 * MS
+        assert (try c.check(rules(), steady)) is .Err(.InvalidArgument { .. })
+        assert (try c.retry(rules(), steady, mut out)) is .Err(.InvalidArgument { .. }) && out.is_empty()
+        assert (try address_token(rules(), end_at(0), steady)) is .Err(.InvalidArgument { .. })
+        let u = UsedTokens.new(2)
+        assert (try u.take([1; 16], WALL, steady)) is .Err(.InvalidArgument { .. })
+    }
+}
+
+test "what came early waits for the answer, and only counts if that is wanted" {
+    provide { bquic.native.Native } {
+        for early in [true, false] {
+            let p = back_again(early_config(), Line {}, 1)?
+            defer p.part()
+            let block = std.bytes.Bytes.zeroed(5_000)
+            let id = p.ends[0].open_bidi_stream()?
+            assert p.ends[0].stream_write(id, block.view_of(), true)? == 5_000
+            let sent = p.flight()?
+            assert sent.len() > 3
+            let c = p.caller(sent[0], 0)?
+            // The last first, so that the data are here before the keys for them.
+            for i in 0..sent.len() - 1 { assert c.add(sent[sent.len() - 1 - i].view_of(), .NotEct, end_at(0), 100_000) }
+            let s = c.accept(p.ctx, TransportConfig { early_data: early, ..early_config() }, p.now + 50 * MS)?
+            p.ends.push_linear(move s)
+            let got = std.bytes.Bytes.new()
+            if early { let _ = p.ends[1].stream_read(id, mut got, 10_000)? }
+            assert !p.ends[1].is_handshake_completed() && got.len() == if early { 5_000 } else { 0 }
+            p.shake_hands()?
+            p.run(500)?
+            let _ = p.ends[1].stream_read(id, mut got, 10_000)?
+            assert got.len() == 5_000 && p.ends[0].early_taken() == .Some(early)
+        }
+    }
+}
+
+/// A client's first packet with these bytes as its first message.
+fn packet_with(message: [u8]) -> std.bytes.Bytes needs { bquic.native.Native } fails { bquic.wire.Error } {
+    let (dcid, scid) = (random_cid(), random_cid())
+    let (keys, frames, out) = (bquic.wire.Keys.initial(dcid, true), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    bquic.wire.put_crypto(mut frames, 0, message)
+    frames.resize(1_170, 0)
+    let _ = bquic.wire.put_long_header(mut out, .Initial, dcid, scid, b"", 0, 1)
+    keys.seal(0, 0, 1, 0, frames.view_of(), b"", b"", mut out)
+    keys.wipe()
+    out
+}
+
+test "a caller whose first message is broken, or who offers nothing of ours, is told so" {
+    provide { bquic.native.Native } {
+        let ctx = ServerTlsCtx.with_raw_key(raw_key(2, "echo"))?
+        defer ctx.close()
+        let c = Caller.new(packet_with(b"\x02\x00\x00\x01x")?.view_of(), .NotEct, end_at(1), end_at(0), 1_000)?
+        assert c.hello() == .Some(Hello { alpn: [], server_name: .None })
+        let s = c.accept(ctx, TransportConfig {}, 1_000)?
+        defer s.destroy()
+        let out = std.bytes.Bytes.new()
+        assert s.is_closing() && s.write_packet(mut out, 1_000)? > 0
+        let p = call_with("X25519", ["other"], TransportConfig {}, Line {})?
+        defer p.part()
+        let t = p.caller(p.flight()?[0], 0)?.accept(p.ctx, p.config, p.now)?
+        p.ends.push_linear(move t)
+        assert p.ends[1].is_closing()
+        out.clear()
+        assert p.ends[1].write_packet(mut out, p.now)? > 0
+        let _ = try p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)
+        let .Some(why) = p.ends[0].close_info() else { assert false; return }
+        assert why.code == NO_PROTOCOL
+    }
+}
+
+/// A first message with two protocols, a name, and an extension nobody knows.
+fn some_hello() -> std.bytes.Bytes {
+    let (more, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    more.push_bytes(b"\x7a\x7a\x00\x01\x00")
+    more.push_bytes(b"\x00\x00\x00\x0b\x00\x09\x00\x00\x06a.test")
+    more.push_bytes(b"\x00\x10\x00\x0b\x00\x09\x02h3\x02\x8a\x8a\x02h2")
+    out.push_bytes(b"\x01\x00")
+    out.push_u16_be((34 + 1 + 4 + 2 + 2 + more.len()).to_u16())
+    out.push_bytes(b"\x03\x03")
+    out.resize(out.len() + 32, 5)
+    out.push_bytes(b"\x00\x00\x02\x13\x01\x01\x00")
+    out.push_u16_be(more.len().to_u16())
+    out.push_bytes(more.view_of())
+    out
+}
+
+test "a first message is read when it is whole, and what is no text in it is left out" {
+    let b = some_hello()
+    assert read_hello(b.view_of())? == .Some(Hello { alpn: ["h3", "h2"], server_name: .Some("a.test") })
+    for n in 0..b.len() { assert read_hello(b.view_of()[0..n])? is .None }
+    assert (try read_hello(b"\x02")) is .Err(_) && (try read_hello(b"\x01\x00\x00\x00")) is .Err(_)
+}
+
+test "fuzz: a first message fails, goes on or is read" (seed: u64, mut t: std.Tape) {
+    let b = some_hello()
+    for _ in 0..1 + t.pick(6) { b.set(t.pick(b.len()), t.pick(256).to_u8()) }
+    if t.pick(3) == 0 { b.truncate(t.pick(b.len())) }
+    let long: u64 = 0
+    if (try read_hello(b.view_of())) is .Ok(.Some(h)) { for name in h.alpn { long += name.len() + 1 } }
+    assert long <= b.len()
+}

@@ -8,26 +8,16 @@ priv const TOKEN_LASTS: u64 = 10_000_000_000
 /// a client that really is at `remote_addr` comes back with its token, for `Connection.server_after_retry`.
 pub fn write_retry(secret: [u8; 32], initial_pkt: [u8], remote_addr: std.sys.SocketAddr, now_ns: u64, mut out: std.bytes.Bytes) -> u64 needs { bquic.native.Native } fails { Error } {
     let h = first_packet(initial_pkt)?
-    // The token: a nonce, then when it was made and for which id, sealed for this address.
-    let (nonce, plain, token) = (random16(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
-    plain.push_u64_be(now_ns)
-    h.dcid.write_to(mut plain)
-    token.push_bytes(nonce[0..12])
-    std.crypto.aes_gcm_seal(secret, nonce[0..12], std.bytes.of_str(remote_addr.text()).view_of(), plain.view_of(), mut token) catch { _ => fail .InternalError { detail: "no token" } }
-    let start = out.len()
+    let (start, token) = (out.len(), seal_token(secret, RETRY, now_ns, h.dcid, remote_addr.text())?)
     bquic.wire.put_retry(mut out, h.dcid, h.scid, random_cid(), token.view_of())
     out.len() - start
 }
 
 /// The id that the client first made up, if this token is ours, for this address, and young enough.
 fn original_of(secret: [u8; 32], token: [u8], remote: std.sys.SocketAddr, now: u64) -> Option<bquic.wire.ConnectionId> {
-    if token.len() < 12 + 8 + bquic.wire.TAG_LEN { return .None }
-    let plain = std.bytes.Bytes.new()
-    let opened = try std.crypto.aes_gcm_open(secret, token[0..12], std.bytes.of_str(remote.text()).view_of(), token[12..token.len()], mut plain)
-    if opened.is_err() || plain.len() < 8 { return .None }
-    let made = std.bytes.load_u64_be(plain.view_of(), 0)
-    if made > now || now - made > TOKEN_LASTS { return .None }
-    (try bquic.wire.ConnectionId.from_bytes(plain.view_of()[8..plain.len()])).ok()
+    let .Some(t) = open_token(secret, token) else { return .None }
+    if t.kind != RETRY || t.whom != remote.text() || t.made > now || now - t.made > TOKEN_LASTS { return .None }
+    .Some(t.cid)
 }
 
 /// Appends the packet that says that only version 1 is spoken (RFC 9000, section 17.2.1), and gives its length. The ids

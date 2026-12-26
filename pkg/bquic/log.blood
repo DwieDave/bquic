@@ -21,6 +21,8 @@ enum Item {
     PathsBlocked { max: u32 },
     PathIdsBlocked { path: u32 },
     HandshakeDone,
+    /// One of `given`.
+    Token { at: u64 },
     Ping,
     Abandon { path: u32, code: u64 },
     Status { path: u32 },
