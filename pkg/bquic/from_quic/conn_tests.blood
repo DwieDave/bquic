@@ -1,5 +1,5 @@
 /// Deterministic sans-I/O RFC 9000 / 9001 / 9002 / 9221 tests for `quic.Connection`.
-// From blood-iroh v0.2.1 (1a8c323), vendor/quic, which has it from Blood's pkg/quic: see LICENSE.quic in pkg/bquic/native. What
+// From biroh v0.2.1 (1a8c323), vendor/quic, which has it from Blood's pkg/quic: see LICENSE.quic in pkg/bquic/native. What
 // differs, and why, is in pkg/bquic/CONTRACT.md.
 namespace bquic.from_quic
 
@@ -33,7 +33,8 @@ Z+lK34vAv7Dnedo/ZJeq0pv7NIOMI52tYQ==
 -----END CERTIFICATE-----
 """
 
-/// Test-only ECDSA P-256 private key matching `TEST_SERVER_CERT_PEM`.
+/// Test-only ECDSA P-256 private key matching `TEST_SERVER_CERT_PEM`. A throwaway that Blood's package `quic` made for its
+/// tests: it is used on 127.0.0.1 only and protects nothing.
 priv const TEST_SERVER_KEY_PEM: str = """
 -----BEGIN EC PRIVATE KEY-----
 MHcCAQEEINLRTojfHWkezABubbp1m/0IbAOfGiVzC9ietcfPUdJFoAoGCCqGSM49

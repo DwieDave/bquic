@@ -2,7 +2,7 @@
  * UDP in bursts, and what a socket needs for QUIC. No QUIC here.
  *
  * Taken from the C of Blood's package `quic` (MIT, Copyright (c) 2026 Anomaly; see LICENSE.quic) with the changes that
- * blood-iroh made to it.
+ * biroh made to it.
  */
 #ifdef __linux__
 #ifndef _GNU_SOURCE

@@ -1,12 +1,12 @@
 # The contract between bquic, bquic.wire and bquic.recovery
 
-Names and shapes the three packages meet on. A shape may change when its owner says so to the other two and changes it here. Everything not listed is private to its package.
+Names and shapes the three packages meet on. Who changes one changes it here. Everything not listed is private to its package.
 
 - `bquic.wire` turns bytes into values and back. It keeps no state of a connection.
 - `bquic.recovery` decides what was acknowledged, what is lost, and how much may leave when. It sees no bytes.
 - `bquic` has the state: handshake, streams, connection ids, paths, timers.
 
-`bquic.native` is all the C there is: OpenSSL's libraries, one AES block, and calls to the system. `bquic`'s owner owns it too.
+`bquic.native` is all the C there is: OpenSSL's libraries, one AES block, and calls to the system.
 
 `bquic` depends on the other three. `wire` depends on `native`, for the header's mask. `wire` and `recovery` don't know each other, so a list of acknowledged ranges goes between them as plain numbers.
 
@@ -21,7 +21,7 @@ Names and shapes the three packages meet on. A shape may change when its owner s
 
 ## In place of quic
 
-`quic` is the package in blood-iroh's `vendor/quic`, on ngtcp2. What it offers, bquic offers under the same name, with the same arguments and the same meaning, but for this table. It was compared with blood-iroh v0.2.1 (1a8c323), name by name, and by the tests named below it.
+`quic` is the package in biroh's `vendor/quic`, on ngtcp2. What it offers, bquic offers under the same name, with the same arguments and the same meaning, but for this table. It was compared with biroh v0.2.1 (1a8c323), name by name, and by the tests named below it.
 
 To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and `bquic.live` instead of `quic`, and write each name with the package from the first rows.
 
@@ -48,11 +48,13 @@ To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and
 | `ClientConfig.ca_file` | there | none: read the file into `ca_pem` | It would need `.Fs` |
 | `ClientConfig.alpn`, `ServerConfig.alpn` | `["h3"]` unless set | has to be named | bquic knows no application |
 | Text in `TlsError` for a wrong raw key | `TLS 1.3 handshake or verification failed` | `the peer holds another key` | It says what is wrong. Compare the kind, not the text |
-| `CongestionControl.Reno` | there | none | CUBIC is no slower than it (RFC 9438, 4.3), and blood-iroh does not offer it |
-| Congestion control unless set | `.Cubic` | `.Cubic` | No difference. blood-iroh sets `Config.congestion` itself, and its default there is `.Bbr` |
+| `CongestionControl.Reno` | there | none | CUBIC is no slower than it (RFC 9438, 4.3), and biroh does not offer it |
+| Congestion control unless set | `.Cubic` | `.Cubic` | No difference. biroh sets `Config.congestion` itself, and its default there is `.Bbr` |
 | BBR's measuring of the line, every ten seconds | halves its window each time | not while the round trip stays the shortest it has seen | Nothing new would be learned. A key pressed beside a stream does not wait for it |
 | `ConnStats` | | also `probe_rtts` | |
-| `ERR_*`, `VERSION_2`, `DEFAULT_MAX_CONNECTIONS` | constants | none; `max_connections` is 1,024 unless set | blood-iroh uses none of them. Codes are numbers as in RFC 9000, 20.1 |
+| Keys for Wireshark (`SSLKEYLOGFILE`) | none | none, on purpose | It would write every connection's keys to a file, in programs whose users did not ask for it. Should debugging need it, then as a switch when building tests, never as an environment variable of a shipped program |
+| qlog | none | not yet, on purpose | A piece of work of its own, for later |
+| `ERR_*`, `VERSION_2`, `DEFAULT_MAX_CONNECTIONS` | constants | none; `max_connections` is 1,024 unless set | biroh uses none of them. Codes are numbers as in RFC 9000, 20.1 |
 
 These tests came along from `vendor/quic`, 54 in all:
 
@@ -69,8 +71,6 @@ Changed in them, beyond the names of the first rows:
 - `discovery_tests`: the server tells by itself. Instead of calling `report` a second time, the client moves.
 - `conn_tests`: the length of a datagram's message. The test that counts ACKs first gives both sides a round trip of a millisecond.
 - `endpoint_tests`: three look into the server and use its fields' names here.
-
-blood-iroh's own tests of `iroh` and `iroh.live` ran on bquic as well, in a copy, with iroh 1.7.0 as the other side: at 9b0aab2 all 140 pass, at 1257e38 143 of 144. Three things had to change there beyond the names: the text of a wrong key, an arm for the new events, and three tests that read a client's first packet a second time. The one that fails wants BBR to halve its window after nine seconds (the row above). Of the two tests of `iroh_speed` one passes. In the other, a CUBIC that joins our BBR gets 551 thousandths of the line where the test allows less than 550; with three other starting times it got 544 to 548.
 
 The two that do not apply: one splits an array of C addresses into runs for `write_packets_batch`, which `Burst.alike` does here, with its own tests. The other calls the function that checks the ALPN a server chose. OpenSSL refuses a wrong one, which "without a protocol in common both sides learn why" shows.
 
@@ -119,7 +119,7 @@ New, for flow control: `max_connection_window` lets the room for all streams tog
 
 ## What bquic.wire offers
 
-Settled with its owner on 2026-12-25. What touches a header key `needs { bquic.native.Native }`; `open` does not.
+What touches a header key `needs { bquic.native.Native }`; `open` does not.
 
 ```blood
 pub enum Error { Truncated, Malformed, Unsupported, Crypto }
@@ -190,7 +190,7 @@ pub fn retry_is_genuine(packet: [u8], original_dcid: ConnectionId) -> bool
 pub fn put_version_negotiation(mut out: Bytes, dcid: ConnectionId, scid: ConnectionId, versions: [u32], random: u8)
 ```
 
-Beyond the RFCs, as iroh 1.7.0 puts them on the wire (noq-proto 1.7.0):
+Beyond the RFCs, as iroh 1.7.0 puts them on the wire. The numbers are from noq-proto 1.7.0, its QUIC:
 
 | What | Numbers |
 |---|---|
@@ -207,7 +207,7 @@ An unknown transport parameter is skipped. An unknown frame fails with `Malforme
 
 ## What bquic.recovery offers
 
-Settled with its owner on 2026-12-25. `std.u64.MAX` as a time means never, sizes are bytes.
+`std.u64.MAX` as a time means never, sizes are bytes.
 
 One `Path` for each path. It holds the packet number spaces, round trip, loss, probe timeout, congestion control, pacer, ECN and the search for the packet length. Paths other than 0 use only `.App`. When path 0 migrates, `moved` says so: packet numbers go on, everything measured starts anew.
 
@@ -269,14 +269,10 @@ pub fn ack_delay_ns(raw: u64, exponent: u64) -> u64      // saturates: `raw` is 
 
 ## Who decides what else
 
-| Question | Owner |
+| Question | Package |
 |---|---|
 | Anti-amplification, path validation | `bquic` |
 | Which key phase a packet has, when old keys go | `bquic`; making and using them: `wire` |
 | AEAD limits (RFC 9001, 6.6) | `wire` names the numbers, `bquic` counts |
 | Persistent congestion, spurious loss, pacing, slow start, packet length search, ECN validation | `recovery` |
 | Reading and setting the ECN bits of a UDP packet | `bquic` |
-
-## Settling it
-
-Both are settled. Whoever needs a change asks its owner and writes it here.

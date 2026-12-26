@@ -1,4 +1,4 @@
-/// Many packets with one call to the system. From blood-iroh, where it stands beside Blood's package `quic`.
+/// Many packets with one call to the system. From biroh, where it stands beside Blood's package `quic`.
 namespace bquic
 
 /// How many packets a `Burst` holds.

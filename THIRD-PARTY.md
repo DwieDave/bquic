@@ -2,14 +2,24 @@
 
 Everything in this repository is under the MIT license in [`LICENSE`](LICENSE), except what this file names.
 
-The source is written from the RFCs and drafts of the IETF. No code of another QUIC implementation is in it.
+The source is written from the RFCs and drafts of the IETF, except what the tables name. No code of ngtcp2, noq, quinn or another QUIC implementation is in it.
 
 ## In the source
 
 | What | From | License | Text |
 |---|---|---|---|
-| `pkg/bquic/native/udp.c`, `pkg/bquic/burst.blood` and its tests: UDP in bursts | the package `quic` of [Blood](https://github.com/anomalyco/blood), Copyright (c) 2026 Anomaly, as changed in blood-iroh | MIT | [`pkg/bquic/native/LICENSE.quic`](pkg/bquic/native/LICENSE.quic) |
-| Tests that show bquic can stand in for that package: `pkg/bquic/from_quic`, `pkg/bquic/live/endpoint_tests.blood`, `pkg/bquic/live/policy_tests.blood`, one in `pkg/bquic/parts_tests.blood` | the same package, as in blood-iroh v0.2.1 (1a8c323) | MIT | the same |
+| `pkg/bquic/native/udp.c`, `pkg/bquic/burst.blood` and its tests: UDP in bursts | the package `quic` of [Blood](https://github.com/anomalyco/blood), Copyright (c) 2026 Anomaly, as changed in biroh | MIT | [`pkg/bquic/native/LICENSE.quic`](pkg/bquic/native/LICENSE.quic) |
+| `pkg/bquic/native/tls.c`, in parts: the checks of a raw key and of a pinned root, the server's name, reading a list of roots, where Linux keeps the system's roots, and TLS over a byte stream. Some 30 lines are the same | `quic_shim.c` of biroh's package `quic`, nearly all of it biroh's own addition, Copyright (c) 2026 DwieDave; the rest Blood's, Copyright (c) 2026 Anomaly | MIT | [`LICENSE`](LICENSE), [`pkg/bquic/native/LICENSE.quic`](pkg/bquic/native/LICENSE.quic) |
+| Tests that show bquic can stand in for that package: `pkg/bquic/from_quic`, `pkg/bquic/live/endpoint_tests.blood`, `pkg/bquic/live/policy_tests.blood`, one in `pkg/bquic/parts_tests.blood` | the same package, as in biroh v0.2.1 (1a8c323) | MIT | the same |
+
+## Numbers and formulas
+
+| What | From |
+|---|---|
+| Constants, tables, test vectors and algorithms of QUIC, its recovery, CUBIC, HyStart++ and BBR | the RFCs and drafts that the source names where it uses them |
+| Numbers of frames and transport parameters, the order of their fields and which values are refused, for multipath, address discovery and NAT traversal; for NAT traversal also 9 questions for each address and round, the first pause of a tenth of the initial round trip and 2 seconds as the longest | noq-proto 1.7.0, the QUIC of [iroh](https://github.com/n0-computer/iroh), MIT or Apache-2.0. Read for what it does and which numbers it uses; no code was copied. Three numbers of `recovery` are the same as there: 64 ranges in an ACK, 3 losses until a path counts as too narrow, 20 bytes as the end of the search |
+| An ACK after ten packets | what biroh sets on ngtcp2 |
+| An ACK after an eighth of the round trip at the latest | ngtcp2 1.27.0, as measured from outside |
 
 ## In the built libraries, `pkg/bquic/native`
 

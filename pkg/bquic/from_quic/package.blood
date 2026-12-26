@@ -1,4 +1,4 @@
-/// The tests of blood-iroh's package `quic`, on bquic.
+/// The tests of biroh's package `quic`, on bquic.
 Package {
     name: "bquic.from_quic"
     ffi: Ffi {}

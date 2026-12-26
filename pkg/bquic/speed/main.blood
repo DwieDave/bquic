@@ -1,4 +1,4 @@
-/// What a connection does on a line: the `keys` and `take` of blood-iroh's `iroh_speed`, on this package alone. They take the same
+/// What a connection does on a line: the `keys` and `take` of biroh's `iroh_speed`, on this package alone. They take the same
 /// arguments and print the same lines, and either end may be `iroh-interop`, which has both as well.
 namespace bquic.speed
 

@@ -1,5 +1,5 @@
 /// Address discovery: a server tells a client where it sees it, if both said in the handshake that they do that.
-// From blood-iroh v0.2.1 (1a8c323), vendor/quic, which has it from Blood's pkg/quic: see LICENSE.quic in pkg/bquic/native. What
+// From biroh v0.2.1 (1a8c323), vendor/quic, which has it from Blood's pkg/quic: see LICENSE.quic in pkg/bquic/native. What
 // differs, and why, is in pkg/bquic/CONTRACT.md.
 namespace bquic.from_quic
 

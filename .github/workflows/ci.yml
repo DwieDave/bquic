@@ -15,8 +15,8 @@ env:
   # The commit of Blood's tag v0.0.23, and its installer there.
   BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
   INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
-  # iroh 1.7.0 as the tests' other end: pkg/iroh/interop of blood-iroh, which has the same owner, at its tag v0.2.1.
-  PEER: https://github.com/${{ github.repository_owner }}/blood-iroh
+  # iroh 1.7.0 as the tests' other end: pkg/iroh/interop of biroh, which has the same owner, at its tag v0.2.1.
+  PEER: https://github.com/${{ github.repository_owner }}/biroh
   PEER_COMMIT: 1a8c32359dd5f5d95a1f58a989e7269d664893da
   RUST: 1.99.1
   # ubuntu:22.04. What is compiled against a newer glibc than 2.37 can ask for functions older systems do not have.
@@ -135,7 +135,7 @@ jobs:
           path: ${{ runner.temp }}/peer/pkg/iroh/interop/target/release/iroh-interop
           key: peer-${{ matrix.system }}-${{ matrix.runner }}-${{ env.RUST }}-${{ env.PEER_COMMIT }}
 
-      # Not inside this repository, where `blood check` would take blood-iroh's packages for ours.
+      # Not inside this repository, where `blood check` would take biroh's packages for ours.
       - name: Build the peer that runs iroh
         if: steps.peer.outputs.cache-hit != 'true'
         run: |

@@ -658,7 +658,7 @@ test "only so many resets go out in a second" {
     }
 }
 
-// From blood-iroh v0.2.1 (1a8c323), vendor/quic/server_policy_tests.blood: see native/LICENSE.quic.
+// From biroh v0.2.1 (1a8c323), vendor/quic/server_policy_tests.blood: see native/LICENSE.quic.
 test "a client's first packet goes to an id of eight bytes at least, and is 1,200 bytes long" {
     for len in 0..21u64 {
         let packet = std.bytes.Bytes.new()
