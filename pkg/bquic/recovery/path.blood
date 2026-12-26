@@ -23,6 +23,8 @@ pub struct Config {
     /// How long packets are at first, and at most once longer ones were seen to arrive.
     pub packet: u64 = LEAST_PACKET
     pub packet_most: u64 = 1_452
+    /// The round trip until one is measured.
+    pub rtt: u64 = INITIAL_RTT
     /// Any number that other connections do not share.
     pub seed: u64
 }
@@ -103,7 +105,7 @@ enum Marking { Testing, Capable, Failed }
 pub struct Path {
     priv config: Config
     priv spaces: Vec<Sent>
-    priv rtt: Rtt = Rtt {}
+    priv rtt: Rtt
     priv peer_delay: u64 = 25_000_000
     priv ptos: u64 = 0
     priv confirmed: bool = false
@@ -151,6 +153,7 @@ pub fn Path.new(config: Config, now: u64) -> Path {
         spaces: [Sent.new(), Sent.new(), Sent.new()]
         validated: !config.client
         waiting_from: now
+        rtt: Rtt.new(config.rtt)
         bbr: Bbr.new(window, config.seed, now)
         cubic: Cubic.new(window)
         orders: Orders { window, rate: first_rate(window, MS), quantum: window }
@@ -565,7 +568,7 @@ pub fn Path.moved(mut p: Path, now: u64) {
     let window = first_window(packet)
     p.epoch = p.epoch.wrapping_add(1)
     p.in_flight = 0
-    p.rtt = Rtt {}
+    p.rtt = Rtt.new(p.config.rtt)
     p.ptos = 0
     p.waiting_from = now
     p.app_limited = 0

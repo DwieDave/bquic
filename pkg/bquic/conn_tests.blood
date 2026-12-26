@@ -353,3 +353,119 @@ test "a client's first packet that breaks the rules is answered, and one that no
         }
     }
 }
+
+test "the first round trip and packet length are the application's to guess" {
+    provide { bquic.native.Native } {
+        for (ms, due) in [(333u64, 999_000_000u64), (50, 150_000_000)] {
+            let p = pair_up(TransportConfig { initial_rtt_ms: ms }, Line {}, 1, "echo", "echo")?
+            defer p.part()
+            let out = std.bytes.Bytes.new()
+            assert p.ends[0].write_packet(mut out, p.now)? == 1_200 && p.ends[0].next_expiry_ns() == .Some(p.now + due)
+        }
+        // Long ones from the start; on a line that does not carry them it goes on with those that every line carries.
+        for (longest, size) in [(65_535u64, 1_400u64), (1_300, 1_200)] {
+            let config = TransportConfig { initial_packet_size: 1_400, packet_size_search: false, initial_rtt_ms: 20, max_udp_payload_size: 1_452 }
+            let p = pair_up(config, Line { longest, ..Line {} }, 1, "echo", "echo")?
+            defer p.part()
+            let out = std.bytes.Bytes.new()
+            p.shake_hands()?
+            let id = p.ends[0].open_bidi_stream()?
+            let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(100_000).view_of(), true)?
+            while out.len() < 100_000 && p.now < 20_000_000_000 {
+                let _ = p.step()?
+                p.echo()?
+                let _ = p.ends[0].stream_read(id, mut out, 1_000_000)?
+            }
+            let .Some(s) = p.ends[0].path_stats(0) else { assert false; return }
+            assert out.len() == 100_000 && s.packet_size == size && s.pkt_sent > 70 && s.pkt_recv > 70 && s.bytes_recv > 100_000 && s.min_rtt_ns == 10_000_000
+            assert p.ends[0].path_stats(1) == .None
+        }
+        for bad in [TransportConfig { initial_packet_size: 1_199 }, TransportConfig { initial_packet_size: 1_453 }, TransportConfig { initial_rtt_ms: 0 }] {
+            let refused = false
+            try {
+                let p = pair_up(bad, Line {}, 1, "echo", "echo")?
+                p.part()
+            } catch { e => refused = e is .InvalidConfig { .. } }
+            assert refused
+        }
+    }
+}
+
+test "of several protocols that a client offers, one that the server has is agreed on" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let ctx = ClientTlsCtx.with_raw_key(RawKeyConfig { alpn: ["other/1", "echo"], ..raw_key(1, "") }, std.crypto.ed25519_public([2; 32]))?
+        defer ctx.close()
+        let c = Connection.client_with_tls(ctx, "", p.config, end_at(0), end_at(1), p.now)?
+        std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+        p.ends.push_linear(move c)
+        p.shake_hands()?
+        assert p.ends[0].negotiated_alpn() == .Some("echo") && p.ends[1].negotiated_alpn() == .Some("echo")
+    }
+}
+
+test "datagrams wait within their bounds, in bytes" {
+    provide { bquic.native.Native } {
+        let config = TransportConfig { enable_datagrams: true, datagram_send_buffer: 1_000, datagram_receive_buffer: 1_000, keep_alive_ms: 10 }
+        let p = pair_up(config, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        while p.ends[0].next_event() is .Some(_) {}
+        let (block, got) = (std.bytes.Bytes.zeroed(400), std.bytes.Bytes.new())
+        // Each counts 64 more than it is long.
+        for _ in 0..2u64 { p.ends[0].send_datagram(block.view_of())? }
+        assert (try p.ends[0].send_datagram(block.view_of())) is .Err(Error.WouldBlock) && p.ends[0].next_event() == .None
+        let _ = p.step()?
+        assert p.ends[0].next_event() == .Some(.DatagramWritable) && p.ends[0].next_event() == .None && p.ends[0].datagrams_out_cost == 0
+        for _ in 0..20u64 { let _ = p.step()? }
+        while p.ends[1].recv_datagram(mut got)? is .Some(_) {}
+        // Empty ones are bounded too, and the newest stay.
+        for _ in 0..98u64 { p.ends[0].send_datagram(b"", true)? }
+        p.ends[0].send_datagram(b"a", true)?
+        p.ends[0].send_datagram(b"b", true)?
+        assert p.ends[0].datagrams_out.len() == 15 && p.ends[0].datagrams_out_cost <= 1_000
+        // One that is longer than the buffer goes all the same, by itself.
+        for _ in 0..20u64 { let _ = p.step()? }
+        got.clear()
+        while p.ends[1].recv_datagram(mut got)? is .Some(_) {}
+        assert got.view_of() == b"ab"
+        p.ends[0].send_datagram(std.bytes.Bytes.zeroed(1_100).view_of())?
+        assert (try p.ends[0].send_datagram(b"")) is .Err(Error.WouldBlock)
+        for _ in 0..20u64 { let _ = p.step()? }
+        // The receiver has no room for that one. Of many it keeps the newest.
+        assert p.ends[1].recv_datagram(mut got)? == .None && p.ends[1].datagrams_in_cost == 0
+        for i in 0..30u64 {
+            let one = std.bytes.Bytes.new()
+            one.push_byte(i.to_u8())
+            p.ends[0].send_datagram(one.view_of())?
+            let _ = p.step()?
+        }
+        for _ in 0..20u64 { let _ = p.step()? }
+        got.clear()
+        while p.ends[1].recv_datagram(mut got)? is .Some(_) {}
+        assert got.len() == 15 && got.view_of()[14] == 29 && p.ends[1].datagrams_in_cost == 0
+    }
+}
+
+test "both ends get the same secret bytes for a label, and others for another" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        assert (try p.ends[0].export_keying_material("a", b"", 32)) is .Err(Error.InvalidState { .. })
+        p.shake_hands()?
+        let all: Vec<std.bytes.Bytes> = []
+        for (label, context, len) in [("a", "", 32u64), ("b", "", 32), ("a", "c", 32), ("a", "", 4_096)] {
+            let (here, there) = (p.ends[0].export_keying_material(label, std.bytes.of_str(context).view_of(), len)?, p.ends[1].export_keying_material(label, std.bytes.of_str(context).view_of(), len)?)
+            assert here.len() == len && here.view_of() == there.view_of() && here.view_of() != std.bytes.Bytes.zeroed(len).view_of()
+            for old in all { assert old.view_of()[0..32] != here.view_of()[0..32] }
+            all.push(move here)
+        }
+        for len in [0u64, 4_097] { assert (try p.ends[0].export_keying_material("a", b"", len)) is .Err(Error.InvalidArgument { .. }) }
+        // Other keys on another connection.
+        let q = pair_up(TransportConfig {}, Line {}, 2, "echo", "echo")?
+        defer q.part()
+        q.shake_hands()?
+        assert q.ends[0].export_keying_material("a", b"", 32)?.view_of() != all[0].view_of()
+    }
+}

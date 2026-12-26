@@ -40,7 +40,7 @@ To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and
 | `encode_varint`, `decode_varint` | there | `bquic.wire.put_varint`, `take_varint` | They append and move on. `put_varint` asks for a number below 2^62 by `requires` |
 | `TransportConfig.address_discovery` | one switch: a client asks, a server tells | `take_observed` and `send_observed` | iroh's peers do either in both roles |
 | `Connection.report` | the server's application tells the client | none: `send_observed` tells by itself, also after a move | One call less to forget |
-| `Event` | 10 kinds | also `StreamDelivered`, `PathOpened`, `PathClosed`, `PathStatus`, `AddressAdded`, `AddressRemoved`, `ObservedAddress` | New abilities. A `match` needs an arm for them |
+| `Event` | 10 kinds | also `StreamDelivered`, `DatagramWritable`, `PathOpened`, `PathClosed`, `PathStatus`, `AddressAdded`, `AddressRemoved`, `ObservedAddress` | New abilities. A `match` needs an arm for them |
 | `Connection.write_packets_batch`, `PacketBatch` | there | none: `write_burst` | `write_burst` does the same, and marks for ECN |
 | `Connection.max_datagram_size` | the longest frame | the longest message: what `send_datagram` takes | The frame's head differs in length, and the caller has only the message |
 | `Connection.read_packet` when the connection is over | fails with `.Closed` | does nothing | A late packet is no error. `close_info` tells the reason |
@@ -102,6 +102,10 @@ New, for direct paths (`max_peer_addresses` above 0 on both sides, needs multipa
 New, for address discovery: `send_observed` and `take_observed`, each on its own, and the event `ObservedAddress { path, addr }`: where the peer sees us.
 
 New, for the order of streams: `Connection.set_stream_priority(id, priority)`, higher first and 0 to begin with, and `.set_stream_incremental(id, incremental)`: whether the stream takes turns with those of its priority or goes before them as a whole. `TransportConfig.send_fairness` is what a new stream begins with, and `StreamState` says both. Among streams that take turns, one with at most 1,000 bytes to send does not wait behind those with more. `Connection.set_stream_affinity(id, affinity)` binds a stream's data to one path, a backup too, or holds it back (`StreamAffinity`). When that path closes, the stream waits until the application binds it anew. note: the longest packet a path takes is searched for on the main path only, so on another one the packets stay shorter.
+
+New, for settings: `TransportConfig.initial_rtt_ms`, `.initial_packet_size`, `.packet_size_search`, `.send_window` (all streams together), `.datagram_send_buffer` and `.datagram_receive_buffer` (bytes, each datagram counts 64 more than it is long). While connected: `Connection.set_max_streams(uni, n)`, `.set_receive_window(n)`, `.set_send_window(n)`; a limit that the peer was told is never taken back. `Connection.send_datagram(data, drop_oldest)`: without the second it fails with `WouldBlock` when full, and `Event.DatagramWritable` says when there is room.
+
+New, to look at a connection: `Connection.path_stats(id)`. New, for the application's own keys: `Connection.export_keying_material(label, context, len)`.
 
 New, for ECN: `Burst.ecn(i)` gives the mark a packet came with, and `Connection.read_marked(packet, ecn, local, remote, now)` takes it. `write_burst` marks what goes out and `Burst.send` puts it on the wire. `read_packet` is `read_marked` without a mark: then the peer hears of none and stops marking, and nothing else changes.
 

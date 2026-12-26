@@ -295,3 +295,86 @@ test "a higher priority goes first, and equals take turns unless they are to go 
     s.on_stream(theirs, 0, b"x", false, 0)?
     assert (try s.rank(theirs, .Some(1), .None)) is .Err(Error.StreamState { .. })
 }
+
+test "all streams together hold no more than the send window, and hear when there is room" {
+    let block = std.bytes.Bytes.zeroed(8_000)
+    let (a, b) = pair()
+    let (one, two, three) = (a.open(false, 0)?, a.open(false, 0)?, a.open(false, 0)?)
+    a.set_held_most(10_000)
+    assert a.write(one, block.view_of(), false)? == 8_000 && a.write(two, block.view_of(), false)? == 2_000 && a.write(three, block.view_of(), true)? == 0
+    assert a.held_all == 10_000 && a.state(one)?.tx_writable_bytes == 0 && a.events.is_empty()
+    // What is given up makes room, as what is acknowledged does.
+    a.reset(two, 1)?
+    assert a.held_all == 8_000 && a.events.pop_front() == .Some(.StreamWritable { id: three }) && a.write(three, block.view_of(), true)? == 2_000
+    let _ = carry(mut a, mut b, mut Dice { state: 1 }, 0, 0)?
+    let told: Vec<Event> = []
+    while a.events.pop_front() is .Some(e) { if e is .StreamWritable { .. } { told.push(e) } }
+    assert a.held_all == 0 && told == [.StreamWritable { id: three }] && a.write(three, block.view_of()[2_000..8_000], true)? == 6_000
+    // Less than is held: nothing until enough is gone. Then no limit.
+    a.set_held_most(1_000)
+    assert a.write(one, b"x", false)? == 0
+    a.events.clear()
+    a.set_held_most(0)
+    assert a.events.pop_front() == .Some(.StreamWritable { id: one }) && a.write(one, block.view_of(), false)? == 8_000
+    // It is the sum at any time, on a bad line too, with streams that end, are reset and dropped.
+    let (a, b) = pair()
+    a.set_held_most(12_000)
+    let dice = Dice { state: 9 }
+    let open: Vec<bquic.wire.StreamId> = []
+    for round in 0..400u64 {
+        if (try a.open(false, 0)) is .Ok(id) { open.push(id) }
+        for id in open {
+            let _ = try a.write(id, block.view_of()[0..dice.below(5_000)], dice.below(4) == 0)
+            if dice.below(20) == 0 { let _ = try a.reset(id, 1) }
+        }
+        let _ = carry(mut a, mut b, mut dice, 30, 0)?
+        for id in open {
+            let got = std.bytes.Bytes.new()
+            let _ = try b.read(id, mut got, 100_000, 0, 0)
+            let _ = try b.write(id, b"", true)
+        }
+        let _ = carry(mut b, mut a, mut dice, 30, 0)?
+        let sum: u64 = 0
+        for s in a.slots { sum += s.out.held() }
+        assert sum == a.held_all && sum <= 12_000
+        if round == 399 { assert open.len() > 20 }
+    }
+}
+
+test "how many streams and how much the peer may send can change" {
+    let (a, b) = pair()
+    let ids: Vec<bquic.wire.StreamId> = []
+    for _ in 0..3u64 { ids.push(a.open(false, 0)?) }
+    assert (try a.open(false, 0)).is_err()
+    let dice = Dice { state: 1 }
+    b.set_streams(false, 5)
+    let _ = carry(mut b, mut a, mut dice, 0, 0)?
+    for _ in 0..2u64 { ids.push(a.open(false, 0)?) }
+    assert (try a.open(false, 0)).is_err()
+    // Down to two: the first three that end make no room.
+    b.set_streams(false, 2)
+    for k in 0..5u64 {
+        assert a.write(ids[k], b"x", true)? == 1
+        let _ = carry(mut a, mut b, mut dice, 0, 0)?
+        let got = std.bytes.Bytes.new()
+        assert b.read(ids[k], mut got, 10, 0, 0)?.fin && b.write(ids[k], b"", true)? == 0
+        let _ = carry(mut b, mut a, mut dice, 0, 0)?
+        assert (try a.open(false, 0)).is_ok() == (k >= 3)
+    }
+    // More again, when some still have to end: 5 were allowed, then 2 more, now one more than these.
+    b.set_streams(false, 1)
+    b.set_streams(false, 3)
+    let _ = carry(mut b, mut a, mut dice, 0, 0)?
+    assert (try a.open(false, 0)).is_ok() && (try a.open(false, 0)).is_err()
+    // The window for all: more counts at once, less only when the old is used up.
+    let (a, b) = pair()
+    let (id, block) = (a.open(false, 0)?, std.bytes.Bytes.zeroed(20_000))
+    b.set_window(100_000)
+    let _ = carry(mut b, mut a, mut dice, 0, 0)?
+    assert a.sent_max == 100_000
+    b.set_window(10_000)
+    assert a.write(id, block.view_of(), false)? == 20_000
+    let _ = carry(mut a, mut b, mut dice, 0, 0)?
+    let got = std.bytes.Bytes.new()
+    assert b.read(id, mut got, 100_000, 0, 0)?.bytes_read == 20_000 && b.came_max == 100_000 && b.whole.size == 10_000
+}

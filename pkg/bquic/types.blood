@@ -39,8 +39,17 @@ pub struct TransportConfig {
     pub initial_max_streams_bidi: u64 = 128,
     pub initial_max_streams_uni: u64 = 128,
     pub max_udp_payload_size: u64 = 1_452,
+    /// How long our packets are at first. Where a path does not carry them, they go back to 1,200 after three timeouts.
+    pub initial_packet_size: u64 = 1_200,
+    /// Whether longer ones are tried then, up to `max_udp_payload_size`.
+    pub packet_size_search: bool = true,
+    /// The round trip until one is measured: it says when what was sent first is sent again.
+    pub initial_rtt_ms: u64 = 333,
     pub enable_datagrams: bool = false,
     pub max_datagram_frame_size: u64 = 65_536,
+    /// How much may wait to be sent, and to be read. Each datagram counts as its length and 64 bytes.
+    pub datagram_send_buffer: u64 = 327_680,
+    pub datagram_receive_buffer: u64 = 327_680,
     pub keep_alive_ms: u64 = 0,
     pub handshake_timeout_ms: u64 = 10_000,
     pub congestion_control: CongestionControl = .Cubic,
@@ -56,6 +65,8 @@ pub struct TransportConfig {
     pub max_stream_window: u64 = 0,
     /// The same for all streams together, which start with `initial_max_data`. This is the most that a peer can make us hold.
     pub max_connection_window: u64 = 0,
+    /// What all streams together may hold to send or sent and not acknowledged, beside the limit each has of its own. 0: no limit.
+    pub send_window: u64 = 0,
     /// How many paths the connection may have at once (draft-ietf-quic-multipath). Up to 1: no multipath.
     pub max_paths: u64 = 0,
     /// A path on which nothing came for so long is given up, unless it is the last. 0: never.
@@ -169,6 +180,8 @@ pub enum Event {
     /// Both sides are finished. What was received can still be read.
     StreamClosed { id: bquic.wire.StreamId, error_code: u64 },
     DatagramReceived,
+    /// After `send_datagram` failed with `WouldBlock`: there is some room again.
+    DatagramWritable,
     ConnectionClosed { is_application: bool, code: u64 },
     ScidsChanged,
     /// The peer has answered on this path.

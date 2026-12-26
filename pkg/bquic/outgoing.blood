@@ -183,10 +183,17 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
     // A client is done with the first keys once it uses the next (RFC 9001, section 4.9.1).
     if c.role is .Client && !c.scraps[HANDSHAKE].is_empty() { c.forget_level(INITIAL, now) }
     let n = out.len() - start
+    c.count_sent(w, n)
+    n
+}
+
+/// A datagram of `n` bytes is on way `w`.
+priv fn Connection.count_sent(mut c: Connection, w: u64, n: u64) {
     c.ways[w].went += n
+    c.ways[w].pkt_sent += 1
+    c.ways[w].bytes_sent += n
     c.pkt_sent += 1
     c.bytes_sent += n
-    n
 }
 
 /// The ACK that `got` owes, if it is due or something else goes along.
@@ -359,10 +366,10 @@ priv fn Connection.gather_shared(mut c: Connection, room: u64) {
     while c.datagrams_out.front() is .Some(d) {
         let len = d.len()
         // One that has become too long, since packets got shorter or the server did not take 0-RTT and wants less now, is lost.
-        if len > c.max_datagram_size() || c.peer.max_datagram_frame_size == 0 { let _ = c.datagrams_out.pop_front(); continue }
+        if len > c.max_datagram_size() || c.peer.max_datagram_frame_size == 0 { c.drop_datagram_out(); continue }
         if len + 3 > room - c.scraps[APP].len() { break }
         bquic.wire.put_datagram(mut c.scraps[APP], d.view_of())
-        let _ = c.datagrams_out.pop_front()
+        c.drop_datagram_out()
         c.notes[APP].push(.Ping)
     }
 }
@@ -489,9 +496,7 @@ priv fn Connection.write_mtu_probe(mut c: Connection, w: u64, len: u64, mut out:
     c.ways[w].net.on_sent(.App, bquic.recovery.Packet { pn, bytes: len, eliciting: true, in_flight: true, mtu_probe: true }, now)
     if c.asked_at == NEVER { c.asked_at = now }
     c.sealed += 1
-    c.ways[w].went += len
-    c.pkt_sent += 1
-    c.bytes_sent += len
+    c.count_sent(w, len)
     len
 }
 
@@ -528,10 +533,6 @@ fn Connection.write_bye(mut c: Connection, mut out: std.bytes.Bytes, now: u64) -
         if l == APP { c.seal_app(w, .None, mut out, now) } else { c.seal_early(w, l, mut out, now) }
     }
     let n = out.len() - start
-    c.ways[w].went += n
-    if n > 0 {
-        c.pkt_sent += 1
-        c.bytes_sent += n
-    }
+    if n > 0 { c.count_sent(w, n) }
     n
 }

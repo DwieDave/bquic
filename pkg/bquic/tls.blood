@@ -114,6 +114,11 @@ fn Tls.alpn(t: Tls) -> Option<str> needs { bquic.native.Native } {
     (try std.bytes.to_str(name.view_of()[0..n])).ok()
 }
 
+/// False before the end of the handshake, or for a length that TLS does not give.
+fn Tls.derive(t: Tls, label: str, context: [u8], mut out: [u8]) -> bool needs { bquic.native.Native } {
+    bquic.native.Native.tls_export(t.ptr, std.bytes.of_str(label).view_of(), context, mut out) == 0
+}
+
 /// The TLS name of the key exchange both agreed on.
 fn Tls.group(t: Tls) -> Option<str> needs { bquic.native.Native } {
     let name: [u8; 64] = [0; 64]

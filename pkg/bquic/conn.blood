@@ -16,7 +16,7 @@ priv const CRYPTO_ROOM: u64 = 65_536
 priv const HELD_MOST: u64 = 16
 /// How many tickets wait for the app.
 priv const TICKETS: u64 = 4
-priv const DATAGRAMS_MOST: u64 = 256
+priv const DATAGRAM_COST: u64 = 64
 
 const INITIAL: u64 = 0
 const HANDSHAKE: u64 = 1
@@ -93,6 +93,11 @@ struct Way {
     /// Bytes, for the limit before that.
     came: u64,
     went: u64,
+    /// For the application, since the path began.
+    pkt_sent: u64,
+    bytes_sent: u64,
+    pkt_recv: u64,
+    bytes_recv: u64,
     /// That limit is reached.
     stuck: bool,
     /// The first packet number that came with the present keys.
@@ -224,6 +229,10 @@ pub linear struct Connection {
     datagrams_out: std.VecDeque<std.bytes.Bytes>,
     datagrams_in: std.VecDeque<std.bytes.Bytes>,
     datagrams_told: bool,
+    /// What those that wait count, and whether the app was told that there is no room.
+    datagrams_out_cost: u64,
+    datagrams_in_cost: u64,
+    datagrams_full: bool,
 
     /// The last packet that came, and the last that wants an answer sent after it.
     heard_at: u64,
@@ -267,6 +276,8 @@ fn random_cid() -> bquic.wire.ConnectionId needs { bquic.native.Native } { bquic
 
 priv fn check_config(c: TransportConfig) fails { Error } {
     if c.max_udp_payload_size < 1_200 || c.max_udp_payload_size > 65_527 { fail .InvalidConfig { detail: "max_udp_payload_size has to be from 1200 to 65527" } }
+    if c.initial_packet_size < 1_200 || c.initial_packet_size > c.max_udp_payload_size { fail .InvalidConfig { detail: "initial_packet_size has to be from 1200 to max_udp_payload_size" } }
+    if c.initial_rtt_ms == 0 || c.initial_rtt_ms > 60_000 { fail .InvalidConfig { detail: "initial_rtt_ms has to be from 1 to 60000" } }
     let most = bquic.wire.MAX_VARINT
     if c.initial_max_data > most || c.initial_max_stream_data_bidi_local > most || c.initial_max_stream_data_bidi_remote > most || c.initial_max_stream_data_uni > most
         || c.max_stream_window > most || c.max_connection_window > most || c.initial_max_streams_bidi > bquic.wire.MAX_STREAMS || c.initial_max_streams_uni > bquic.wire.MAX_STREAMS
@@ -329,8 +340,8 @@ priv fn begin(
         crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: []
         ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], strays: std.VecDeque.new(), nat: Nat.new(), observed: 0
         here: local, there: remote, sent_from: local, sent_to: remote, mark: .NotEct, sent_mark: .NotEct, path_wish: .None, first_dcid, met: !client, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
-        streams: Streams { fair: config.send_fairness, ..Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window, config.max_connection_window, now) }, owed: []
-        datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false
+        streams: Streams { fair: config.send_fairness, held_most: if config.send_window == 0 { std.u64.MAX } else { config.send_window }, ..Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window, config.max_connection_window, now) }, owed: []
+        datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false, datagrams_out_cost: 0, datagrams_in_cost: 0, datagrams_full: false
         heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
         wide: false, plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), scraps: move scraps, notes: move notes
         news: bquic.recovery.News {}, items: [], nums: [], ranges: []
@@ -715,6 +726,16 @@ pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { bquic.na
 /// The TLS name of the key exchange both agreed on, such as `X25519MLKEM768`.
 pub fn Connection.negotiated_group(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done { c.tls.group() } else { .None } }
 
+/// `len` bytes that both ends get alike and nobody else can know, for the application's own use (RFC 8446, section 7.5). Each
+/// `label` and `context` gives others.
+pub fn Connection.export_keying_material(c: Connection, label: str, context: [u8], len: u64) -> std.bytes.Bytes needs { bquic.native.Native } fails { Error } {
+    if len == 0 || len > 4_096 || context.len > 65_535 || label.len() > 200 { fail .InvalidArgument { detail: "from 1 to 4096 bytes, for a label of at most 200 and a context of at most 65535" } }
+    if !c.tls_done { fail .InvalidState { detail: "the handshake is not complete" } }
+    let out = std.bytes.Bytes.zeroed(len)
+    if !c.tls.derive(label, context, mut out.slice_mut(0, len)) { fail .TlsError { detail: "OpenSSL gives no such bytes" } }
+    out
+}
+
 /// The Ed25519 key that the peer has proven to hold.
 pub fn Connection.peer_raw_key(c: Connection) -> Option<[u8; 32]> needs { bquic.native.Native } { if c.tls_done { c.tls.peer_key() } else { .None } }
 
@@ -802,6 +823,23 @@ pub fn Connection.stream_stop_sending(mut c: Connection, id: bquic.wire.StreamId
     c.streams.stop(id, app_error_code, c.clock)?
 }
 
+/// How many streams of a kind the peer may have open at once from now on. What it was allowed before it keeps, so fewer are so
+/// only once enough have ended.
+pub fn Connection.set_max_streams(mut c: Connection, uni: bool, n: u64) fails { Error } {
+    if n > bquic.wire.MAX_STREAMS { fail .InvalidArgument { detail: "a limit that QUIC cannot say" } }
+    c.streams.set_streams(uni, n)
+}
+
+/// How much the peer may have under way on all streams together that nobody has read, from now on; `max_connection_window` no
+/// longer counts. What it was allowed before it keeps.
+pub fn Connection.set_receive_window(mut c: Connection, n: u64) fails { Error } {
+    if n > bquic.wire.MAX_VARINT { fail .InvalidArgument { detail: "a limit that QUIC cannot say" } }
+    c.streams.set_window(n)
+}
+
+/// `TransportConfig.send_window` from now on. With less than is held now, nothing can be written until enough is acknowledged.
+pub fn Connection.set_send_window(mut c: Connection, n: u64) { c.streams.set_held_most(n) }
+
 /// Streams of a higher priority are sent first, and the others only when none of these has anything that may go. Every stream begins
 /// with 0. Counts at once, also for what was written before.
 pub fn Connection.set_stream_priority(mut c: Connection, id: bquic.wire.StreamId, priority: i32) fails { Error } { c.streams.rank(id, .Some(priority), .None)? }
@@ -828,14 +866,50 @@ pub fn Connection.max_datagram_size(c: Connection) -> u64 {
 }
 
 /// Queues a datagram (RFC 9221). It may get lost, and is not sent again then.
-pub fn Connection.send_datagram(mut c: Connection, data: [u8]) fails { Error } {
+/// Without room it fails with `WouldBlock`, and `Event.DatagramWritable` tells when there is some; with `drop_oldest` those that
+/// wait longest make room instead.
+pub fn Connection.send_datagram(mut c: Connection, data: [u8], drop_oldest: bool = false) fails { Error } {
     c.usable()?
     if c.peer.max_datagram_frame_size == 0 { fail .InvalidState { detail: "the peer takes no datagrams" } }
     if data.len() > c.max_datagram_size() { fail .InvalidArgument { detail: "too long for a datagram" } }
-    if c.datagrams_out.len() >= DATAGRAMS_MOST { fail .WouldBlock }
+    let cost = data.len() + DATAGRAM_COST
+    // One always has room.
+    while !c.datagrams_out.is_empty() && c.datagrams_out_cost + cost > c.config.datagram_send_buffer {
+        if !drop_oldest {
+            c.datagrams_full = true
+            fail .WouldBlock
+        }
+        c.drop_datagram_out()
+    }
     let d = std.bytes.Bytes.with_capacity(data.len())
     d.push_bytes(data)
     c.datagrams_out.push_back(move d)
+    c.datagrams_out_cost += cost
+}
+
+/// The one that waits longest to be sent is gone, or left out.
+fn Connection.drop_datagram_out(mut c: Connection) {
+    let .Some(d) = move c.datagrams_out.pop_front() else { return }
+    c.datagrams_out_cost -= d.len() + DATAGRAM_COST
+    if c.datagrams_full {
+        c.datagrams_full = false
+        c.streams.events.push_back(.DatagramWritable)
+    }
+}
+
+/// One came. The oldest that nobody has read make room for it.
+fn Connection.keep_datagram(mut c: Connection, data: [u8]) {
+    let cost = data.len() + DATAGRAM_COST
+    if cost > c.config.datagram_receive_buffer { return }
+    while c.datagrams_in_cost + cost > c.config.datagram_receive_buffer && move c.datagrams_in.pop_front() is .Some(old) { c.datagrams_in_cost -= old.len() + DATAGRAM_COST }
+    let d = std.bytes.Bytes.with_capacity(data.len())
+    d.push_bytes(data)
+    c.datagrams_in.push_back(move d)
+    c.datagrams_in_cost += cost
+    if !c.datagrams_told {
+        c.datagrams_told = true
+        c.streams.events.push_back(.DatagramReceived)
+    }
 }
 
 /// Appends the next datagram that came to `out` and gives its length.
@@ -844,6 +918,7 @@ pub fn Connection.recv_datagram(mut c: Connection, mut out: std.bytes.Bytes) -> 
         c.datagrams_told = false
         return .None
     }
+    c.datagrams_in_cost -= d.len() + DATAGRAM_COST
     out.push_bytes(d.view_of())
     .Some(d.len())
 }

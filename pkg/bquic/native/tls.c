@@ -550,6 +550,13 @@ size_t bquic_tls_group(void *tls, uint8_t *out, size_t cap) {
     return len;
 }
 
+/* Bytes that only the two ends know, for the application (RFC 8446, section 7.5), once the handshake is complete. 0 when it
+ * worked. */
+int32_t bquic_tls_export(void *tls, const uint8_t *label, size_t label_len, const uint8_t *context, size_t context_len, uint8_t *out, size_t len) {
+    struct tls *t = tls;
+    return t->done && SSL_export_keying_material(t->ssl, out, len, (const char *)label, label_len, context, context_len, 1) == 1 ? 0 : -1;
+}
+
 /* The key the peer has proven, once the handshake is complete. 0 when there is one. */
 int32_t bquic_tls_peer_key(void *tls, uint8_t *out, size_t cap) {
     struct tls *t = tls;

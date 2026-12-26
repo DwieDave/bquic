@@ -247,6 +247,8 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
     // Only here: whoever asks for this number wants to know whether the peer itself has spoken.
     c.pkt_recv += 1
     c.bytes_recv += h.end
+    c.ways[w].pkt_recv += 1
+    c.ways[w].bytes_recv += h.end
     c.heard_at = now
     c.asked_at = NEVER
     c.ways[w].heard_at = now
@@ -309,14 +311,7 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.F
         .MaxStreams { dir, max } => c.streams.on_max_streams(dir is .Uni, max),
         .Datagram { at, len } => {
             if !c.config.enable_datagrams || len > c.config.max_datagram_frame_size { fail Violation { code: 0x0a, why: "a datagram that we did not ask for" } }
-            if c.datagrams_in.len() >= DATAGRAMS_MOST { let _ = c.datagrams_in.pop_front() }
-            let d = std.bytes.Bytes.with_capacity(len)
-            d.push_bytes(plain[at..at + len])
-            c.datagrams_in.push_back(move d)
-            if !c.datagrams_told {
-                c.datagrams_told = true
-                c.streams.events.push_back(.DatagramReceived)
-            }
+            c.keep_datagram(plain[at..at + len])
         },
         .NewConnectionId { path, seq, retire_prior_to, cid, reset_token } => if c.named(path)? is .Some(i) { c.take_new_id(i, Theirs { seq, cid, token: .Some(reset_token) }, retire_prior_to)? },
         .RetireConnectionId { path, seq } => if c.named(path)? is .Some(i) { c.take_retired(i, seq, dcid)? },

@@ -19,6 +19,7 @@ Package {
             "bquic_tls_waiting",
             "bquic_tls_take",
             "bquic_tls_alpn",
+            "bquic_tls_export",
             "bquic_tls_group",
             "bquic_tls_peer_key",
             "bquic_pipe_new",
