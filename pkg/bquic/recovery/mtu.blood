@@ -47,7 +47,14 @@ fn Mtu.on_sent(mut m: Mtu, bytes: u64, now: u64) {
 fn Mtu.on_probe_acked(mut m: Mtu, bytes: u64) {
     m.trying = 0
     m.tries = 0
-    m.size = std.num.min(std.num.max(m.size, bytes), m.most)
+    m.carried(bytes)
+}
+
+/// A packet of `bytes` has arrived. If that is longer than what is sent now, it went out before `on_black_hole`, which was wrong:
+/// only the ACK was late.
+fn Mtu.carried(mut m: Mtu, bytes: u64) {
+    m.size = std.num.max(m.size, std.num.min(bytes, m.most))
+    m.high = std.num.max(m.high, m.size)
 }
 
 fn Mtu.on_probe_lost(mut m: Mtu, bytes: u64, now: u64) {

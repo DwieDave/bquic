@@ -142,6 +142,55 @@ test "when long packets stop arriving, short ones are sent" {
     p.on_sent(.App, Packet { pn: 0, bytes: 1_452, eliciting: true, in_flight: true }, 0)
     for _ in 0..3u64 { p.on_timer(p.timer(), mut news) }
     assert p.packet_size() == LEAST_PACKET
+    // One that was sent since says nothing about long ones.
+    p.on_sent(.App, data(1), 5_000 * MS)
+    p.on_ack(.App, [Range { first: 1, last: 1 }], 0, .None, 5_001 * MS, mut news)?
+    assert p.packet_size() == LEAST_PACKET
+}
+
+test "long packets come back when it was only the answer that was late" {
+    // After timeouts, and after losses that were none.
+    for given_up in [false, true] {
+        let (p, news) = (Path.new(Config { client: false, packet: 1_452, seed: 1 }, 0), News {})
+        p.confirmed()
+        for pn in 0..3u64 { p.on_sent(.App, Packet { pn, bytes: 1_452, eliciting: true, in_flight: true }, 0) }
+        if given_up {
+            for k in 0..3u64 {
+                p.on_sent(.App, data(6 * k + 3), 0)
+                for n in 1..6u64 { p.on_sent(.App, if n == 5 { Packet { bytes: 1_452, ..data(6 * k + 8) } } else { data(6 * k + 3 + n) }, 0) }
+                p.on_ack(.App, [Range { first: 6 * k + 7, last: 6 * k + 7 }], 0, .None, (k + 1) * MS, mut news)?
+            }
+            assert p.stats().lost_packets > 3
+        } else {
+            for _ in 0..3u64 { p.on_timer(p.timer(), mut news) }
+        }
+        assert p.packet_size() == LEAST_PACKET
+        p.on_ack(.App, [Range { first: 0, last: 0 }], 0, .None, 5_000 * MS, mut news)?
+        assert p.packet_size() == 1_452 && p.packet_probe(5_000 * MS) == .None
+    }
+}
+
+test "an answer from before a move, or above what the peer takes, brings no long packets back" {
+    for moves in [false, true] {
+        let (p, news) = (Path.new(Config { client: false, packet_most: 1_452, seed: 1 }, 0), News {})
+        p.confirmed()
+        p.on_sent(.App, Packet { pn: 0, bytes: 1_452, eliciting: true, in_flight: true }, 0)
+        if moves { p.moved(MS) } else { p.peer_max_payload(1_300) }
+        p.on_ack(.App, [Range { first: 0, last: 0 }], 0, .None, 2 * MS, mut news)?
+        assert p.packet_size() == if moves { LEAST_PACKET } else { 1_300 }
+    }
+}
+
+test "timeouts of short packets do not make long ones shorter" {
+    let (p, news) = (Path.new(Config { client: false, packet: 1_452, seed: 1 }, 0), News {})
+    p.confirmed()
+    p.on_sent(.App, data(0), 0)
+    for _ in 0..4u64 { p.on_timer(p.timer(), mut news) }
+    assert p.packet_size() == 1_452
+    // A long one that leaves only now and gets no answer either does.
+    p.on_sent(.App, Packet { pn: 1, bytes: 1_452, eliciting: true, in_flight: true }, p.timer())
+    p.on_timer(p.timer(), mut news)
+    assert p.packet_size() == LEAST_PACKET
 }
 
 test "no packet is longer than the peer takes, after a move neither" {

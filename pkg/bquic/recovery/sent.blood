@@ -118,6 +118,15 @@ fn Sent.take(mut s: Sent, ranges: [Range], mut acked: Vec<u64>) -> bool fails { 
     newest
 }
 
+/// Whether a packet of more than `bytes` that went out on this way waits for its answer.
+fn Sent.any_longer(s: Sent, bytes: u64, epoch: u8) -> bool {
+    for pn in s.oldest..s.next {
+        let slot = s.slots[s.at(pn)]
+        if slot.fate is .Out && slot.in_flight && slot.epoch == epoch && slot.bytes.to_u64() > bytes { return true }
+    }
+    false
+}
+
 /// Moves `oldest` to the next packet that is still out, or to the end.
 priv fn Sent.seek(mut s: Sent) {
     while s.oldest < s.next {

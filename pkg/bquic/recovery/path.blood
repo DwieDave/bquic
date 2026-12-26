@@ -257,6 +257,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
         if s.eliciting { eliciting = true }
         if s.marked { marked += 1 }
         if s.epoch != p.epoch || !s.in_flight { continue }
+        p.mtu.carried(s.bytes.to_u64())
         if s.late {
             if p.recovering && p.episode > 0 && s.time <= p.recovery_from && !s.mtu_probe {
                 p.episode -= 1
@@ -494,6 +495,11 @@ priv fn Path.next_probe(p: Path) -> Due {
     due
 }
 
+priv fn Path.long_out(p: Path) -> bool {
+    for i in 0..3u64 { if p.spaces[i].any_longer(LEAST_PACKET, p.epoch) { return true } }
+    false
+}
+
 pub fn Path.on_timer(mut p: Path, now: u64, mut news: News) {
     news.clear()
     let lost = p.next_loss()
@@ -509,8 +515,9 @@ pub fn Path.on_timer(mut p: Path, now: u64, mut news: News) {
     news.probe = .Some(due.space)
     p.ptos += 1
     p.waiting_from = now
-    if p.ptos == PTOS_TO_SHRINK {
-        if p.mtu.size > LEAST_PACKET { p.mtu.on_black_hole(now) }
+    if p.ptos >= PTOS_TO_SHRINK {
+        // Only an unanswered long packet says something about long ones. It may have left after the third timeout.
+        if p.mtu.size > LEAST_PACKET && p.long_out() { p.mtu.on_black_hole(now) }
         // Nothing marked has arrived yet: maybe because it was marked.
         if p.marking is .Testing { p.marking = .Failed }
     }

@@ -1,4 +1,4 @@
-/// Against iroh 1.7.0 itself, on 127.0.0.1 only: blood-iroh's `iroh-interop`, whose path is in `IROH_INTEROP`. Without
+/// Against iroh 1.7.0 itself, on 127.0.0.1 only: biroh's `iroh-interop`, whose path is in `IROH_INTEROP`. Without
 /// it these tests pass without having tested anything, and say so with `--show-output`.
 namespace bquic
 
@@ -492,5 +492,58 @@ test "iroh opens a direct path to us" {
         }
         assert told.contains(.PathOpened { id: 1 })
         assert said(mut child, mut seen, "echo")? == "hello from rust"
+    }
+}
+
+test "iroh lives with the settings that we choose, and keeps to a window that changes" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        let child = start(path, ["serve"])?
+        defer child.abort()
+        let seen = std.bytes.Bytes.new()
+        let id: [u8; 32] = [0; 32]
+        let _ = std.enc.hex_decode(said(mut child, mut seen, "id")?, mut id)?
+        let to = std.sys.SocketAddr.parse(said(mut child, mut seen, "addr")?)?
+        let fd = udp()?
+        defer close(move fd)
+        tune(fd)
+        let ctx = ClientTlsCtx.with_raw_key(raw_key(1, "interop/1"), id)?
+        defer ctx.close()
+        let config = TransportConfig { initial_rtt_ms: 50, initial_packet_size: 1_400, packet_size_search: false, send_window: 30_000, initial_max_data: 40_000 }
+        let c = Connection.client_with_tls(ctx, "", config, place(fd)?, to, std.sys.Clock.now())?
+        defer c.destroy()
+        assert c.ways[0].net.packet_size() == 1_400
+        let (b, back, block) = (Burst.new(), std.bytes.Bytes.new(), std.bytes.Bytes.zeroed(300_000))
+        let until = std.sys.Clock.now() + 20_000_000_000
+        while !c.is_handshake_completed() && std.sys.Clock.now() < until { pump(mut c, fd, fd, mut b)? }
+        assert c.is_handshake_completed()
+        let stream = c.open_bidi_stream()?
+        let sent: u64 = 0
+        while sent < 300_000 && std.sys.Clock.now() < until {
+            sent += c.stream_write(stream, block.view_of()[sent..300_000], true)?
+            assert c.streams.held_all <= 30_000
+            pump(mut c, fd, fd, mut b)?
+        }
+        assert sent == 300_000
+        // Nobody reads: iroh sends as much as it may and no more, also after we have allowed more.
+        for (window, most) in [(40_000u64, 40_000u64), (100_000, 100_000), (20_000, 100_000)] {
+            if window != 40_000 { c.set_receive_window(window)? }
+            while c.streams.came < most && std.sys.Clock.now() < until { pump(mut c, fd, fd, mut b)? }
+            for _ in 0..20u64 { pump(mut c, fd, fd, mut b)? }
+            assert c.streams.came == most
+        }
+        // What it was allowed is used up now, and the smaller window counts.
+        let ended = false
+        while !ended && std.sys.Clock.now() < until {
+            ended = c.stream_read(stream, mut back, 5_000)?.fin
+            assert c.streams.came - c.streams.read <= std.num.max(20_000, 100_000 - std.num.min(c.streams.read, 100_000))
+            pump(mut c, fd, fd, mut b)?
+        }
+        assert ended && back.view_of() == block.view_of() && c.streams.held_all == 0
+        let .Some(s) = c.path_stats(0) else { assert false; return }
+        assert s.packet_size == 1_400 && s.bytes_sent > 300_000 && s.bytes_recv > 300_000 && s.pkt_sent >= 214 && s.pkt_recv >= 200 && s.pkt_lost < 20
+        assert s.min_rtt_ns > 0 && s.min_rtt_ns < 50_000_000 && s.bytes_in_flight <= s.bytes_sent
     }
 }
