@@ -124,7 +124,10 @@ test "a client proves itself by a certificate, and each side can read the other'
     provide { bquic.native.Native, std.sys.Clock.Live } {
         let mine = cert(ME, ROOT_A, FOR_CLIENTS, DAY)
         for optional in [false, true] {
-            let p = meet_with(server_that_asks(optional), shows(mine.view_of()))?
+            let (server, client) = (server_that_asks(optional), shows(mine.view_of()))
+            // The same root for both: made a second later it would be another.
+            client.ca_pem = server.client_ca_pem.clone()
+            let p = meet_with(server, client)?
             defer p.part()
             while p.ends.len_linear() < 2 || !p.ends[1].is_handshake_completed() {
                 // Nothing is said before it is proven.
@@ -238,5 +241,95 @@ test "a ticket counts only for the client whose certificate it was" {
         assert !p.ends[0].can_send_early()
         p.shake_hands()?
         assert p.ends[1].peer_certs().is_empty()
+    }
+}
+
+// Between a root and whoever has a certificate.
+priv const MIDDLE: u8 = 23
+
+priv fn both(a: std.bytes.Bytes, b: std.bytes.Bytes) -> std.bytes.Bytes {
+    let all = a.clone()
+    all.push_bytes(b.view_of())
+    all
+}
+
+priv fn middle_pem(seconds: i64) -> std.bytes.Bytes needs { std.sys.Clock } { pem("CERTIFICATE", cert(MIDDLE, ROOT_A, 0, seconds).view_of()) }
+
+test "a ticket ends with the first certificate on the way to the root, not only with the client's own" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let start = std.sys.Clock.now()
+        let me = shows(cert(ME, MIDDLE, FOR_CLIENTS, DAY).view_of())
+        me.cert_pem = both(me.cert_pem, middle_pem(3))
+        let p = meet_with(server_that_asks(false), me)?
+        defer p.part()
+        p.shake_hands()?
+        p.run(300)?
+        assert p.ends[1].peer_certs().len() == 3
+        while std.sys.Clock.now() < start + 4_100_000_000 { std.sys.Clock.sleep(std.time.millis(100)) }
+        p.again(me)?
+        assert !p.ends[0].can_send_early() && p.refusal() == 0x12d
+    }
+}
+
+test "one damaged root among good ones is a mistake in the configuration, at either end" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let roots = both(root_pem(ROOT_A), pem("CERTIFICATE", b"no certificate"))
+        let (server, client) = (server_that_asks(false), shows_none())
+        server.client_ca_pem = .Some(roots.clone())
+        client.ca_pem = .Some(roots.clone())
+        let (a, b) = (try ServerTlsCtx.new(server), try ClientTlsCtx.new(client))
+        let bad: u64 = 0
+        match move a { .Ok(c) => c.close(), .Err(_) => bad += 1 }
+        match move b { .Ok(c) => c.close(), .Err(_) => bad += 1 }
+        assert bad == 2
+    }
+}
+
+test "each side shows the certificates it was given, and none of those by which it knows the other" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let known = both(root_pem(ROOT_A), middle_pem(DAY))
+        // Its own leads to the root only over one that it does not show, and has among the roots.
+        let me = shows(cert(ME, MIDDLE, FOR_CLIENTS, DAY).view_of())
+        me.ca_pem = .Some(known.clone())
+        let p = meet_with(server_that_asks(false), me)?
+        defer p.part()
+        assert p.refusal() == 0x130
+        let server = server_that_asks(true)
+        server.cert_pem = pem("CERTIFICATE", cert(SERVER, MIDDLE, FOR_SERVERS, DAY).view_of())
+        server.client_ca_pem = .Some(known.clone())
+        let q = meet_with(server, shows_none())?
+        defer q.part()
+        assert (try q.shake_hands()).is_err() && !q.ends[0].is_handshake_completed()
+    }
+}
+
+test "the server's certificates are not told before it has signed for them" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        // The message with the certificates ends at another place in its packet each time, so that once the signature comes in the next.
+        let between: u64 = 0
+        for n in 0..12u64 {
+            let server = server_that_asks(true)
+            for _ in 0..n { server.cert_pem = both(server.cert_pem, middle_pem(DAY)) }
+            let p = meet_with(server, shows_none())?
+            defer p.part()
+            while !p.ends[0].is_handshake_completed() {
+                assert p.ends[0].peer_certs().is_empty()
+                let _ = p.flush()
+                if p.ways[0].is_empty() {
+                    let _ = p.step()?
+                    continue
+                }
+                // One datagram after the other.
+                let at = std.u64.MAX
+                for f in p.ways[0] { at = std.num.min(at, f.at) }
+                p.now = std.num.max(p.now, at)
+                if p.land(0) is .Some(d) {
+                    p.ends[0].read_packet(d.view_of(), end_at(0), end_at(1), p.now)?
+                    between += 1
+                }
+            }
+            assert !p.ends[0].peer_certs().is_empty()
+        }
+        assert between > 12
     }
 }
