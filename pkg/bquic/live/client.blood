@@ -83,7 +83,8 @@ priv fn begin(remote: std.sys.SocketAddr, config: bquic.ClientConfig) -> Client 
 }
 
 pub fn Client.local_addr(c: Client) -> std.sys.SocketAddr { c.port.here }
-pub fn Client.remote_addr(c: Client) -> std.sys.SocketAddr { c.to }
+/// Where the server is now: with `follow_preferred` it may have named another address than the one we called.
+pub fn Client.remote_addr(c: Client) -> std.sys.SocketAddr { c.conn.remote_addr() ?? c.to }
 pub fn Client.negotiated_alpn(c: Client) -> Option<str> needs { bquic.native.Native } { c.conn.negotiated_alpn() }
 /// See `bquic.Connection.peer_certs`.
 pub fn Client.peer_certs(c: Client) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } { c.conn.peer_certs() }
@@ -192,7 +193,7 @@ priv fn Client.take_in(mut c: Client) -> bool needs { bquic.native.Native, std.s
 /// Says goodbye. `c` still has to be released.
 pub fn Client.send_close(mut c: Client, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
     let bye = std.bytes.Bytes.new()
-    if (try c.conn.close(app_error_code, reason, mut bye, std.sys.Clock.now())) is .Ok(n) && n > 0 { let _ = std.sys.Net.send_to(c.port.fd, c.to, bye.view_of()) ?? 0 }
+    if (try c.conn.close(app_error_code, reason, mut bye, std.sys.Clock.now())) is .Ok(n) && n > 0 { let _ = std.sys.Net.send_to(c.port.fd, c.remote_addr(), bye.view_of()) ?? 0 }
 }
 
 pub fn Client.close(move c: Client, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {

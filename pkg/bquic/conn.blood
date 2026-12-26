@@ -219,6 +219,8 @@ pub linear struct Connection {
     /// Without any path the connection ends then.
     alone_until: u64,
     probes: Vec<Probe>,
+    /// Client: where the server was before we went to another address of its. It may still send from there.
+    former: Option<std.sys.SocketAddr>,
     strays: std.VecDeque<Stray>,
     nat: Nat,
     /// How often we told the peer where we see it.
@@ -317,6 +319,8 @@ fn check_config(c: TransportConfig) fails { Error } {
         || c.max_idle_timeout_ms > most || c.max_datagram_frame_size > most || c.max_paths > 256 || c.max_peer_addresses > 255 {
         fail .InvalidConfig { detail: "a limit that QUIC cannot say" }
     }
+    let good = if c.preferred_v4 is .Some(a) { a.is_v4() && is_place(a) } else { true } && if c.preferred_v6 is .Some(a) { a.is_v6() && is_place(a) } else { true }
+    if !good { fail .InvalidConfig { detail: "a preferred address has to be a whole one of its family" } }
 }
 
 priv fn limits_of(c: TransportConfig) -> Limits {
@@ -372,7 +376,7 @@ priv fn begin(
         initial: Guard { read: .Some(bquic.wire.Keys.initial(first_dcid, !client)), write: .Some(bquic.wire.Keys.initial(first_dcid, client)) }
         handshake: Guard.new(), app: Guard.new(), zero: Guard.new(), zero_until: NEVER, tickets: std.VecDeque.new(), tokens: [], tokens_told: 0, given: [], recalled: .None, taken: .None, after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
         crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: []
-        ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], strays: std.VecDeque.new(), nat: Nat.new(), observed: 0
+        ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], former: .None, strays: std.VecDeque.new(), nat: Nat.new(), observed: 0
         here: local, there: remote, sent_from: local, sent_to: remote, mark: .NotEct, sent_mark: .NotEct, path_wish: .None, first_dcid, met: !client, answered: .None, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
         streams: Streams { fair: config.send_fairness, held_most: if config.send_window == 0 { std.u64.MAX } else { config.send_window }, ..Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window, config.max_connection_window, now) }, owed: []
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false, datagrams_out_cost: 0, datagrams_in_cost: 0, datagrams_full: false
@@ -408,6 +412,7 @@ pub fn Connection.client_returning(
 ) -> Connection needs { bquic.native.Native } fails { Error } {
     if token.len() > TOKEN_MOST { fail .InvalidArgument { detail: "a token has 512 bytes at most" } }
     check_config(transport)?
+    if transport.preferred_v4 is .Some(_) || transport.preferred_v6 is .Some(_) { fail .InvalidConfig { detail: "only a server prefers an address" } }
     let (me, dcid) = (new_mine(transport.reset_key, 0), random_cid())
     let params = std.bytes.Bytes.new()
     params_of(transport, me.cid).encode(mut params)
@@ -432,9 +437,16 @@ fn serve(
     tls: ServerTlsCtx, scid: bquic.wire.ConnectionId, dcid: bquic.wire.ConnectionId, original: Option<bquic.wire.ConnectionId>, proven: bool, transport: TransportConfig, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
     check_config(transport)?
-    let me = new_mine(transport.reset_key, 0)
+    let (me, second) = (new_mine(transport.reset_key, 0), new_mine(transport.reset_key, 1))
+    let prefers = transport.preferred_v4 is .Some(_) || transport.preferred_v6 is .Some(_)
     let params = std.bytes.Bytes.new()
     bquic.wire.Params {
+        preferred_address: if prefers {
+            .Some(bquic.wire.PreferredAddress {
+                v4: transport.preferred_v4 ?? std.sys.SocketAddr.unspecified(0), v6: transport.preferred_v6 ?? std.sys.SocketAddr.unspecified_v6(0)
+                cid: second.cid, reset_token: second.token
+            })
+        } else { .None }
         original_dcid: .Some(original ?? dcid), retry_scid: if original is .Some(_) { .Some(dcid) } else { .None }, reset_token: .Some(me.token), ..params_of(transport, me.cid)
     }.encode(mut params)
     // An old ticket only counts while all we allow is as it was. No ids in it, they are new each time.
@@ -442,6 +454,11 @@ fn serve(
     if transport.early_data { params_of(transport, bquic.wire.ConnectionId.empty()).encode(mut limits) }
     let session = Tls.server(tls, params.view_of(), limits.view_of())?
     let c = begin(.Server, move session, [], transport, me, scid, dcid, local, remote, now)
+    if prefers {
+        c.ways[0].mine.push(second)
+        c.ways[0].mine_next = 2
+        c.streams.events.push_back(.ScidsChanged)
+    }
     if proven {
         c.ways[0].proven = true
         c.ways[0].net.peer_validated()
@@ -650,6 +667,9 @@ fn Connection.confirm(mut c: Connection, now: u64) needs { bquic.native.Native }
     c.forget_level(HANDSHAKE, now)
     c.ways[0].net.confirmed()
     for w in mut c.ways { w.mine_since = now }
+    if c.role is .Client && c.config.follow_preferred && c.preferred(c.ways[0].remote) is .Some(there) {
+        c.probes = [Probe { path: c.ways[0].id, local: c.ways[0].local, remote: there, asked: [], at: now, tries: 0, room: NEVER }]
+    }
 }
 
 fn Connection.forget_level(mut c: Connection, l: u64, now: u64) needs { bquic.native.Native } {
@@ -871,6 +891,8 @@ pub fn Connection.remote_params(c: Connection) -> Option<RemoteParams> {
         max_udp_payload_size: c.peer.max_udp_payload_size
         max_datagram_frame_size: c.peer.max_datagram_frame_size
         active_connection_id_limit: c.peer.active_connection_id_limit
+        preferred_v4: c.preferred(std.sys.SocketAddr.unspecified(0))
+        preferred_v6: c.preferred(std.sys.SocketAddr.unspecified_v6(0))
     })
 }
 

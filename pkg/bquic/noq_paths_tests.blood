@@ -2,7 +2,7 @@
 namespace bquic
 
 /// A frame that end `by` sent for path `way`, in its `packet`th datagram, at `at`.
-struct Said { by: u64, way: u32, packet: u64, at: u64, frame: bquic.wire.Frame }
+struct Said { by: u64, way: u32, packet: u64, at: u64, frame: bquic.wire.Frame, from: std.sys.SocketAddr, to: std.sys.SocketAddr }
 
 /// Reads along what both ends of a `Web` send, and keeps back or loses some of it.
 struct Tap {
@@ -53,7 +53,7 @@ fn Tap.read(mut t: Tap, by: u64, ends: Vec<Connection>, bytes: [u8], now: u64) n
         let i: u64 = 0
         while (bquic.wire.next_frame(plain.view_of(), mut i) ?? .None) is .Some(frame) {
             if frame is .Ping && ends[by].addressed() != (ends[by].ways[m].local, ends[by].ways[m].remote) { t.astray += 1 }
-            t.said.push(Said { by, way, packet: t.packets, at: now, frame })
+            t.said.push(Said { by, way, packet: t.packets, at: now, frame, from: ends[by].addressed().0, to: ends[by].addressed().1 })
         }
     }
 }

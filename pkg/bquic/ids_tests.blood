@@ -131,3 +131,176 @@ test "who only takes datagrams replaces its ids too" {
         assert p.ends[1].ways[0].mine_from > 0 && p.ends[0].life == .Open
     }
 }
+
+/// A server at `end_at(1)` that would rather be called at `end_at(60)`, and a client that goes there if it `follows`.
+priv fn web_there(follows: bool) -> Web needs { bquic.native.Native } fails { Error } {
+    let p = web(TransportConfig { follow_preferred: follows, keep_alive_ms: 1_000 })?
+    p.config.preferred_v4 = .Some(end_at(60))
+    p
+}
+
+/// When end `by` first said more to, or from, the server's other address than questions and answers to them.
+priv fn Tap.first_there(t: Tap, by: u64) -> Option<u64> {
+    for s in t.said { if s.by == by && (s.to == end_at(60) || s.from == end_at(60)) && !s.frame.is_probing() { return .Some(s.at) } }
+    .None
+}
+
+/// When end `by` first answered a question on the way there.
+priv fn Tap.answered_there(t: Tap, by: u64) -> Option<u64> {
+    for s in t.said { if s.by == by && (s.to == end_at(60) || s.from == end_at(60)) && s.frame is .PathResponse { .. } { return .Some(s.at) } }
+    .None
+}
+
+test "a client goes where the server prefers to be called, and each end only once the other has answered there" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web_there(true)?
+        defer p.part()
+        p.go(mut t, 1_000)?
+        assert p.ends[0].ways[0].remote == end_at(60) && p.ends[1].ways[0].local == end_at(60)
+        // The client does so although the server allows no other moves.
+        assert p.ends[0].peer.disable_active_migration
+        for i in 0..2u64 {
+            // An answer takes 20 ms.
+            let (.Some(first), .Some(answer)) = (t.first_there(i), t.answered_there(1 - i)) else { fail wrong("nobody went there") }
+            assert first >= answer + 20 * MS
+        }
+        assert p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+        // From then on nobody uses the old one.
+        t = tap()
+        p.go(mut t, 3_000)?
+        for s in t.said { assert (if s.by == 0 { s.to } else { s.from }) == end_at(60) }
+        assert !t.said.is_empty()
+    }
+}
+
+test "what the server says while the client moves to the preferred address is not lost" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web_there(true)?
+        defer p.part()
+        while p.ends.len_linear() < 2 || !p.ends[1].is_handshake_completed() { p.go(mut t, 1)? }
+        let id = p.ends[1].open_uni_stream()?
+        for _ in 0..300u64 {
+            let _ = p.ends[1].stream_write(id, "a word", false)?
+            p.go(mut t, 1)?
+        }
+        assert p.ends[1].ways[0].local == end_at(60) && p.ends[1].stats().pkt_lost == 0
+    }
+}
+
+test "a client that was not told to follow stays, knows where it could go, and can go there by itself" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web_there(false)?
+        defer p.part()
+        p.go(mut t, 1_000)?
+        for s in t.said { assert s.to != end_at(60) && s.from != end_at(60) }
+        let .Some(said) = p.ends[0].remote_params() else { fail wrong("no parameters") }
+        assert said.preferred_v4 == .Some(end_at(60)) && said.preferred_v6 == .None
+        assert (try p.ends[0].migrate(end_at(2), end_at(1), p.now)).is_err()
+        p.ends[0].migrate(end_at(0), end_at(60), p.now)?
+        p.go(mut t, 500)?
+        assert p.ends[1].ways[0].local == end_at(60) && p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+        // From there it may move as it likes.
+        p.ends[0].migrate(end_at(2), end_at(60), p.now)?
+        p.go(mut t, 500)?
+        assert p.ends[1].ways[0].remote == end_at(2) && p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+    }
+}
+
+test "where nobody answers at the preferred address the client stays, and has only asked" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web_there(true)?
+        defer p.part()
+        p.cut.push(end_at(60))
+        p.go(mut t, 60_000)?
+        assert t.first_there(0) == .None && p.ends[0].ways[0].remote == end_at(1) && p.ends[0].probes.is_empty()
+        assert t.count(0) { f => f is .PathChallenge { .. } } == 12
+        assert p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+    }
+}
+
+test "a router that shows the client with another port to the preferred address does no harm" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web_there(true)?
+        defer p.part()
+        p.apart = .Some(end_at(7))
+        p.go(mut t, 1_000)?
+        assert p.ends[0].ways[0].remote == end_at(60)
+        assert p.ends[1].ways[0].local == end_at(60) && p.ends[1].ways[0].remote == end_at(7) && p.ends[1].ways[0].proven
+        // The first question may have been a short one. Then a whole one followed.
+        assert p.ends[1].ways[0].asked_wide
+        for s in t.said { if s.to == end_at(7) && !s.frame.is_probing() { assert s.at >= (t.answered_there(0) ?? NEVER) } }
+        assert p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
+    }
+}
+
+test "the way to the preferred address is found on a line that loses every fifth packet" {
+    provide { bquic.native.Native } {
+        for seed in 1..13u64 {
+            let t = tap()
+            let p = web_there(true)?
+            defer p.part()
+            p.dice = Dice { state: seed }
+            p.loses = 20
+            if seed % 2 == 0 { p.apart = .Some(end_at(7)) }
+            p.go(mut t, 8_000)?
+            assert p.ends[0].ways[0].remote == end_at(60) && p.ends[1].ways[0].local == end_at(60)
+            assert p.reaches(mut t, 0, 5_000)? && p.reaches(mut t, 1, 5_000)?
+        }
+    }
+}
+
+test "whoever calls at the preferred address from an unknown one gets three times as much as it sent at most, and only questions" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { max_idle_timeout_ms: 0 })?
+        defer p.part()
+        p.ends[1].config.preferred_v4 = .Some(end_at(60))
+        let id = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].stream_write(id, "a word", false)?
+        let (out, sent, steps) = (std.bytes.Bytes.new(), 0u64, 0u64)
+        let came = p.ends[0].write_packet(mut out, p.now)?
+        p.ends[1].read_packet(out.view_of(), end_at(60), end_at(7), p.now)?
+        // Something for the client, which still goes the old way.
+        let back = p.ends[1].open_uni_stream()?
+        let _ = p.ends[1].stream_write(back, "a word", true)?
+        let elsewhere: u64 = 0
+        while steps < 1_000 {
+            loop {
+                out.clear()
+                let n = p.ends[1].write_packet(mut out, p.now)?
+                if n == 0 { break }
+                if p.ends[1].addressed().1 == end_at(7) { sent += n } else { elsewhere += 1 }
+            }
+            steps += 1
+            let .Some(at) = p.ends[1].next_expiry_ns() else { break }
+            // Time goes on, or somebody would wait for nothing without a pause.
+            if at <= p.now { assert steps < 900 }
+            if at > 60_000 * MS { break }
+            p.now = std.num.max(p.now, at)
+            p.ends[1].handle_expiry(p.now)?
+        }
+        assert sent > 0 && sent <= 3 * came && elsewhere > 0 && steps < 900
+        assert p.ends[1].ways[0].local == end_at(1) && p.ends[1].ways[0].remote == end_at(0)
+    }
+}
+
+test "only a server prefers an address, and only a whole one" {
+    provide { bquic.native.Native } {
+        let v6 = std.sys.SocketAddr.localhost_v6(5)
+        for c in [TransportConfig { preferred_v4: .Some(end_at(60)) }, TransportConfig { preferred_v6: .Some(v6) }] {
+            match try pair_up(c, Line {}, 1, "echo", "echo") {
+                .Ok(p) => { p.part(); assert false },
+                .Err(e) => { assert e is .InvalidConfig { .. } },
+            }
+            check_config(c)?
+        }
+        for c in [
+            TransportConfig { preferred_v4: .Some(v6) }, TransportConfig { preferred_v6: .Some(end_at(60)) }
+            TransportConfig { preferred_v4: .Some(std.sys.SocketAddr.unspecified(5)) }, TransportConfig { preferred_v4: .Some(std.sys.SocketAddr.localhost(0)) }
+        ] { assert (try check_config(c)) is .Err(Error.InvalidConfig { .. }) }
+    }
+}

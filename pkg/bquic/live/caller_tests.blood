@@ -201,6 +201,26 @@ test "a server at all addresses answers from the one that was called" {
     }
 }
 
+/// Only Linux has a second address on the loopback line without being told to.
+test "on Linux a client goes to the address that a server at all addresses prefers" {
+    if !std.os.linux() { return }
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = Server.bind(std.sys.SocketAddr.unspecified(0), test_server_cfg(bquic.TransportConfig {}, ["h3"]))?
+        defer s.close()
+        let (called, there) = (std.sys.SocketAddr.localhost(s.local_addr().port()), std.sys.SocketAddr.parse("127.0.0.2:0")?.with_port(s.local_addr().port()))
+        s.transport.preferred_v4 = .Some(there)
+        let c = begin(called, test_client_cfg(bquic.TransportConfig { follow_preferred: true }, ["h3"]))?
+        defer c.destroy()
+        assert next_of(mut s, mut c)? is .PeerConnected { .. }
+        let until = std.sys.Clock.now() + 5_000 * MS
+        while (c.remote_addr() != there || s.peers[0].conn.addressed().0 != there) && std.sys.Clock.now() < until {
+            c.drive_once(0)?
+            s.drive_once(1)?
+        }
+        assert c.remote_addr() == there && s.peers[0].conn.addressed().0 == there
+    }
+}
+
 /// Made for this test with openssl. The key protects nothing.
 priv const CLIENT_CERT: str = """
 -----BEGIN CERTIFICATE-----

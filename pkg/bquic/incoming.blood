@@ -43,6 +43,7 @@ priv fn Connection.is_stranger(c: Connection, way: Option<u64>) -> bool {
     if c.role is .Server || c.nat.on && c.confirmed { return false }
     if !c.confirmed && (c.answered ?? c.there) == c.there { return false }
     for p in c.probes { if p.remote == c.there { return false } }
+    if c.former == .Some(c.there) { return false }
     if way is .Some(w) { return c.ways[w].remote != c.there }
     for w in 0..c.ways.len() { if c.ways[w].remote == c.there { return false } }
     true
@@ -341,8 +342,8 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
         if c.life == .Draining { return }
     }
     // Only the client moves (RFC 9000, section 9).
-    if kind is .Short && more && c.role is .Server && c.ways[w].stage == .Open && c.there != c.ways[w].remote && c.ways[w].nums.got.largest() == .Some(pn) {
-        c.follow(w, c.here, c.there, whole, now)
+    if kind is .Short && more && c.role is .Server && c.ways[w].stage == .Open && c.ways[w].nums.got.largest() == .Some(pn) {
+        if c.is_called_there(w) { c.answer_there(w, whole, now) } else if c.there != c.ways[w].remote { c.follow(w, c.here, c.there, whole, now) }
     }
     frame = 0
     if crypto { c.shake(now)? }
