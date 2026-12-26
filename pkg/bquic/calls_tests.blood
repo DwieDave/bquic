@@ -249,6 +249,10 @@ test "a burst is full or the last, and what goes the same way lies together" {
             for i in 0..2u64 { p.ends[i].handle_expiry(p.now)? }
         }
         assert got.len() == 20_000 && sent > 13
+        // Questions to more addresses than one burst holds.
+        for i in 0..100u64 { p.ends[0].nat.todo.push(end_at(100 + i)) }
+        assert p.ends[0].write_burst(mut b, p.now)? && b.len() == BURST && b.alike(0) == 1
+        assert !p.ends[0].write_burst(mut b, p.now)? && b.len() >= 100 - BURST
     }
 }
 
@@ -342,14 +346,18 @@ test "limits that an end raises while connected reach the other, and one that it
         assert p.wait(50) == .None && p.news(0).contains(.StreamsAvailable { uni: true })
         p.ends[1].set_max_streams(true, 2)?
         assert p.wait(50) == .None
-        for _ in 0..2u64 { let _ = p.ends[0].open_uni_stream()? }
+        let other = p.ends[0].open_uni_stream()?
+        let _ = p.ends[0].open_uni_stream()?
         assert (try p.ends[0].open_uni_stream()) is .Err(.StreamLimit)
         // Nobody reads. An eighth of the room is kept for small streams, so that what is allowed is what came and what is left.
         assert p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(100_000).view_of(), false)? == 100_000
         for (window, allowed) in [(10_000u64, 10_000u64), (30_000, 30_000), (20_000, 30_000), (40_000, 40_000)] {
             p.ends[1].set_receive_window(window)?
             assert p.wait(500) == .None
+            // What was allowed before may still be used.
+            if window < allowed { assert p.ends[0].stream_write(other, std.bytes.Bytes.zeroed(100).view_of(), false)? == 100 && p.wait(100) == .None && !p.ends[1].is_closed() }
             let came = p.ends[1].stream_state(id)?.readable_bytes
+            if (try p.ends[1].stream_state(other)) is .Ok(s) { came += s.readable_bytes }
             assert came + p.ends[0].max_data_left() == allowed && came >= allowed / 8 * 7
         }
     }

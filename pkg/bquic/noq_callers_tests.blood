@@ -17,6 +17,7 @@ test "a caller can be refused after it came back from a Retry, and its connectio
         let .Some(why) = p.ends[0].close_info() else { assert false; return }
         assert why.code == REFUSED && !why.is_application && p.news(0) == [.ConnectionClosed { is_application: false, code: REFUSED }]
         let at = p.ends[0].next_expiry_ns() ?? { assert false; return }
+        assert at < p.now + 10_000 * MS
         p.ends[0].handle_expiry(at)?
         assert p.ends[0].next_expiry_ns() == .None && p.flight()?.is_empty()
     }

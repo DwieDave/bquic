@@ -11,6 +11,9 @@ test "a stream that the peer stopped takes nothing more, not its end either, and
             assert p.ends[0].stream_write(id, "hello", false)? == 5
             assert p.wait(50) == .None
             p.ends[1].stream_stop_sending(id, 42)?
+            // Said twice, as after a loss that was none.
+            let _ = p.flush()
+            p.ends[1].streams.owe(.StopSending { id: id.raw() })
             // The end is under way when the stop arrives, or is written after it.
             if crossing { p.ends[0].stream_finish(id)? }
             assert p.wait(100) == .None

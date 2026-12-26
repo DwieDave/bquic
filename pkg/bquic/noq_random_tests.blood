@@ -290,21 +290,33 @@ test "the first path is given up for a second one between the same addresses, an
 /// noq: regression_invalid_key.
 test "a second path to the same address is opened while the first one of them is on its way" {
     provide { bquic.native.Native } {
-        assert after(.First, false, [.Open { to: 0, backup: false }, .Wait, .Turn { by: 0 }, .Open { to: 0, backup: false }])?
+        let m = maze(.First, false)?
+        defer m.part()
+        for s in [Step.Open { to: 0, backup: false }, .Wait, .Turn { by: 0 }, .Open { to: 0, backup: false }] { m.take(s)? }
+        assert m.holds()? && m.stood == 0
+        assert m.ends[0].paths().len() == 3 && m.ends[1].paths().len() == 3
     }
 }
 
 /// noq: regression_invalid_key2.
 test "whoever has closed the connection can neither open nor close a path, and nothing breaks" {
     provide { bquic.native.Native } {
-        assert !after(.Pairs, false, [.Bye { by: 0 }, .Wait, .Turn { by: 0 }, .Open { to: 0, backup: false }, .Shut { by: 0, nth: 0 }])?
+        let m = maze(.Pairs, false)?
+        defer m.part()
+        for s in [Step.Bye { by: 0 }, .Wait, .Turn { by: 0 }] { m.take(s)? }
+        assert (try m.ends[0].open_path(m.own[0][m.from[1][0]], m.shown[1][0], false, m.now)).is_err() && (try m.ends[0].close_path(0, 0, m.now)).is_err()
+        assert !m.holds()? && m.stood == 0
     }
 }
 
 /// noq: regression_key_update_error.
 test "the server changes its keys while a path is being opened" {
     provide { bquic.native.Native } {
-        assert after(.First, false, [.Open { to: 0, backup: false }, .Turn { by: 0 }, .Keys { by: 1 }])?
+        let m = maze(.First, false)?
+        defer m.part()
+        for s in [Step.Open { to: 0, backup: false }, .Turn { by: 0 }, .Keys { by: 1 }] { m.take(s)? }
+        assert m.holds()? && m.stood == 0
+        assert m.ends[0].phase && m.ends[1].phase && m.ends[0].paths().len() == 2
     }
 }
 

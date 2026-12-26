@@ -98,8 +98,10 @@ test "when only one direction still carries anything, both ends give up within t
         let _ = p.ends[0].stream_write(id, "is anybody there?", false)?
         let failed: u64 = 0
         while p.now < start + 10_000 * MS && (p.ends[0].life != .Closed || p.ends[1].life != .Closed) {
-            if (try p.step()) is .Err(Error.Timeout) { failed += 1 }
+            // Before time goes on, or the answer would have arrived.
+            let _ = p.flush()
             p.ways[0].clear()
+            if (try p.step()) is .Err(Error.Timeout) { failed += 1 }
         }
         assert failed == 2 && p.now - start >= 1_000 * MS && p.now - start < 2_000 * MS
         for i in 0..2u64 { assert p.news(i).contains(.ConnectionClosed { is_application: false, code: 0 }) }
@@ -186,6 +188,11 @@ test "a refusal that got lost is said again to who asks again, short, to the old
             }
         }
         assert told && (p.ends[0].close_info() ?? { assert false; return }).code == 0x178
+        // So little came that three times as much holds no goodbye.
+        server.ways[0].came = 60
+        server.ways[0].went = 0
+        server.bye_owed = true
+        assert server.write_packet(mut out, p.now)? == 0
     }
 }
 

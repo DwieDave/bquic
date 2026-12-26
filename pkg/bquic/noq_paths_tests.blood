@@ -348,6 +348,7 @@ test "a client whose last path the server closes has a while to open another" {
             p.slip(1, 1, [.PathAbandon { path: 1, code: 9 }])?
             assert p.ends[0].paths().is_empty()
             if opens {
+                p.go(mut t, 30)?
                 let id = p.ends[0].open_path(end_at(3), end_at(1), false, p.now)?
                 p.go(mut t, 1_000)?
                 assert t.told[0].contains(.PathOpened { id }) && p.reaches(mut t, 0, 100)? && p.reaches(mut t, 1, 100)?
@@ -587,14 +588,14 @@ test "after a silence what waits arrives within two and a half seconds" {
             defer p.part()
             assert p.reaches(mut t, 1, 200)?
             let id = p.ends[1].open_uni_stream()?
-            let _ = p.ends[1].stream_write(id, "before the gap", false)?
             p.cut.push(end_at(0))
+            let _ = p.ends[1].stream_write(id, "written in the gap", true)?
             p.go(mut t, gap * 1_000)?
             p.cut.clear()
-            let _ = p.ends[1].stream_write(id, ", and after", true)?
+            // Nothing new is written: its acknowledgement would tell of the loss at once.
             p.go(mut t, 2_500)?
             let got = std.bytes.Bytes.new()
-            assert p.ends[0].stream_read(id, mut got, 100)?.fin && got.len() == 25
+            assert p.ends[0].stream_read(id, mut got, 100)?.fin && got.view_of() == b"written in the gap"
         }
     }
 }
@@ -637,6 +638,41 @@ test "how many paths there may be can be raised while connected" {
             assert t.told[0].contains(.PathOpened { id }) && t.told[1].contains(.PathOpened { id })
         }
         assert (try p.ends[0].open_path(end_at(6), end_at(1), false, p.now)).is_err() && p.ends[0].paths().len() == 4
+    }
+}
+
+test "what was under way on a path that is given up goes again on another" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(several(), true, mut t)?
+        defer p.part()
+        let (id, got) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.new())
+        p.ends[0].set_stream_affinity(id, .Path { id: 1 })?
+        let _ = p.ends[0].stream_write(id, "again", true)?
+        p.deaf = .Some(end_at(2))
+        let _ = p.say(mut t)?
+        p.deaf = .None
+        assert t.streamed(0, 1) == 1
+        p.ends[0].set_stream_affinity(id, .Any)?
+        p.ends[0].close_path(1, 0, p.now)?
+        p.go(mut t, 300)?
+        assert p.ends[1].stream_read(id, mut got, 100)?.fin && got.view_of() == b"again" && t.streamed(0, 0) == 1
+    }
+}
+
+test "that a path is given up is said again when it got lost" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(several(), true, mut t)?
+        defer p.part()
+        p.ends[0].close_path(1, 7, p.now)?
+        p.deaf = .Some(end_at(0))
+        let _ = p.say(mut t)?
+        p.deaf = .None
+        assert t.count(0) { f => f is .PathAbandon { .. } } == 1
+        // Long before the server would find out by the silence.
+        p.go(mut t, 1_000)?
+        assert t.told[1].contains(.PathClosed { id: 1, code: 7 })
     }
 }
 
