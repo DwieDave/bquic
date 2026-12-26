@@ -186,6 +186,7 @@ pub fn Path.timer(p) -> u64
 pub fn Path.on_timer(mut p, now: u64, mut news: News)
 pub struct News { space: Space, acked: Vec<u64>, lost: Vec<u64>, probe: Option<Space>, persistent: bool }
 pub fn Path.idle(mut p, now: u64)                        // there was room and nothing to send
+pub fn Path.held_back(mut p, now: u64)                   // there was room, and only the peer's flow control holds data back
 pub fn Path.discard(mut p, space: Space, now: u64)
 pub fn Path.confirmed(mut p)
 pub fn Path.peer_validated(mut p)

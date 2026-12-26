@@ -1,8 +1,9 @@
 /// What a stream puts on the wire, counted: on a line with a rate and a queue, in simulated time.
 namespace bquic
 
+/// `slow`: how many bytes in a second the server's app reads in the first `slow_for` ns; after that all it can.
 /// `rate`: bytes in a second. `queue`: how long a packet may wait, in ns; what would wait longer is dropped.
-struct Rated { rate: u64, queue: u64, delay: u64, free_at: [u64; 2], air: [std.VecDeque<Flying>; 2], dropped: u64 }
+struct Rated { rate: u64, queue: u64, delay: u64, free_at: [u64; 2], air: [std.VecDeque<Flying>; 2], dropped: u64, slow: u64, slow_for: u64 }
 
 @derive(Copy, Show)
 struct Counted {
@@ -16,6 +17,8 @@ struct Counted {
     limits: u64,
     /// Packets that the queue had no room for in the second half.
     late: u64,
+    /// Bytes read in the second and the third second after the app stopped being slow.
+    after: u64,
 }
 
 fn Counted.rate(c: Counted) -> u64 { c.read * 1_000_000_000 / c.span }
@@ -39,8 +42,8 @@ fn pour(config: TransportConfig, move l: Rated, secs: u64) -> Counted needs { bq
     let id = p.ends[0].open_bidi_stream()?
     let (block, got, out) = (std.bytes.Bytes.zeroed(65_536), std.bytes.Bytes.new(), std.bytes.Bytes.new())
     let (start, packets, bytes) = (p.now, p.ends[0].pkt_sent, p.ends[0].bytes_sent)
-    let n = Counted { read: 0, span: (secs - 1) * 1_000_000_000, packets: 0, bytes: 0, blocked: 0, limits: 1, late: 0 }
-    let half: Option<u64> = .None
+    let n = Counted { read: 0, span: (secs - 1) * 1_000_000_000, packets: 0, bytes: 0, blocked: 0, limits: 1, late: 0, after: 0 }
+    let (half, all): (Option<u64>, u64) = (.None, 0)
     while p.now < start + secs * 1_000_000_000 {
         if half is .None && p.now >= start + secs * 500_000_000 { half = .Some(l.dropped) }
         while p.ends[0].stream_write(id, block.view_of(), false)? == block.len() {}
@@ -60,6 +63,8 @@ fn pour(config: TransportConfig, move l: Rated, secs: u64) -> Counted needs { bq
             if l.air[i].front() is .Some(f) { next = std.num.min(next, f.at) }
             next = std.num.min(next, p.ends[i].next_expiry_ns() ?? std.u64.MAX)
         }
+        let slow = p.now < start + l.slow_for
+        if slow { next = std.num.min(next, p.now + 5_000_000) }
         p.now = std.num.max(p.now + 1, next)
         for i in 0..2u64 {
             loop {
@@ -72,8 +77,13 @@ fn pour(config: TransportConfig, move l: Rated, secs: u64) -> Counted needs { bq
         }
         if p.ends[1].streams.by_id.contains(id.raw()) {
             got.clear()
-            let r = p.ends[1].stream_read(id, mut got, 10_000_000)?
-            if p.now >= start + 1_000_000_000 { n.read += r.bytes_read }
+            let most: u64 = if slow { std.u64.saturating_sub((p.now - start) * l.slow / 1_000_000_000, all) } else { 10_000_000 }
+            if most > 0 {
+                let r = p.ends[1].stream_read(id, mut got, most)?
+                all += r.bytes_read
+                if p.now >= start + 1_000_000_000 { n.read += r.bytes_read }
+                if p.now >= start + l.slow_for + 1_000_000_000 && p.now < start + l.slow_for + 3_000_000_000 { n.after += r.bytes_read }
+            }
         }
     }
     n.late = l.dropped - (half ?? 0)
@@ -82,7 +92,7 @@ fn pour(config: TransportConfig, move l: Rated, secs: u64) -> Counted needs { bq
     n
 }
 
-fn line_of(rate: u64) -> Rated { Rated { rate, queue: 100_000_000, delay: 50_000_000, free_at: [0, 0], air: [std.VecDeque.new(), std.VecDeque.new()], dropped: 0 } }
+fn line_of(rate: u64) -> Rated { Rated { rate, queue: 100_000_000, delay: 50_000_000, free_at: [0, 0], air: [std.VecDeque.new(), std.VecDeque.new()], dropped: 0, slow: 0, slow_for: 0 } }
 
 test "a stream at its limit sends whole packets, and says once for each limit that it waits" {
     provide { bquic.native.Native } {
@@ -120,5 +130,13 @@ test "a stream that nobody reads is not taken for a full line" {
         assert held
         p.run(500)?
         assert !p.ends[0].streams.held()
+    }
+}
+
+test "how fast a slow app reads is not taken for the line's rate" {
+    provide { bquic.native.Native } {
+        let t = TransportConfig { keep_alive_ms: 1_000, congestion_control: .Bbr, initial_max_stream_data_bidi_local: 1_250_000, initial_max_stream_data_bidi_remote: 1_250_000, max_stream_window: 0 }
+        let n = pour(t, Rated { slow: 2_000_000, slow_for: 15_000_000_000, ..line_of(11_000_000) }, 19)?
+        assert n.after > 18_000_000
     }
 }

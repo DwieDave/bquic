@@ -133,7 +133,7 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
         }
     } else if main && c.confirmed && !probing {
         if c.ways[w].net.packet_probe(now) is .Some(len) && c.ways[w].net.may_send(len, .Bulk, now) is .Now { return c.write_mtu_probe(w, len, mut out, now) }
-        if !c.streams.held() { c.ways[w].net.idle(now) }
+        if c.streams.held() { c.ways[w].net.held_back(now) } else { c.ways[w].net.idle(now) }
     }
 
     // First the frames of all levels, then the packets: only then is it known which one has to be padded.

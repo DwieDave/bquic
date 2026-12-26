@@ -117,6 +117,8 @@ pub struct ConnStats {
     pub bytes_recv: u64,
     pub pkt_lost: u64,
     pub bytes_lost: u64,
+    /// How many times BBR emptied the line to see the shortest round trip.
+    pub probe_rtts: u64,
 }
 
 /// What the peer said it takes.

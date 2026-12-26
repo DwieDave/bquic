@@ -711,6 +711,7 @@ pub fn Connection.stats(c: Connection) -> ConnStats {
     ConnStats {
         latest_rtt_ns: s.latest_rtt, min_rtt_ns: s.least_rtt, smoothed_rtt_ns: s.smoothed_rtt, rttvar_ns: s.rtt_variation, cwnd: s.window, bytes_in_flight: s.in_flight
         pkt_sent: c.pkt_sent, bytes_sent: c.bytes_sent, pkt_recv: c.pkt_recv, bytes_recv: c.bytes_recv, pkt_lost: s.lost_packets, bytes_lost: s.lost_bytes
+        probe_rtts: s.probe_rtts
     }
 }
 
