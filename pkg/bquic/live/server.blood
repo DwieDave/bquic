@@ -147,7 +147,8 @@ pub fn Server.flush_all(mut s: Server) needs { bquic.native.Native, std.sys.Cloc
 
 /// Whether anything came.
 priv fn Server.take_in(mut s: Server) -> bool needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
-    for round in 0..ROUNDS {
+    let taken: u64 = 0
+    while taken < MOST_IN {
         // Out of the server while its packets change that.
         let got = std.mem.replace(mut s.port.got, bquic.Burst.new())
         let r = try got.receive(s.port.fd)
@@ -155,10 +156,11 @@ priv fn Server.take_in(mut s: Server) -> bool needs { bquic.native.Native, std.s
             let now = std.sys.Clock.now()
             for i in 0..got.len() { if got.addr(i) is .Some(from) { s.take_packet(got.packet(i), got.ecn(i), got.local(i, s.port.here), from, now) } }
         }
-        let (n, full) = (got.len(), got.is_full())
+        let full = got.is_full()
+        taken += got.len()
         s.port.got = move got
         r?
-        if !full { return round > 0 || n > 0 }
+        if !full { return taken > 0 }
     }
     true
 }

@@ -56,10 +56,13 @@ test "a burst arrives as it was sent" {
         for _ in 0..BURST + 1 { send_one(from, "x", place(from)?, place(to)?) }
         // Even on one machine a packet may come a moment after it was sent.
         std.sys.Clock.sleep(std.time.millis(20))
-        many.receive(to)?
-        assert many.is_full()
-        many.receive(to)?
-        assert many.len() == 1 && !many.is_full()
+        let seen: u64 = 0
+        loop {
+            many.receive(to)?
+            seen += many.len()
+            if !many.is_full() { break }
+        }
+        assert seen == BURST + 1 && many.len() < seen
         // macOS lets a socket send no more than 9,216 bytes otherwise.
         tune(from)
         packets(sizes, place(to)?).send(from, 0, 7)
@@ -111,7 +114,7 @@ priv fn receive_each(mut b: Burst, fd: std.os.Fd) needs { bquic.native.Native } 
     let got = std.ffi.CSize.from_u64(0)
     let (stride, room) = (std.ffi.CSize.from_u64(SLOT), std.ffi.CSize.from_u64(BURST))
     let rc = bquic.native.Native.udp_recv_each(fd.borrow().raw_fd(), mut b.bytes.slice_mut(0, BURST * SLOT), stride, mut b.sizes.slice_mut(0, BURST), mut b.addrs.slice_mut(0, BURST), room, mut got)
-    if rc != 0 { fail Error.IoError { detail: "recv failed" } }
+    if rc < 0 { fail Error.IoError { detail: "recv failed" } }
     b.len = got.to_u64()
     for i in 0..b.len { b.starts[i] = i * SLOT }
 }
@@ -304,5 +307,45 @@ test "more packets than one piece can hold arrive in their order" {
         out.send(from, 0, 64)
         let all = arrivals(to, 64) { mut b => (try b.receive(to)).is_ok() }?
         assert [c.first.to_u64() for c in all] == [i for i in 0..64u64] && all[62].len == 1_200 && all[63].len == 7
+    }
+}
+
+/// The last is one byte shorter.
+priv fn send_64(fd: std.os.Fd, size: u64, ecn: u8, to: std.sys.SocketAddr) needs { bquic.native.Native } {
+    let sizes = [size; 64]
+    sizes[63] = size - 1
+    let out = packets(sizes, to)
+    for i in 0..64u64 { out.addrs[i].ecn = ecn }
+    out.send(fd, 0, 64)
+}
+
+test "what comes in pieces is cut into the packets that were sent" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (one, other, to) = (udp()?, udp()?, udp()?)
+        defer close(move one)
+        defer close(move other)
+        defer close(move to)
+        tune(one)
+        tune(other)
+        tune(to)
+        send_64(one, 1_200, 2, place(to)?)
+        send_64(other, 300, 0, place(to)?)
+        // Even on one machine a packet may come a moment after it was sent.
+        std.sys.Clock.sleep(std.time.millis(20))
+        let (b, seen): (Burst, u64) = (Burst.new(), 0)
+        loop {
+            b.receive(to)?
+            // On Linux in one go, which 64 places for a packet each could not.
+            assert !std.os.linux() || b.len() == 128
+            for i in 0..b.len() {
+                let (size, from, ecn): (u64, std.sys.SocketAddr, bquic.recovery.Ecn) = if seen < 64 { (1_200, place(one)?, .Ect0) } else { (300, place(other)?, .NotEct) }
+                let last: u64 = if seen % 64 == 63 { 1 } else { 0 }
+                assert b.packet(i).len() == size - last && b.packet(i)[0].to_u64() == seen % 64 && b.packet(i)[size - last - 1].to_u64() == seen % 64
+                assert b.addr(i) == .Some(from) && b.ecn(i) == ecn && b.local(i, std.sys.SocketAddr.unspecified(place(to)?.port())) == place(to)?
+                seen += 1
+            }
+            if !b.is_full() { break }
+        }
+        assert seen == 128
     }
 }

@@ -25,11 +25,16 @@ priv fn send_all(fd: std.os.Fd, port: u16, sizes: [u32]) -> Vec<u64> needs { bqu
 /// The first byte of each packet that comes within a moment, and how long it is.
 priv fn take_all(fd: std.os.Fd) -> Vec<(u8, u32)> needs { bquic.native.Native, std.sys.Clock } {
     let (all, until): (Vec<(u8, u32)>, u64) = ([], std.sys.Clock.now() + 100_000_000)
-    let (bytes, sizes, addrs, locals): (Vec<u8>, Vec<u32>, Vec<bquic.native.Addr>, Vec<bquic.native.Addr>) = (Vec.filled(64 * 2_048, 0), Vec.filled(64, 0), Vec.filled(64, NONE), Vec.filled(64, NONE))
+    let (room, most) = (4 * 65_536u64, 4 * 128u64)
+    let (bytes, sizes, starts): (Vec<u8>, Vec<u32>, Vec<u64>) = (Vec.filled(room, 0), Vec.filled(most, 0), Vec.filled(most, 0))
+    let (addrs, locals): (Vec<bquic.native.Addr>, Vec<bquic.native.Addr>) = (Vec.filled(most, NONE), Vec.filled(most, NONE))
     while std.sys.Clock.now() < until {
         let got = std.ffi.CSize.from_u64(0)
-        let _ = bquic.native.Native.udp_recv_batch(fd.borrow().raw_fd(), mut bytes.items.slice_mut(0, 64 * 2_048), std.ffi.CSize.from_u64(2_048), mut sizes.items.slice_mut(0, 64), mut addrs.items.slice_mut(0, 64), mut locals.items.slice_mut(0, 64), std.ffi.CSize.from_u64(64), mut got)
-        for i in 0..got.to_u64() { all.push((bytes[i * 2_048], sizes[i])) }
+        let _ = bquic.native.Native.udp_recv_batch(
+            fd.borrow().raw_fd(), mut bytes.items.slice_mut(0, room), std.ffi.CSize.from_u64(room), std.ffi.CSize.from_u64(2_048), mut sizes.items.slice_mut(0, most),
+            mut starts.items.slice_mut(0, most), mut addrs.items.slice_mut(0, most), mut locals.items.slice_mut(0, most), std.ffi.CSize.from_u64(most), mut got,
+        )
+        for i in 0..got.to_u64() { all.push((bytes[starts[i]], sizes[i])) }
     }
     all
 }

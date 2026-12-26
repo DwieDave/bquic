@@ -52,11 +52,14 @@ pub shareable extern service Native {
     pub fn peer_of_fd(fd: i32, mut out: Addr) -> i32 = "bquic_peer_of_fd"
     /// `local`: from which of our addresses. Family 0: the system chooses.
     pub fn udp_send_batch(fd: i32, mut remote: Addr, mut local: Addr, @ptr buf: [u8], @ptr lens: [u32], count: std.ffi.CSize, mut sent: std.ffi.CSize) -> i32 = "bquic_udp_send_batch"
+    /// Packet i has `lens[i]` bytes at `starts[i]` in `buf`. 1: all the room was used, so there may be more.
     pub fn udp_recv_batch(
         fd: i32,
         @ptr mut buf: [u8],
+        buf_len: std.ffi.CSize,
         stride: std.ffi.CSize,
         @ptr mut lens: [u32],
+        @ptr mut starts: [u64],
         @ptr mut addrs: [Addr],
         @ptr mut locals: [Addr],
         most: std.ffi.CSize,
