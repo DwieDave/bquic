@@ -147,6 +147,8 @@ pub enum Event {
     StreamWritable { id: bquic.wire.StreamId },
     StreamReset { id: bquic.wire.StreamId, error_code: u64 },
     StreamStopSending { id: bquic.wire.StreamId, error_code: u64 },
+    /// The peer has acknowledged all that we wrote, and its end. Its app may not have read it yet. Never for a stream that was reset.
+    StreamDelivered { id: bquic.wire.StreamId },
     /// Both sides are finished. What was received can still be read.
     StreamClosed { id: bquic.wire.StreamId, error_code: u64 },
     DatagramReceived,

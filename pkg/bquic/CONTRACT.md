@@ -40,7 +40,7 @@ To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and
 | `encode_varint`, `decode_varint` | there | `bquic.wire.put_varint`, `take_varint` | They append and move on. `put_varint` asks for a number below 2^62 by `requires` |
 | `TransportConfig.address_discovery` | one switch: a client asks, a server tells | `take_observed` and `send_observed` | iroh's peers do either in both roles |
 | `Connection.report` | the server's application tells the client | none: `send_observed` tells by itself, also after a move | One call less to forget |
-| `Event` | 10 kinds | also `PathOpened`, `PathClosed`, `PathStatus`, `AddressAdded`, `AddressRemoved`, `ObservedAddress` | New abilities. A `match` needs an arm for them |
+| `Event` | 10 kinds | also `StreamDelivered`, `PathOpened`, `PathClosed`, `PathStatus`, `AddressAdded`, `AddressRemoved`, `ObservedAddress` | New abilities. A `match` needs an arm for them |
 | `Connection.write_packets_batch`, `PacketBatch` | there | none: `write_burst` | `write_burst` does the same, and marks for ECN |
 | `Connection.max_datagram_size` | the longest frame | the longest message: what `send_datagram` takes | The frame's head differs in length, and the caller has only the message |
 | `Connection.read_packet` when the connection is over | fails with `.Closed` | does nothing | A late packet is no error. `close_info` tells the reason |

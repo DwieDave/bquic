@@ -227,3 +227,23 @@ test "a server that allows less than its ticket said is found out, in datagrams 
     assert old.covers(old) && Limits { datagram: 11, ..old }.covers(old)
     assert !Limits { datagram: 9, ..old }.covers(old) && !Limits { data: 9, ..old }.covers(old) && !Limits { streams_uni: 9, ..old }.covers(old)
 }
+
+test "whoever has written all of a stream hears once that the peer has it, also while the other side goes on" {
+    for lose in [0u64, 60] {
+        let (a, b) = pair()
+        let (dice, block, told) = (Dice { state: 5 }, std.bytes.Bytes.zeroed(5_000), Vec.new<Event>())
+        let (id, other) = (a.open(false, 0)?, a.open(false, 0)?)
+        assert a.write(id, block.view_of(), false)? == 5_000 && a.write(other, block.view_of(), true)? == 5_000
+        // One that is reset has not been delivered, whatever arrived of it.
+        a.reset(other, 9)?
+        let _ = carry(mut a, mut b, mut dice, lose, 0)?
+        while a.events.pop_front() is .Some(e) { told.push(e) }
+        assert !told.contains(.StreamDelivered { id })
+        assert a.write(id, b"", true)? == 0
+        let _ = carry(mut a, mut b, mut dice, lose, 0)?
+        while a.events.pop_front() is .Some(e) { told.push(e) }
+        assert [e for e in told if e is .StreamDelivered { .. } | .StreamClosed { .. }] == [.StreamDelivered { id }]
+        let got = std.bytes.Bytes.new()
+        assert b.read(id, mut got, 10_000, 0, 0)?.fin && got.len() == 5_000
+    }
+}

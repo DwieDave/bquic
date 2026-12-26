@@ -321,7 +321,11 @@ fn Streams.on_acked(mut s: Streams, item: Item) {
     }
     let .Some(i) = s.by_id.lookup(raw) else { return }
     match item {
-        .Stream { at, len, fin, .. } => s.slots[i].out.on_acked(at, len, fin),
+        .Stream { at, len, fin, .. } => {
+            let before = s.slots[i].out.is_done()
+            s.slots[i].out.on_acked(at, len, fin)
+            if !before && s.slots[i].out.is_done() && s.slots[i].out.reset == .None { s.events.push_back(.StreamDelivered { id: s.slots[i].id }) }
+        },
         _ => s.slots[i].reset_acked = true,
     }
     if s.slots[i].stalled && s.slots[i].out.held() < s.room {
