@@ -87,9 +87,11 @@ jobs:
           diff -r 1 2
           cat 1/built-with.txt
           echo "commit $GITHUB_SHA, run $GITHUB_RUN_ID" | tee 1/commit.txt
-          # Those for x86-64 are in the repository and have to be these. For arm64 there are none: it uses the new ones.
-          there=$GITHUB_WORKSPACE/pkg/bquic/native/linux
-          if [ "$(uname -m)" = x86_64 ]; then diff -r 1/linux "$there"; else rm -rf "$there"; cp -R 1/linux "$there"; fi
+          # Laid over those in the repository they have to change nothing. The other processor's stay as they are.
+          cd "$GITHUB_WORKSPACE"
+          cp -R "$RUNNER_TEMP/1/linux/." pkg/bquic/native/linux
+          git add -N pkg/bquic/native
+          git diff --exit-code --stat -- pkg/bquic/native
 
       - name: Build OpenSSL twice and compare
         if: runner.os == 'macOS'
@@ -116,7 +118,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         # Only from main: a pull request or another branch may have changed what is built.
-        if: matrix.system != 'linux-arm64' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main'
         with:
           name: native-${{ matrix.system }}
           path: |

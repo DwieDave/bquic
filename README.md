@@ -26,8 +26,6 @@ hello from blood
 
 A `Connection` has no socket and no clock: you move the packets. `bquic.live` (`pkg/bquic/live`, caps `[.Clock, .Net]`) has a `Client` and a `Server` that do it for you.
 
-**On Linux on arm64 a program with these lines does not link yet:** the OpenSSL that comes along for Linux is for x86-64. [What to do there](docs/building.md#the-c-libraries).
-
 ## What is there
 
 | There | Not there |

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the C libraries bquic links, static, from OpenSSL's pinned source into ./macos or ./linux.
-# Those for macOS on Apple silicon and for Linux on x86-64 are in the repository. On Linux arm64 run it once after cloning:
-# it takes the place of the other one. It does nothing when the folder is already what this file describes.
+# What it builds is in the repository. ./linux holds the libraries for x86-64 and for arm64 side by side; a run replaces
+# those of the processor it runs on. It does nothing when they are already what this file describes.
 # OpenSSL is built with openssl.patch, see README.md.
 # Needs a C compiler, make, patch, perl, curl and tar: on macOS that is Xcode's command line tools.
 set -eu
@@ -13,9 +13,16 @@ OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 # Before 3.3.1 SSL_free_buffers could free what was still in use (CVE-2024-4741).
 [ "$(printf '%s\n' 3.3.1 "$OPENSSL" | sort -V | head -1)" = 3.3.1 ] || { echo "OpenSSL $OPENSSL is older than 3.3.1" >&2; exit 1; }
 
-case $(uname -s) in Darwin) os=macos ;; Linux) os=linux ;; *) echo "only for macOS and Linux" >&2; exit 1 ;; esac
-want="$(uname -m) $(cat native.sh openssl.patch | cksum)"
-[ "$(cat "$os/built" 2>/dev/null)" = "$want" ] && exit 0
+# Blood's manifest tells macOS from Linux but not one processor from another, so on Linux the names do, see tls.c.
+case "$(uname -s) $(uname -m)" in
+    Darwin*) os=macos cpu= ;;
+    "Linux x86_64") os=linux cpu=-x86_64 ;;
+    "Linux aarch64") os=linux cpu=-arm64 ;;
+    *) echo "only for macOS and for Linux on x86-64 and arm64" >&2; exit 1 ;;
+esac
+recipe=$(cat native.sh openssl.patch | cksum)
+want="$(uname -m) $recipe"
+[ "$(cat "$os/built$cpu" 2>/dev/null)" = "$want" ] && exit 0
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/bquic-native.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -51,10 +58,17 @@ quietly ./Configure --prefix=/nonexistent --libdir=lib --openssldir=/etc/ssl no-
 quietly make -j"$jobs" build_libs
 quietly make install_dev DESTDIR="$work/dest"
 mv "$work/dest/nonexistent" "$work/out"
+# The one line in which the headers for Linux's two processors differ. RC4 is not built, so nothing reads it.
+[ "$os" = macos ] || sed -i 's/define RC4_INT unsigned char/define RC4_INT unsigned int/' "$work/out/include/openssl/configuration.h"
 
 cd "$here"
-rm -rf "$os"
+# There is one set of headers. Libraries for the other processor that this same file built have to go with it, too.
+for note in "$os"/built-*; do
+    [ -f "$note" ] && [ "$(cut -d' ' -f2- "$note")" = "$recipe" ] || continue
+    diff -r "$os/include" "$work/out/include" >&2 || { echo "the headers for the two processors differ" >&2; exit 1; }
+done
+rm -rf "$os/built$cpu" "$os/include"
 mkdir -p "$os/lib"
 cp -R "$work/out/include" "$os/include"
-cp "$work/out/lib/libssl.a" "$work/out/lib/libcrypto.a" "$os/lib/"
-echo "$want" > "$os/built"
+for l in ssl crypto; do cp "$work/out/lib/lib$l.a" "$os/lib/lib$l$cpu.a"; done
+echo "$want" > "$os/built$cpu"

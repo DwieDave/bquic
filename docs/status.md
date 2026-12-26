@@ -28,7 +28,6 @@ On a busy Mac, over UDP on loopback through `line.c`, a stream with BBR was 2.5 
 
 ## Not verified
 
-- **Programs on Linux on arm64 that depend on bquic:** they do not link yet, see [building](building.md#the-c-libraries). The tests there ran in a clone, with OpenSSL built first.
 - **Speed:** measured on one Mac only: from memory to memory, one stream without sockets, against biroh's binding of ngtcp2 (`tools/interop/run.sh … speed`), and over UDP on loopback through `line.c`, against iroh 1.7.0 and that binding. Beside iroh 1.7.0, both with their default, CUBIC, on seven simulated lines and on a busy Mac: of 21 rows, which are the stream, the median and the slowest key press on each line, bquic was ahead in 10, level in 11 and behind in none. Each row is 18 to 30 pairs run at the same moment. Ahead or behind takes a clear sign over the pairs and a median difference of at least 0.5 %; that least difference was added after the first rows, when a stream had been behind by 0.00 %. A quiet Mac is still to be measured. Nothing was measured over a real network. The numbers in the tests come from a simulation.
 - **Certificates of the system:** when no roots are given, the system's are taken. That they refuse a certificate of ours is tested, that they take a real server's is not.
 - **Real networks:** every packet so far stayed on one machine. No real router and no real relay was in between.
