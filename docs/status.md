@@ -24,7 +24,7 @@ BBR differs from its draft in seven places. Six are marked "Not in the draft" in
 
 BBR does not share a line evenly with CUBIC. In our simulation it takes most of it where the queue is short, and about half where the queue is deep. When a path becomes longer, BBR notices it after up to ten seconds, as in the draft, and is slow until then.
 
-On one busy Mac, over UDP on loopback through `line.c`, a stream with BBR was slower than one of iroh 1.7.0 with its own default on six of seven lines, and a key pressed beside it came back sooner on all seven. CUBIC is what a connection uses unless told otherwise.
+On a busy Mac, over UDP on loopback through `line.c`, a stream with BBR was 2.5 to 6.5 % slower than one of iroh 1.7.0 with its own default on six of seven lines. On the seventh, whose queue holds only 20 packets, it was faster. A key pressed beside the stream came back sooner on all seven, by up to 81 % in the median where the queue is long. CUBIC is what a connection uses unless told otherwise.
 
 ## Not verified
 
