@@ -282,6 +282,7 @@ priv fn Connection.frame(c: Connection, item: Item) -> Option<bquic.wire.Frame> 
             .None
         },
         .Abandon { path, code } => .Some(.PathAbandon { path, code }),
+        .AckFrequency { seq, delay } => if c.config.ack_frequency is .Some(a) { .Some(.AckFrequency { seq, most: a.threshold, delay: delay / 1_000, reorder: a.reorder }) } else { .None },
         .RetireId { path, seq } => {
             let .Some(w) = c.at_path(path) else { return .None }
             if c.ways[w].stage == .Left { .None } else { .Some(.RetireConnectionId { path: if c.multi { .Some(path) } else { .None }, seq }) }
@@ -337,6 +338,11 @@ priv fn Connection.gather_app(mut c: Connection, w: u64, main: bool, room: u64, 
         return .None
     }
     let acked = c.scraps[APP].len()
+    // What a timeout sends is not to wait for its answer.
+    if probe && c.takes_wishes() && acked < room {
+        bquic.wire.put_frame(mut c.scraps[APP], .ImmediateAck)
+        c.notes[APP].push(.Ping)
+    }
     if c.ways[w].answer is .Some(data) && put_within(mut c.scraps[APP], .PathResponse { data }, room) {
         c.ways[w].answer = .None
         c.wide = true
@@ -544,6 +550,7 @@ priv fn Connection.write_mtu_probe(mut c: Connection, w: u64, len: u64, mut out:
     let n = bquic.wire.pn_len(pn, c.ways[w].nums.acked)
     c.scraps[APP].clear()
     c.scraps[APP].push_byte(1)
+    if c.takes_wishes() { bquic.wire.put_frame(mut c.scraps[APP], .ImmediateAck) }
     c.scraps[APP].resize(len - (1 + c.ways[w].theirs[0].cid.len() + n + bquic.wire.TAG_LEN), 0)
     bquic.wire.put_short_header(mut out, c.ways[w].theirs[0].cid, pn, n, c.phase, c.ways[w].spin)
     if c.app.write is .Some(k) { k.seal(c.ways[w].id, pn, n, start, c.scraps[APP].view_of(), b"", b"", mut out) }

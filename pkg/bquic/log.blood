@@ -32,6 +32,8 @@ enum Item {
     ReachOut { round: u64, seq: u64 },
     /// Where we see the peer on this path.
     Observed { path: u32 },
+    /// Number `seq` of what we asked of the peer's ACKs: none is to wait longer than `delay`.
+    AckFrequency { seq: u64, delay: u64 },
 }
 
 @derive(Copy, Eq)

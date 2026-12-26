@@ -313,6 +313,14 @@ priv fn Json.frame(mut o: Json, plain: [u8], f: bquic.wire.Frame, exponent: u64,
             o.reason(plain[at..at + len])
         },
         .HandshakeDone => o.word("frame_type", "handshake_done"),
+        .ImmediateAck => o.word("frame_type", "immediate_ack"),
+        .AckFrequency { seq, most, delay, reorder } => {
+            o.word("frame_type", "ack_frequency")
+            o.num("sequence_number", seq)
+            o.num("ack_eliciting_threshold", most)
+            o.num("requested_max_ack_delay", delay)
+            o.num("reordering_threshold", reorder)
+        },
         .Datagram { len, .. } => {
             o.word("frame_type", "datagram")
             o.raw("payload_length", len)

@@ -95,6 +95,8 @@ pub struct TransportConfig {
     /// With it `Resets` can end this connection at the peer after we have forgotten it. Whoever knows the
     /// key can end it too, so it is a secret, and one that stays the same over restarts. None: no reset is possible.
     pub reset_key: Option<[u8; 32]> = .None,
+    /// How often the peer is asked to acknowledge, if it takes such wishes. None: as it likes. We always take them.
+    pub ack_frequency: Option<AckFrequency> = .None,
     /// Keeps a log of the connection, for `Connection.take_qlog`. None: no log.
     pub qlog: Option<Qlog> = .None,
 }

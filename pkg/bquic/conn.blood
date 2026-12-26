@@ -271,6 +271,7 @@ pub linear struct Connection {
     bytes_gone: u64,
 
     trace: Trace,
+    rhythm: Rhythm,
 
     // Buffers that are used again and again.
     /// What is in `scraps` has to go in a datagram of 1,200 bytes.
@@ -334,6 +335,7 @@ priv fn params_of(c: TransportConfig, scid: bquic.wire.ConnectionId) -> bquic.wi
         initial_max_streams_uni: c.initial_max_streams_uni
         max_udp_payload_size: std.num.min(c.max_udp_payload_size, SLOT)
         max_ack_delay: ACK_DELAY
+        min_ack_delay: .Some(LEAST_ACK_DELAY)
         disable_active_migration: !c.allow_migration
         active_connection_id_limit: CIDS
         max_datagram_frame_size: if c.enable_datagrams { c.max_datagram_frame_size } else { 0 }
@@ -373,7 +375,7 @@ priv fn begin(
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false, datagrams_out_cost: 0, datagrams_in_cost: 0, datagrams_full: false
         heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
         spins: config.allow_spin && random16()[0] & 7 != 0, udp_recv: 0, udp_bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, pkt_gone: 0, bytes_gone: 0
-        trace: Trace.begun(config, role, params_of(config, me.cid), dcid, first_dcid, local, remote, now)
+        trace: Trace.begun(config, role, params_of(config, me.cid), dcid, first_dcid, local, remote, now), rhythm: Rhythm {}
         wide: false, plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), scraps: move scraps, notes: move notes
         news: bquic.recovery.News {}, items: [], nums: [], ranges: []
     }
@@ -622,6 +624,7 @@ priv fn Connection.complete(mut c: Connection, now: u64) needs { bquic.native.Na
     if c.role is .Client { c.end_early(now)? } else if c.zero.read is .Some(_) { c.zero_until = now + c.three_pto() }
     c.streams.events.push_back(.HandshakeCompleted)
     c.give_ids(0)
+    c.ask_for_acks()
     c.ways[0].tell = c.tells()
     if c.multi { for id in 1..c.paths_ours + 1 { c.add_way(id, now) } }
     if c.role is .Server {

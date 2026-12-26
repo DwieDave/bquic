@@ -111,6 +111,7 @@ priv fn Connection.has_other(c: Connection, w: u64) -> bool {
 fn Connection.add_way(mut c: Connection, id: u32, now: u64) needs { bquic.native.Native } {
     let (local, remote) = (c.ways[0].local, c.ways[0].remote)
     c.ways.push(blank_way(id, .Spare, new_net(c.role, c.config, now), local, remote, now))
+    c.heed(c.ways.len() - 1, now)
     c.give_ids(c.ways.len() - 1)
 }
 
@@ -151,7 +152,7 @@ fn Connection.open_way(mut c: Connection, w: u64, local: std.sys.SocketAddr, rem
     let net = new_net(c.role, c.config, now)
     net.confirmed()
     net.peer_validated()
-    net.peer_ack_delay(c.peer.max_ack_delay * MS)
+    net.peer_ack_delay(c.peer_delay())
     net.peer_max_payload(c.peer.max_udp_payload_size)
     net.idle_timeout(c.silence())
     c.ways[w].net = move net

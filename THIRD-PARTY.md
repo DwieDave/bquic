@@ -23,6 +23,7 @@ The source is written from the RFCs and drafts of the IETF, except what the tabl
 | The names and the order of the frame counters in `FrameStats` | noq-proto 1.7.0, `FrameStats`, MIT or Apache-2.0, so that whoever knows them there finds them here |
 | In a qlog, the names of frames and parameters that the drafts do not know (`pkg/bquic/qlog.blood`) | iroh 1.7.0 and noq-proto 1.7.0, MIT or Apache-2.0, so that one viewer reads both logs |
 | 2 seconds as the longest wait between two timeouts, 1 where a silence of 25 seconds or less ends the connection, one and a half round trips on a slow line; 65,536 callers, 10 MiB for each and 100 MiB for all; 15 seconds and two weeks for tokens, two of them for each client; 60 seconds as the most that three timeouts count for | noq-proto 1.7.0, MIT or Apache-2.0; numbers only |
+| What a peer is asked to do about its ACKs unless the application says otherwise (one after the second packet, and for a gap of two), 25 ms as the longest delay asked for on a short round trip, and that a fifth of difference is worth asking again | noq-proto 1.7.0, MIT or Apache-2.0; numbers only |
 | An ACK after ten packets | what biroh sets on ngtcp2 |
 | An ACK after an eighth of the round trip at the latest | ngtcp2 1.27.0, as measured from outside |
 

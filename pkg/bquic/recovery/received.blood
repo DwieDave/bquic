@@ -35,16 +35,53 @@ pub struct Received {
     priv owed_at: u64
     priv largest_at: u64
     priv marks: Counts
+    priv wish: Option<Wish>
+    /// The newest number that an ACK of ours named.
+    priv told: Option<u64>
+    /// Whether the last packet had the mark of a full queue.
+    priv was_marked: bool
 }
+
+/// What the peer wants of our ACKs (draft-ietf-quic-ack-frequency): one after more than `most` packets, and one when a gap is
+/// `reorder` wide, 0 for never.
+@derive(Copy)
+struct Wish { most: u64, reorder: u64 }
 
 /// `max_ack_delay`: how long an ACK may wait, 0 for Initial and Handshake.
 pub fn Received.new(max_ack_delay: u64) -> Received {
-    Received { ranges: [], floor: 0, most_delay: max_ack_delay, max_delay: max_ack_delay, waiting: 0, owed_at: NEVER, largest_at: 0, marks: Counts {} }
+    Received { ranges: [], floor: 0, most_delay: max_ack_delay, max_delay: max_ack_delay, waiting: 0, owed_at: NEVER, largest_at: 0, marks: Counts {}, wish: .None, told: .None, was_marked: false }
 }
 
 /// The path's round trip, whenever it was measured: an ACK then waits for an eighth of it at most, so that a sender whose
-/// window is small does not run dry.
-pub fn Received.round_trip(mut r: Received, smoothed: u64) { r.max_delay = std.num.min(r.most_delay, smoothed / ACK_PART) }
+/// window is small does not run dry. A peer that has said what it wants knows that itself.
+pub fn Received.round_trip(mut r: Received, smoothed: u64) { if r.wish is .None { r.max_delay = std.num.min(r.most_delay, smoothed / ACK_PART) } }
+
+/// The peer wants an ACK after more than `most` packets, after `delay`, and when a gap is `reorder` wide.
+pub fn Received.heed(mut r: Received, most: u64, delay: u64, reorder: u64, now: u64) {
+    r.wish = .Some(Wish { most, reorder })
+    r.most_delay = delay
+    r.max_delay = delay
+    if r.owed_at != NEVER { r.owed_at = std.num.min(r.owed_at, std.u64.saturating_add(now, delay)) }
+}
+
+/// The peer wants an ACK now.
+pub fn Received.hurry(mut r: Received, now: u64) { r.owed_at = now }
+
+/// Whether `pn`, the newest if `newest`, makes a gap that the peer wants to hear of, or closes one that it has given up.
+priv fn Received.tells_of_gap(r: Received, pn: u64, newest: bool, reorder: u64) -> bool {
+    if reorder == 0 { return false }
+    // What is missing below this the peer has given up.
+    let open: u64 = if r.told is .Some(t) && t >= reorder { std.u64.saturating_add(t - reorder, 1) } else { 0 }
+    if !newest && pn < open { return true }
+    // The smallest missing one that it does not know to be lost. Newest first, so the last that fits is the smallest.
+    let first: Option<u64> = .None
+    for i in 1..r.ranges.len() {
+        let least = std.num.max(r.ranges[i].last + 1, open)
+        if least >= r.ranges[i - 1].first { break }
+        first = .Some(least)
+    }
+    first is .Some(f) && r.ranges[0].last - f >= reorder
+}
 
 /// Notes a packet that was decrypted. False: it was here before, or is too old to tell; it must not be used.
 pub fn Received.on_packet(mut r: Received, pn: u64, eliciting: bool, ecn: Ecn, now: u64) -> bool {
@@ -61,12 +98,17 @@ pub fn Received.on_packet(mut r: Received, pn: u64, eliciting: bool, ecn: Ecn, n
     if eliciting {
         r.waiting += 1
         // A gap, a late one or a mark is news for the sender's loss detection (RFC 9000, section 13.2.1).
-        r.owed_at = if r.waiting >= ACK_EVERY || !in_order || ecn is .Ce {
+        let soon = match r.wish {
+            .None => r.waiting >= ACK_EVERY || !in_order || ecn is .Ce,
+            .Some(w) => r.waiting > w.most || (ecn is .Ce && !r.was_marked) || r.tells_of_gap(pn, r.largest() == .Some(pn), w.reorder),
+        }
+        r.owed_at = if soon {
             now
         } else {
             std.num.min(r.owed_at, std.u64.saturating_add(now, r.max_delay))
         }
     }
+    r.was_marked = ecn is .Ce
     true
 }
 
@@ -120,6 +162,7 @@ pub fn Received.on_ack_sent(mut r: Received, now: u64) {
     let _ = now
     r.waiting = 0
     r.owed_at = NEVER
+    r.told = r.largest()
 }
 
 /// The peer has an ACK of ours that named everything up to `up_to`: later ones need not say it again.
