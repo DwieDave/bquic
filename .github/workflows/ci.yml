@@ -129,6 +129,28 @@ jobs:
             ${{ runner.temp }}/1/commit.txt
           if-no-files-found: error
 
+      # The tests run inside this repository. This program lies elsewhere and fetches bquic by the lines of the README, but from
+      # here and at this commit.
+      - name: A program that depends on bquic
+        if: ${{ !cancelled() }}
+        env:
+          BLOOD_PKG_ALLOW_LOCAL: 1
+        run: |
+          git tag this-run
+          mkdir "$RUNNER_TEMP/hello"
+          cp examples/hello/main.blood "$RUNNER_TEMP/hello"
+          {
+            echo 'Package { name: "hello", entry: "hello.main"'
+            sed -n '/^deps: \[/,/^\]/p' README.md |
+              sed "s|https://[^\"]*|file://$PWD|; s|tag: \"[^\"]*\"|tag: \"this-run\"|"
+            echo '}'
+          } > "$RUNNER_TEMP/hello/package.blood"
+          cd "$RUNNER_TEMP/hello"
+          cat package.blood
+          blood pkg lock
+          # It ends with an error unless the server read what the client sent.
+          blood run
+
       # The finished test program, as long as nothing it is made from changes. A pull request can read this cache of main's
       # but not write it: what it saves is only for itself.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
