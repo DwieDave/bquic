@@ -90,6 +90,8 @@ pub struct Stats {
     /// How many times BBR emptied the line to see the shortest round trip.
     pub probe_rtts: u64
     pub packet_size: u64
+    /// Probe timeouts in a row, up to now.
+    pub timeouts: u64
 }
 
 /// After this many round-trip timeouts in a row nothing longer than every path carries is sent.
@@ -608,6 +610,12 @@ pub fn Path.moved(mut p: Path, now: u64) {
     p.marking = .Failed
 }
 
+/// Whether a packet given up now was so for the time it took, and not only for later ones that arrived.
+pub fn Path.was_late(p: Path, space: Space, pn: u64) -> bool {
+    let i = space.index()
+    p.spaces[i].largest_acked == NEVER || p.spaces[i].largest_acked < pn + PACKET_THRESHOLD
+}
+
 /// Three probe timeouts in a row went by, and since then nothing that we sent here was acknowledged.
 pub fn Path.is_silent(p: Path) -> bool { p.ptos >= PTOS_TO_SHRINK }
 
@@ -649,5 +657,6 @@ pub fn Path.stats(p: Path) -> Stats {
         congestion_events: p.events
         probe_rtts: p.bbr.probe_rtts
         packet_size: p.mtu.size
+        timeouts: p.ptos
     }
 }
