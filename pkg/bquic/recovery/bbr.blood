@@ -476,7 +476,8 @@ priv fn Bbr.update_least_rtt(mut b: Bbr, a: Ack) {
     }
     if a.has && (a.rtt < b.least_rtt || b.least_expired) {
         b.least_rtt = a.rtt
-        // Lower than before, but not as low as it was once: then a queue still stands, and the next look at the line stays due.
+        // Not in the draft: lower than before, but not as low as it was once, so a queue still stands. The next look at the line stays
+        // due then.
         if b.least_expired || b.empty { b.least_at = a.now }
     } else if b.empty_rounds >= EMPTY_ROUNDS {
         // Not in the draft: ProbeRTT would empty the line, for a fifth of a second and more, to learn what every packet says.

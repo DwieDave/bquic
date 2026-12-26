@@ -375,11 +375,12 @@ test "a CUBIC that comes to a line with a BBR on it is not starved" {
 }
 
 test "a CUBIC that comes late to a line with a BBR on it is not starved" {
-    // In each of these a ProbeRTT of the BBR met the CUBIC's full queue and took that for the shortest round trip. The draft's rule
-    // left the CUBIC 1.5 to 3 of 100 Mbit/s at the first four, and leaving ProbeRTT out by that wrong value 1.8 at the last.
-    for start in [8_558u64, 9_527, 38_364, 39_078, 181_530, 39_614] {
+    // Where a rule of ours or the draft's left the CUBIC little of 100 Mbit/s: 1 at the first two, with a rule that took its queue
+    // for a longer path; 2 to 3 at the next three, with the draft's; 30 at the last two, without the one or the other half of
+    // what `shortest` does.
+    for start in [5_480u64, 7_454, 8_112, 38_856, 201_360, 4_493, 8_535] {
         let one = share([.Bbr, .Cubic], 20 * MS, 12_500_000, 2_500_000, start * MS, start / 1_000 + 60)?
-        assert one[1] >= 25
+        assert one[1] >= 33
     }
 }
 
