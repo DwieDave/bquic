@@ -479,6 +479,17 @@ pub struct PathStats {
     pub packet_size: u64,
     /// How many times the window became smaller, or with BBR how many times it answered a loss.
     pub congestion_events: u64,
+    /// How many of those were taken back, since all that was given up arrived after all.
+    pub spurious_events: u64,
+    /// Packets that only try a length, and how many of them were lost. The lost ones are not in `pkt_lost`: they say nothing
+    /// about the line.
+    pub length_probes_sent: u64,
+    pub length_probes_lost: u64,
+    /// How many times long packets stopped arriving, so that shorter ones were sent.
+    pub black_holes: u64,
+    /// What the line delivers, in bytes a second, by BBR's measure. None with CUBIC, which measures no rate, and before BBR has
+    /// measured any.
+    pub delivery_rate: Option<u64>,
     pub probe_rtts: u64,
 }
 
@@ -493,6 +504,7 @@ pub fn Connection.path_stats(c: Connection, id: u32) -> Option<PathStats> {
         pkt_sent: c.ways[w].pkt_sent, bytes_sent: c.ways[w].bytes_sent, pkt_recv: c.ways[w].pkt_recv, bytes_recv: c.ways[w].bytes_recv, pkt_lost: s.lost_packets, bytes_lost: s.lost_bytes
         frames_sent: c.ways[w].frames_sent.clone(), frames_recv: c.ways[w].frames_recv.clone()
         packet_size: s.packet_size, congestion_events: s.congestion_events, probe_rtts: s.probe_rtts
+        spurious_events: s.spurious_events, length_probes_sent: s.length_probes, length_probes_lost: s.length_probes_lost, black_holes: s.black_holes, delivery_rate: s.delivery_rate
     })
 }
 

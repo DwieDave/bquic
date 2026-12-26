@@ -378,6 +378,7 @@ test "the first round trip and packet length are the application's to guess" {
             }
             let .Some(s) = p.ends[0].path_stats(0) else { assert false; return }
             assert out.len() == 100_000 && s.packet_size == size && s.pkt_sent > 70 && s.pkt_recv > 70 && s.bytes_recv > 100_000 && s.min_rtt_ns == 10_000_000
+            assert s.black_holes == (if size == 1_200 { 1 } else { 0 }) && s.length_probes_sent == 0 && s.delivery_rate == .None
             assert p.ends[0].path_stats(1) == .None
         }
         for bad in [TransportConfig { initial_packet_size: 1_199 }, TransportConfig { initial_packet_size: 1_453 }, TransportConfig { initial_rtt_ms: 0 }] {

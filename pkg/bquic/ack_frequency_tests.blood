@@ -118,6 +118,7 @@ test "what a timeout and the length search send is answered at once" {
         defer p.part()
         // The search is over.
         let searched = p.ends[0].stats().frames_sent.immediate_ack
+        assert p.ends[0].path_stats(0) is .Some(s) && s.length_probes_sent == searched && s.length_probes_lost <= searched
         assert searched > 0 && p.ends[1].stats().frames_recv.immediate_ack == searched
         let id = p.ends[0].open_uni_stream()?
         let _ = p.ends[0].stream_write(id, "a word", true)?

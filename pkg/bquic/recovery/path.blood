@@ -87,6 +87,15 @@ pub struct Stats {
     pub lost_bytes: u64
     /// Reductions of the window, or in BBR losses answered.
     pub congestion_events: u64
+    /// How many of them were taken back, since all that was given up came after all.
+    pub spurious_events: u64
+    /// Packets of the length search. Those that were lost are not in `lost_packets`.
+    pub length_probes: u64
+    pub length_probes_lost: u64
+    /// How many times long packets stopped arriving.
+    pub black_holes: u64
+    /// What the line delivers, in bytes a second, as BBR measures it. None with CUBIC.
+    pub delivery_rate: Option<u64>
     /// How many times BBR emptied the line to see the shortest round trip.
     pub probe_rtts: u64
     pub packet_size: u64
@@ -140,6 +149,10 @@ pub struct Path {
     priv recovery_from: u64 = 0
     priv episode: u64 = 0
     priv events: u64 = 0
+    priv taken_back: u64 = 0
+    priv length_probes: u64 = 0
+    priv length_probes_lost: u64 = 0
+    priv black_holes: u64 = 0
     priv bbr: Bbr
     priv cubic: Cubic
     priv orders: Orders
@@ -224,7 +237,10 @@ pub fn Path.on_sent(mut p: Path, space: Space, packet: Packet, now: u64) {
         p.pace_at = std.u64.saturating_add(std.num.max(p.pace_at, from), p.time_for(packet.bytes))
     }
     let marked = !(p.marking is .Failed)
-    if packet.mtu_probe { p.mtu.on_sent(packet.bytes, now) }
+    if packet.mtu_probe {
+        p.mtu.on_sent(packet.bytes, now)
+        p.length_probes += 1
+    }
     let i = space.index()
     if marked { p.spaces[i].marked += 1 }
     p.spaces[i].add(packet.pn, Slot {
@@ -338,6 +354,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
         if best_time > p.recovery_from { p.start_recovery(now) }
     } else if spurious && news.lost.is_empty() {
         p.recovering = false
+        p.taken_back += 1
         match p.config.congestion {
             .Bbr => p.bbr.on_spurious(a, mut p.orders),
             .Cubic => p.cubic.on_spurious(),
@@ -403,6 +420,7 @@ priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
         if s.mtu_probe {
             // Says something about its length and nothing about the path (RFC 9000, section 14.4).
             p.mtu.on_probe_lost(bytes, now)
+            p.length_probes_lost += 1
             continue
         }
         p.lost += bytes
@@ -435,8 +453,13 @@ priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
     if p.config.congestion is .Cubic { p.follow_cubic(p.mtu.size) }
     if long && p.mtu.size > LEAST_PACKET {
         p.mtu.suspect += 1
-        if p.mtu.suspect >= MTU_SUSPECTS { p.mtu.on_black_hole(now) }
+        if p.mtu.suspect >= MTU_SUSPECTS { p.on_black_hole(now) }
     }
+}
+
+priv fn Path.on_black_hole(mut p: Path, now: u64) {
+    p.mtu.on_black_hole(now)
+    p.black_holes += 1
 }
 
 /// Whether the peer's counts can be true (RFC 9000, section 13.4.2.1), and whether they tell of congestion.
@@ -539,7 +562,7 @@ pub fn Path.on_timer(mut p: Path, now: u64, mut news: News) {
     p.waiting_from = now
     if p.ptos >= PTOS_TO_SHRINK {
         // Only an unanswered long packet says something about long ones. It may have left after the third timeout.
-        if p.mtu.size > LEAST_PACKET && p.long_out() { p.mtu.on_black_hole(now) }
+        if p.mtu.size > LEAST_PACKET && p.long_out() { p.on_black_hole(now) }
         // Nothing marked has arrived yet: maybe because it was marked.
         if p.marking is .Testing { p.marking = .Failed }
     }
@@ -671,6 +694,11 @@ pub fn Path.stats(p: Path) -> Stats {
         lost_packets: p.lost_packets
         lost_bytes: p.lost
         congestion_events: p.events
+        spurious_events: p.taken_back
+        length_probes: p.length_probes
+        length_probes_lost: p.length_probes_lost
+        black_holes: p.black_holes
+        delivery_rate: if p.config.congestion is .Bbr { p.bbr.delivers() } else { .None }
         probe_rtts: p.bbr.probe_rtts
         packet_size: p.mtu.size
         timeouts: p.ptos

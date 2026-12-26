@@ -100,9 +100,10 @@ test "one loss takes CUBIC to 0.7 once in a round trip, and a loss that was none
     assert news.lost.len() == 2
     assert p.stats().window == before * 7 / 10
     p.on_ack(.App, [Range { first: 4, last: 5 }], 0, .None, 20 * MS, mut news)?
-    assert news.lost.len() == 1 && p.stats().window == before * 7 / 10
+    assert news.lost.len() == 1 && p.stats().window == before * 7 / 10 && p.stats().spurious_events == 0
     p.on_ack(.App, [Range { first: 0, last: 5 }], 0, .None, 20 * MS, mut news)?
     assert news.acked.len() == 4 && p.stats().window >= before
+    assert p.stats().congestion_events == 1 && p.stats().spurious_events == 1 && p.stats().delivery_rate == .None
 }
 
 test "nothing for three timeouts and then an answer is persistent congestion" {
@@ -136,17 +137,19 @@ test "marks: used while the peer counts them, given up when it does not" {
 priv fn search(carries: u64, most: u64) -> (u64, u64) fails { Violation } {
     let (p, news) = (Path.new(Config { client: false, packet_most: most, seed: 1 }, 0), News {})
     p.confirmed()
-    let (now, pn, probes) = (0u64, 0u64, 0u64)
+    let (now, pn, probes, failed) = (0u64, 0u64, 0u64, 0u64)
     while p.packet_probe(now) is .Some(bytes) {
         probes += 1
         p.on_sent(.App, Packet { pn, bytes, eliciting: true, in_flight: true, mtu_probe: true }, now)
         for k in 1..4u64 { p.on_sent(.App, data(pn + k), now) }
         now += 10 * MS
         let first = if bytes <= carries { pn } else { pn + 1 }
+        failed += first - pn
         p.on_ack(.App, [Range { first, last: pn + 3 }], 0, .None, now, mut news)?
         pn += 4
     }
-    assert p.stats().lost_packets == 0 && p.stats().congestion_events == 0
+    let s = p.stats()
+    assert s.lost_packets == 0 && s.congestion_events == 0 && s.length_probes == probes && s.length_probes_lost == failed && s.black_holes == 0
     (p.packet_size(), probes)
 }
 
@@ -164,7 +167,7 @@ test "when long packets stop arriving, short ones are sent" {
     p.confirmed()
     p.on_sent(.App, Packet { pn: 0, bytes: 1_452, eliciting: true, in_flight: true }, 0)
     for _ in 0..3u64 { p.on_timer(p.timer(), mut news) }
-    assert p.packet_size() == LEAST_PACKET
+    assert p.packet_size() == LEAST_PACKET && p.stats().black_holes == 1
     // One that was sent since says nothing about long ones.
     p.on_sent(.App, data(1), 5_000 * MS)
     p.on_ack(.App, [Range { first: 1, last: 1 }], 0, .None, 5_001 * MS, mut news)?
@@ -187,7 +190,7 @@ test "long packets come back when it was only the answer that was late" {
         } else {
             for _ in 0..3u64 { p.on_timer(p.timer(), mut news) }
         }
-        assert p.packet_size() == LEAST_PACKET
+        assert p.packet_size() == LEAST_PACKET && p.stats().black_holes == 1
         p.on_ack(.App, [Range { first: 0, last: 0 }], 0, .None, 5_000 * MS, mut news)?
         assert p.packet_size() == 1_452 && p.packet_probe(5_000 * MS) == .None
     }
@@ -371,5 +374,8 @@ test "ProbeRTT is counted, and is left out where the round trip stays the shorte
             p.on_ack(.App, [Range { first: 0, last: round * 20 + 19 }], 0, .None, now, mut news)?
         }
         assert (p.stats().probe_rtts > 0) == some
+        // 20 packets of 1,200 bytes in each round trip.
+        let line = 24_000 * 1_000 * MS / rtt
+        assert p.stats().delivery_rate is .Some(r) && r >= line * 9 / 10 && r <= line * 11 / 10
     }
 }

@@ -166,6 +166,9 @@ fn first_rate(window: u64, rtt: u64) -> f64 { STARTUP_GAIN * window.to_f64() * 1
 
 fn Bbr.phase(b: Bbr) -> Phase { b.phase }
 
+/// The most the line has delivered of late, in bytes a second (the draft's BBR.max_bw). None before anything was measured.
+fn Bbr.delivers(b: Bbr) -> Option<u64> { if b.most_bw > 0.0 { .Some(b.most_bw.to_u64()) } else { .None } }
+
 priv fn Bbr.probing_bw(b: Bbr) -> bool { b.phase is .Down | .Cruise | .Refill | .Up }
 
 priv fn Bbr.start_round(mut b: Bbr, a: Ack) { b.round_end = a.delivered }
