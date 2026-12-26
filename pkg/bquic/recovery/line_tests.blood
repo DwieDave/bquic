@@ -435,9 +435,12 @@ priv fn shares(a: Congestion, b: Congestion, queue: u64) -> Vec<u64> fails { Vio
     [s / 6 for s in sum]
 }
 
-test "a line shared with CUBIC: BBR takes more where the queue is short, about half where it is deep" {
+test "a line shared with CUBIC: BBR takes more where the queue is short" {
     let short = shares(.Cubic, .Bbr, 100_000)?
     assert short[0] >= 25 && short[0] + short[1] >= 92 && short[2] <= 5
+}
+
+test "a line shared with CUBIC: BBR takes about half where the queue is deep" {
     let deep = shares(.Cubic, .Bbr, 2_500_000)?
     assert deep[0] >= 40 && deep[1] >= 35 && deep[0] + deep[1] >= 95
 }
@@ -453,13 +456,17 @@ test "a CUBIC that comes to a line with a BBR on it is not starved" {
 
 test "a CUBIC that comes late to a line with a BBR on it is not starved" {
     // Where a rule of ours or the draft's left the CUBIC little of 100 Mbit/s: 1 at the first two, with a rule that took its queue
-    // for a longer path; 2 to 3 at the next three, with the draft's; 30 at the last two, without the one or the other half of
+    // for a longer path; 2 to 3 at the third and the two of the next test, with the draft's; 30 at the last two, without the one or the other half of
     // what `shortest` does.
-    for start in [5_480u64, 7_454, 8_112, 38_856, 201_360, 4_493, 8_535] {
-        let one = share([.Bbr, .Cubic], 20 * MS, 12_500_000, 2_500_000, start * MS, start / 1_000 + 60)?
-        assert one[1] >= 33
-    }
+    for start in [5_480u64, 7_454, 8_112, 4_493, 8_535] { assert late_cubic(start)? >= 33 }
 }
+
+test "a CUBIC that comes minutes late to a line with a BBR on it is not starved" {
+    for start in [38_856u64, 201_360] { assert late_cubic(start)? >= 33 }
+}
+
+/// What a CUBIC gets of 100 Mbit/s that comes `start` ms after a BBR.
+priv fn late_cubic(start: u64) -> u64 fails { Violation } { share([.Bbr, .Cubic], 20 * MS, 12_500_000, 2_500_000, start * MS, start / 1_000 + 60)?[1] }
 
 test "a CUBIC that comes to a BBR where the queue is short keeps a fifth" {
     // The draft leaves it 11 to 17 of 100 Mbit/s, two CUBICs leave each other at least 35. note: more than a fifth costs BBR rate.
