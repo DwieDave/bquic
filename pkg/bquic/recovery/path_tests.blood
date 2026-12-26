@@ -199,3 +199,28 @@ test "once bulk has filled the first window there is room for a small packet, th
     p.on_sent(.App, Packet { pn: pn + 1, bytes: room, eliciting: true, in_flight: true }, now + 2 * MS)
     assert p.urgent_room() == 0
 }
+
+test "a peer's limit counts as the line's only where a queue stands" {
+    let (p, news) = (ready(.Bbr, 10 * MS)?, News {})
+    p.on_sent(.App, data(0), 10 * MS)
+    p.held_back(10 * MS)
+    assert p.app_limited > 0
+    p.on_ack(.App, [Range { first: 0, last: 0 }], 0, .None, 30 * MS, mut news)?
+    p.on_sent(.App, data(1), 30 * MS)
+    p.on_ack(.App, [Range { first: 1, last: 1 }], 0, .None, 50 * MS, mut news)?
+    p.on_sent(.App, data(2), 50 * MS)
+    p.held_back(50 * MS)
+    assert p.app_limited == 0
+}
+
+test "ProbeRTT is counted, and is left out where the round trip stays the shortest" {
+    for (rtt, some) in [(10 * MS, false), (20 * MS, true)] {
+        let (p, news, now) = (ready(.Bbr, 10 * MS)?, News {}, 10 * MS)
+        for pn in 0..1_200u64 {
+            p.on_sent(.App, data(pn), now)
+            now += rtt
+            p.on_ack(.App, [Range { first: pn, last: pn }], 0, .None, now, mut news)?
+        }
+        assert (p.stats().probe_rtts > 0) == some
+    }
+}
