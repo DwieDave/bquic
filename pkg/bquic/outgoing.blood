@@ -121,8 +121,6 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
         if room < size {
             c.ways[w].stuck = true
             c.ways[w].net.amplification_blocked(true, now)
-            // Nothing more can be asked there. So long an answer may take.
-            if c.ways[w].before is .Some(_) { c.ways[w].ask_at = now + 3 * c.ways[w].net.pto() }
             return 0
         }
     }

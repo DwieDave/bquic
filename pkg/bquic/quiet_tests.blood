@@ -74,7 +74,9 @@ test "a server goes back to the client's address when nobody answers at the new 
 
 /// A server prints and a client only listens. The client's last packet, a bare ACK, reaches the server from `end_at(5)`: because somebody
 /// was quicker with a copy of it, or, if it `moved`, because that is the client's address from now on. How long the output then takes, in ms.
-fn printed_after(moved: bool, paths: u64) -> Option<u64> needs { bquic.native.Native } fails { Error } {
+/// `junk`: packets that nobody can read come from there too, with the right id and so often. `looks`: so often the server is asked
+/// for packets, whatever it says is due.
+fn printed_after(moved: bool, paths: u64, junk: u64 = NEVER, looks: u64 = NEVER) -> Option<u64> needs { bquic.native.Native } fails { Error } {
     let p = at_rest(TransportConfig { max_paths: paths })?
     defer p.part()
     let (out, got, home) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), if moved { end_at(5) } else { end_at(0) })
@@ -89,6 +91,9 @@ fn printed_after(moved: bool, paths: u64) -> Option<u64> needs { bquic.native.Na
     assert p.ends[0].write_packet(mut out, p.now)? > 0 && out.len() < 100
     p.ends[1].read_packet(out.view_of(), end_at(1), end_at(5), p.now)?
     if !moved { p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)? }
+    let broken = std.bytes.Bytes.new()
+    broken.push_bytes(out.view_of()[0..out.len() - 1])
+    let junk_at = if junk == NEVER { NEVER } else { p.now + junk }
     let _ = p.ends[1].stream_write(id, std.bytes.Bytes.zeroed(20_000).view_of(), true)?
     let start = p.now
     while p.now < start + 25_000 * MS {
@@ -100,12 +105,16 @@ fn printed_after(moved: bool, paths: u64) -> Option<u64> needs { bquic.native.Na
             }
         }
         if p.ends[0].stream_state(id)?.readable_bytes > 0 && p.ends[0].stream_read(id, mut got, 1_000_000)?.fin { return .Some((p.now - start) / MS) }
-        let at = start + 25_000 * MS
+        let at = std.num.min(start + 25_000 * MS, junk_at)
         for i in 0..2u64 {
             at = std.num.min(at, p.ends[i].next_expiry_ns() ?? std.u64.MAX)
             for f in p.ways[i] { at = std.num.min(at, f.at) }
         }
-        p.now = std.num.max(p.now, at)
+        p.now = std.num.max(p.now, std.num.min(at, std.u64.saturating_add(p.now, looks)))
+        if p.now >= junk_at {
+            p.ends[1].read_packet(broken.view_of(), end_at(1), end_at(5), p.now)?
+            junk_at = p.now + junk
+        }
         while p.land(0) is .Some(d) { p.ends[0].read_packet(d.view_of(), end_at(0), end_at(1), p.now)? }
         while p.land(1) is .Some(d) { p.ends[1].read_packet(d.view_of(), end_at(1), home, p.now)? }
         for i in 0..2u64 { p.ends[i].handle_expiry(p.now)? }
@@ -119,4 +128,46 @@ test "a client that only listens gets the output though somebody was quicker wit
 
 test "a client that only listens gets the output though its address has changed" {
     provide { bquic.native.Native } { for paths in [0u64, 8] { assert (printed_after(true, paths)? ?? 99_999) < 1_000 } }
+}
+
+test "nor does it help whoever copied the ACK to send junk after it" {
+    provide { bquic.native.Native } {
+        for paths in [0u64, 8] {
+            for junk in [1u64, 10, 40, 100] { assert (printed_after(false, paths, junk * MS)? ?? 99_999) < 1_000 }
+        }
+    }
+}
+
+test "nor does it take longer when the application asks for packets all the time" {
+    provide { bquic.native.Native } {
+        for paths in [0u64, 8] {
+            assert (printed_after(false, paths, NEVER, MS)? ?? 99_999) < 1_000
+            assert (printed_after(true, paths, NEVER, MS)? ?? 99_999) < 1_000
+        }
+    }
+}
+
+test "a server that hears the client from its true address again is stuck no more" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { keep_alive_ms: 0 })?
+        defer p.part()
+        p.print()?
+        let out = std.bytes.Bytes.new()
+        assert p.ends[0].write_packet(mut out, p.now)? > 0
+        p.ends[1].read_packet(out.view_of(), end_at(1), end_at(5), p.now)?
+        let id = p.ends[1].open_uni_stream()?
+        let _ = p.ends[1].stream_write(id, b"more", true)?
+        for _ in 0..9u64 {
+            out.clear()
+            let _ = p.ends[1].write_packet(mut out, p.now)?
+        }
+        assert p.ends[1].ways[0].stuck
+        p.ends[0].owe(.Ping)
+        out.clear()
+        assert p.ends[0].write_packet(mut out, p.now)? > 0
+        p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)?
+        assert p.ends[1].ways[0].remote == end_at(0) && !p.ends[1].ways[0].stuck
+        // What it says now is asked for again if it is lost.
+        assert p.ends[1].write_packet(mut out, p.now)? > 0 && p.ends[1].ways[0].net.timer() != NEVER
+    }
 }

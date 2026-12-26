@@ -52,7 +52,7 @@ fn new_net(role: bquic.wire.Role, config: TransportConfig, now: u64) -> bquic.re
 fn blank_way(id: u32, stage: Stage, move net: bquic.recovery.Path, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) -> Way {
     Way {
         id, stage, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [], mine_next: 0, theirs: [], retired_to: 0
-        proven: false, before: .None, came: 0, went: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0, stuck: false, full: false, phase_from: .None, pace_at: NEVER
+        proven: false, before: .None, back_at: NEVER, came: 0, went: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0, stuck: false, full: false, phase_from: .None, pace_at: NEVER
         answer: .None, asked: [], ask_at: NEVER, asks: 0, asked_wide: false, told: false, ping: false, heard_at: now, kept_at: now
         backup: false, status_seq: 0, their_backup: false, their_seq: .None, tell: false, seen_seq: .None, seen_as: .None, until: NEVER
     }
@@ -178,6 +178,7 @@ fn Connection.on_answer(mut c: Connection, data: u64, now: u64) {
         c.ways[w].asked.clear()
         c.ways[w].ask_at = NEVER
         c.ways[w].before = .None
+        c.ways[w].back_at = NEVER
         c.ways[w].proven = true
         if c.ways[w].stuck {
             c.ways[w].stuck = false
@@ -210,9 +211,12 @@ fn Connection.on_answer(mut c: Connection, data: u64, now: u64) {
 /// The client's packets now come from `there`: a router gave it another port, or it moved.
 fn Connection.follow(mut c: Connection, w: u64, here: std.sys.SocketAddr, there: std.sys.SocketAddr, len: u64, now: u64) {
     let returns = if c.ways[w].before is .Some((_, r)) { r == there } else { false }
-    if returns { c.ways[w].before = .None } else if c.ways[w].proven { c.ways[w].before = .Some((c.ways[w].local, c.ways[w].remote)) }
+    let (certain, pto) = (c.ways[w].proven, c.ways[w].net.pto())
+    if returns { c.ways[w].before = .None } else if certain { c.ways[w].before = .Some((c.ways[w].local, c.ways[w].remote)) }
     // Behind another port of the same router the line is the same (RFC 9000, section 9.4).
     if c.ways[w].remote.ip() != there.ip() { c.ways[w].net.moved(now) }
+    // RFC 9000, section 8.2.4. Once, whatever else comes from there: anybody can send that.
+    if returns { c.ways[w].back_at = NEVER } else if certain { c.ways[w].back_at = now + 3 * std.num.max(pto, c.ways[w].net.pto()) }
     c.ways[w].local = here
     c.ways[w].remote = there
     c.ways[w].proven = returns
@@ -223,6 +227,8 @@ fn Connection.follow(mut c: Connection, w: u64, here: std.sys.SocketAddr, there:
     if returns {
         c.ways[w].asked.clear()
         c.ways[w].ask_at = NEVER
+        c.ways[w].stuck = false
+        c.ways[w].net.amplification_blocked(false, now)
     } else {
         c.ask(w, now)
     }
@@ -248,9 +254,8 @@ fn Connection.way_at(c: Connection, w: u64) -> u64 {
         .Left => std.num.min(c.ways[w].until, if c.main() is .Some(m) && !c.ways[m].stuck { c.ways[w].nums.got.ack_at() } else { NEVER }),
         .Open => {
             let at = std.num.min(std.num.min(c.ways[w].net.timer(), c.ways[w].pace_at), std.num.min(c.way_idle_at(w), c.way_ping_at(w)))
+            at = std.num.min(at, c.ways[w].back_at)
             // Nothing leaves while the peer first has to make room for it, or has given us no id, or before the handshake is over.
-            // Only the time to go back where the peer was before still counts then.
-            if c.ways[w].stuck && c.ways[w].before is .Some(_) { return std.num.min(at, c.ways[w].ask_at) }
             if c.ways[w].stuck || c.ways[w].theirs.is_empty() || !c.can_write(APP) { at } else { std.num.min(at, std.num.min(c.ways[w].nums.got.ack_at(), if c.ways[w].full { NEVER } else { c.ways[w].ask_at })) }
         },
     }
@@ -277,9 +282,10 @@ fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic.native.Native
             c.ways[w].kept_at = now
             c.ways[w].ping = true
         }
-        if now >= c.ways[w].ask_at && (c.ways[w].asks > 0 || c.ways[w].stuck) {
-            if c.ways[w].before is .Some((local, remote)) && (c.ways[w].asks >= 3 || c.ways[w].stuck) {
-                // Nobody is there (RFC 9000, section 9.3.2).
+        if now >= c.ways[w].back_at {
+            // Nobody is there (RFC 9000, section 9.3.2).
+            c.ways[w].back_at = NEVER
+            if c.ways[w].before is .Some((local, remote)) {
                 c.ways[w].local = local
                 c.ways[w].remote = remote
                 c.ways[w].before = .None
@@ -288,10 +294,11 @@ fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic.native.Native
                 c.ways[w].ask_at = NEVER
                 c.ways[w].stuck = false
                 c.ways[w].net.amplification_blocked(false, now)
-            } else if c.ways[w].asks >= TRIES {
-                c.ways[w].ask_at = NEVER
-                if !c.ways[w].proven && c.multi && c.has_other(w) { c.leave(w, POOR, now) }
             }
+        }
+        if now >= c.ways[w].ask_at && c.ways[w].asks >= TRIES {
+            c.ways[w].ask_at = NEVER
+            if !c.ways[w].proven && c.multi && c.has_other(w) { c.leave(w, POOR, now) }
         }
     }
     if now >= c.nat.at { c.nat.tick(now) }

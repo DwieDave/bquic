@@ -7,7 +7,7 @@ Take it if you use 0.1.0 or 0.1.1, above all in a server that anybody may connec
 ### Mended
 
 - **A client could have a server flood somebody else.** After its handshake it could write a false sender's address on a packet, and the server sent up to 27 times as many bytes there. Now three times is the most, as RFC 9000 demands, whatever is in the packets. Since 0.1.0.
-- A server could fall silent towards a client that only listens, when the client's router gave it another port, or when somebody who sees the packets sent one of them on from elsewhere. Without a keep-alive the connection was lost after its idle time, with one it stood still until then. Now the server asks at the new address however little came from there, and goes back to the old one if nobody answers. Since 0.1.0.
+- A server could fall silent towards a client that only listens, when the client's router gave it another port, or when somebody who sees the packets sent one of them on from elsewhere. It stood still until the client's next packet, and without a keep-alive, when none came, the connection was lost after its idle time. Now the server asks at the new address however little came from there, and goes back to the old one if nobody answers. Since 0.1.0.
 - A peer could make the other end remember ever more connection ids that were to be given back, which cost memory and time. Now the connection ends when there are too many. Since 0.1.0.
 - A connection could end with the error 0x09 though nobody had done anything wrong: when a client's address changed in the first moments after the handshake, and the server's list of new connection ids arrived twice or out of order. Since 0.1.0.
 

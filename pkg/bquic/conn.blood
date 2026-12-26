@@ -90,6 +90,8 @@ struct Way {
     proven: bool,
     /// Where it was before, our address and its own, if that was certain.
     before: Option<(std.sys.SocketAddr, std.sys.SocketAddr)>,
+    /// When it goes back there, if the peer has not answered where it is now.
+    back_at: u64,
     /// Bytes, for the limit before that.
     came: u64,
     went: u64,
