@@ -43,6 +43,8 @@ The tests against iroh need blood-iroh's test program and pass without having te
 IROH_INTEROP=…/blood-iroh/pkg/iroh/interop/target/release/iroh-interop blood test
 ```
 
+It has to be built from the commit that `PEER_COMMIT` in `.github/workflows/ci.yml` names, or a later one. With an older one the tests fail that need what it does not have yet.
+
 ## What is proved, and how
 
 All of it on one Mac with Apple silicon.
