@@ -170,12 +170,13 @@ fn Connection.open_way(mut c: Connection, w: u64, local: std.sys.SocketAddr, rem
 fn Connection.leave(mut c: Connection, w: u64, code: u64, now: u64) {
     if c.ways[w].stage == .Left { return }
     let (id, was_open) = (c.ways[w].id, c.ways[w].stage == .Open)
-    c.ways[w].until = now + c.three_pto()
+    // Until the peer says the same it may still send there. Then `on_abandon` begins the count.
+    c.ways[w].until = NEVER
     c.ways[w].stage = .Left
     c.owe(.Abandon { path: id, code })
     c.lose_all(w)
     if was_open { c.streams.events.push_back(.PathClosed { id, code }) }
-    if c.main() == .None { c.alone_until = c.ways[w].until }
+    if c.main() == .None { c.alone_until = now + c.three_pto() }
 }
 
 /// Counts everything under way on `w` as lost.
@@ -351,6 +352,7 @@ fn Connection.named(c: Connection, path: Option<u32>) -> Option<u64> fails { Vio
 fn Connection.on_abandon(mut c: Connection, id: u32, code: u64, now: u64) fails { Violation } {
     let .Some(w) = c.named(.Some(id))? else { return }
     c.leave(w, code, now)
+    if c.ways[w].until == NEVER { c.ways[w].until = now + c.three_pto() }
 }
 
 fn Connection.on_status(mut c: Connection, id: u32, backup: bool, seq: u64) fails { Violation } {

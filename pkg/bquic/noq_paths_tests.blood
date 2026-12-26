@@ -654,3 +654,43 @@ test "answers that come late do not keep a silent path for longer than a minute"
         if p.now - start > 60_000 * MS { fail Error.InvalidState { detail: "kept for ${(p.now - start) / MS} ms" } }
     }
 }
+
+/// A path's ids have to be known for as long as the peer may send to them, which is until it has heard that the path is closed
+/// (draft-ietf-quic-multipath, section 3.4). Whoever answers for ids that nobody has then takes the connection down.
+test "the ids of a closed path are known until the peer has heard of it, so that no stateless reset ends a sound connection" {
+    provide { bquic.native.Native } {
+        let key: [u8; 32] = [5; 32]
+        let t = tap()
+        let p = at_ease_on_two(TransportConfig { reset_key: .Some(key), ..several() }, true, mut t)?
+        defer p.part()
+        // Both send on the second path.
+        p.ends[0].set_path_backup(1, false)?
+        p.ends[0].set_path_backup(0, true)?
+        p.go(mut t, 2_000)?
+        assert p.ends[0].paths()[1].in_use && p.ends[1].paths()[1].in_use
+        p.ends[0].close_path(1, 0, p.now)?
+        // For a second nothing that the client says gets through.
+        let (out, until) = (std.bytes.Bytes.new(), p.now + 1_000 * MS)
+        while p.now < until {
+            loop {
+                out.clear()
+                if p.ends[0].write_packet(mut out, p.now)? == 0 { break }
+            }
+            p.now = std.num.min(until, std.num.max(p.now + 1, p.ends[0].next_expiry_ns() ?? until))
+            p.ends[0].handle_expiry(p.now)?
+        }
+        assert !p.ends[0].is_closed()
+        let id = p.ends[1].open_uni_stream()?
+        let _ = p.ends[1].stream_write(id, std.bytes.Bytes.zeroed(1_000).view_of(), true)?
+        out.clear()
+        assert p.ends[1].write_packet(mut out, p.now)? > 0
+        let h = bquic.wire.parse_packet_header(out.view_of(), CID_LEN) ?? fail Error.InvalidState { detail: "no head" }
+        if !p.ends[0].local_scids().contains(h.dcid) {
+            // What a socket for many connections does then.
+            let answer = std.bytes.Bytes.new()
+            assert write_stateless_reset(key, out.view_of(), mut answer) > 0
+            let _ = try p.ends[1].read_packet(answer.view_of(), end_at(1), p.ends[1].addressed().1, p.now)
+        }
+        assert !p.ends[1].is_closed()
+    }
+}

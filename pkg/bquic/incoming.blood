@@ -199,6 +199,7 @@ fn Connection.turn_keys(mut c: Connection) needs { bquic.native.Native } {
 
 /// Begins a key update (RFC 9001, section 6).
 pub fn Connection.initiate_key_update(mut c: Connection, now_ns: u64) needs { bquic.native.Native } fails { Error } {
+    c.usable()?
     let _ = now_ns
     let heard = if c.phase_sent is .Some((path, from)) && c.at_path(path) is .Some(w) && c.ways[w].nums.acked is .Some(a) { a >= from } else { false }
     if !c.confirmed || !heard || c.before is .Some(_) { fail .InvalidState { detail: "too early for new keys" } }
