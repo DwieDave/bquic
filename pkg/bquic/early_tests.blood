@@ -263,7 +263,7 @@ test "nonsense in 0-RTT does no harm, before, between and after the first messag
                 let _ = try p.ends[1].handle_expiry(p.now)
                 let _ = p.survives(1, "")
             }
-            assert p.ends[1].is_closed()
+            assert p.ends[1].life == .Closed
         }
     }
     assert soon > 1_000 && early > 200 && late > 200 && ended > 300

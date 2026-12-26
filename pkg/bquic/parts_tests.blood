@@ -38,7 +38,7 @@ test "a client that nobody answers gives up when the handshake may take no longe
         defer p.part()
         assert p.wait(10_000) == .Some(.Timeout)
         assert p.now >= 3_000 * MS && p.now < 3_001 * MS
-        assert p.ends[0].is_closed() && p.ends[0].next_expiry_ns() == .None
+        assert p.ends[0].life == .Closed && p.ends[0].next_expiry_ns() == .None
         // It tried again and again, but ever more rarely.
         assert p.sent >= 4 && p.sent < 20
     }
@@ -103,7 +103,7 @@ test "a client that leaves before the end of the handshake says so without its r
         // Neither says another word.
         assert !p.flush()
         assert p.wait(5_000) == .None
-        assert p.ends[0].is_closed() && p.ends[1].is_closed()
+        assert p.ends[0].life == .Closed && p.ends[1].life == .Closed
     }
 }
 
@@ -119,7 +119,7 @@ test "a server that leaves before the end of the handshake says so without its r
         p.put(0, bye)
         assert p.wait(5_000) == .None
         assert p.ends[0].close_info() == .Some(CloseInfo { is_application: false, code: 0x0c, frame_type: 0, reason: "" }) || p.ends[0].close_info() == .Some(CloseInfo { is_application: true, code: 7, frame_type: 0, reason: "a secret" })
-        assert p.ends[0].is_closed() && p.ends[1].is_closed()
+        assert p.ends[0].life == .Closed && p.ends[1].life == .Closed
     }
 }
 
@@ -293,7 +293,7 @@ test "a peer that has the keys and sends nonsense does no harm" {
                 let _ = try p.ends[victim].handle_expiry(p.now)
                 let _ = p.survives(victim, "")
             }
-            assert p.ends[victim].is_closed()
+            assert p.ends[victim].life == .Closed
         }
     }
     // Otherwise the packets were nothing worth.
@@ -410,7 +410,7 @@ test "nonsense about paths and addresses does no harm" {
                 let _ = try p.ends[victim].handle_expiry(p.now)
                 let _ = p.survives(victim, "")
             }
-            assert p.ends[victim].is_closed()
+            assert p.ends[victim].life == .Closed
         }
     }
     // Otherwise it never got far.

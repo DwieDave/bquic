@@ -393,6 +393,7 @@ priv fn serve(
 
 /// Begins the server's side of a connection with a client's first packet and reads it. Fails when nobody can have meant it
 /// for us. A client that we refuse for what it says in it gets a connection that is closing: it has to be told.
+/// Do not give the packet to `read_packet` again: it would count twice for what may go to an address nobody has proven yet.
 pub fn Connection.server_with_tls(
     tls: ServerTlsCtx, initial_pkt: [u8], transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
 ) -> Connection needs { bquic.native.Native } fails { Error } {
@@ -416,8 +417,9 @@ pub fn Connection.server_marked(
     let original: Option<bquic.wire.ConnectionId> = if secret is .Some(s) { original_of(s, initial_pkt[h.token_at..h.token_at + h.token_len], remote_addr, now_ns) } else { .None }
     if secret is .Some(_) && original is .None { fail .ProtocolError { detail: "not a token of ours" } }
     let c = serve(tls, h, original, transport, local_addr, remote_addr, now_ns)?
-    let _ = try c.read_marked(initial_pkt, ecn, local_addr, remote_addr, now_ns)
-    if c.pkt_recv == 0 {
+    // An error says that the client broke the rules: then the connection closes, and has to say so.
+    let read = try c.read_marked(initial_pkt, ecn, local_addr, remote_addr, now_ns)
+    if read.is_ok() && c.pkt_recv == 0 {
         c.destroy()
         fail .ProtocolError { detail: "not a client's first packet" }
     }
@@ -701,7 +703,8 @@ pub fn Connection.next_ticket(mut c: Connection) -> Option<std.bytes.Bytes> { c.
 
 pub fn Connection.is_closing(c: Connection) -> bool { c.life == .Closing }
 pub fn Connection.is_draining(c: Connection) -> bool { c.life == .Draining }
-/// It is over: closing, draining, or already forgotten by both.
+/// It is over: closing, draining, or already forgotten. Only when it is neither of the first two nothing more is sent or
+/// awaited, and it can be destroyed without the peer missing its last word.
 pub fn Connection.is_closed(c: Connection) -> bool { c.life != .Open }
 
 /// Why the peer ended the connection.

@@ -62,7 +62,6 @@ priv fn pair(client: bquic.ClientTlsCtx, server: bquic.ServerTlsCtx, cfg: bquic.
     let _ = c.write_packet(mut first, now)?
     let s = bquic.Connection.server_with_tls(server, first.view_of(), cfg, at("[fd00::2]:1")?, at("[fd00::1]:1")?, now)?
     errdefer s.destroy()
-    s.read_packet(first.view_of(), at("[fd00::2]:1")?, at("[fd00::1]:1")?, now) ?? ()
     (move c, move s)
 }
 

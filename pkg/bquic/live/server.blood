@@ -95,7 +95,8 @@ pub fn Server.flush_all(mut s: Server) needs { bquic.native.Native, std.sys.Cloc
             s.peers[i].dirty = false
             let sent = try s.port.flush(mut s.peers[i].conn, now)
             s.hear(i)
-            if sent is .Err(_) || s.peers[i].conn.is_closed() {
+            // While it is closing it stays: a client that missed our goodbye gets it again.
+            if sent is .Err(_) || s.peers[i].conn.is_closed() && !s.peers[i].conn.is_closing() {
                 // Whoever comes last takes its place, and then has its turn.
                 s.forget(i)
                 continue
