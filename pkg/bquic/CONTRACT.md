@@ -114,7 +114,23 @@ pub fn Caller.retry(c, rules: TokenRules, wall_ns: u64, mut out: Bytes) -> u64 n
 - `hello` is None until the first message is whole. With X25519MLKEM768 that takes two packets. It may never become whole: give the caller up by `came_ns`.
 - How many callers and bytes there may be is for whoever keeps them, by `size`. `bquic.live.Server` takes 65,536, 10 MiB for each and 100 MiB for all.
 - `wall_ns` is the time since 1970, and not `now_ns`. A time before 2020 is an `InvalidArgument`.
-- `TokenRules`: the secret, and how long the tokens count. `address_token` and `UsedTokens` are for clients that come back another day.
+- `TokenRules`: the secret, and how long the tokens count, 15 s for a Retry's and two weeks for the others unless set.
+
+New, for clients that come back (RFC 9000, 8.1.3):
+
+```blood
+pub fn address_token(rules: TokenRules, remote: SocketAddr, wall_ns: u64) -> Bytes needs { Native } fails { Error }
+pub fn Connection.give_token(mut c, token: [u8]) fails { Error }                  // server, after the handshake
+pub fn Connection.next_token(mut c) -> Option<Bytes>                              // client, as next_ticket
+pub fn Connection.client_returning(tls, server_name, transport, local, remote, now_ns, ticket: [u8], token: [u8]) -> Connection needs { Native } fails { Error }
+pub fn UsedTokens.new(most: u64) -> UsedTokens
+pub fn UsedTokens.take(mut u, id: [u8; 16], until_ns: u64, wall_ns: u64) -> bool fails { Error }
+```
+
+- A token is for an address without its port. It shows where the client is, so there is no Retry and no limit of three times what came. It says nothing about who the client is.
+- `Caller.check` gives `Proof.Token`. It counts after `Caller.trust`, and whoever calls that has to know that it was not used before: with `UsedTokens`, or a record of their own that outlives a restart.
+- A lost token goes again. A client keeps the newest 8, each of 512 bytes at most, and drops what comes twice.
+- `bquic.live.Server` gives two to each client and does all this by itself. `ServerConfig.tokens` sets a secret that outlives it. `Client.next_token` and `ClientConfig.token` are the other side.
 
 `bquic.live.Server` with `ServerConfig.hold_callers` tells of each with `Called`, and waits for `accept`, `refuse`, `retry` or `ignore`. `Server.caller` gives the `Caller`.
 

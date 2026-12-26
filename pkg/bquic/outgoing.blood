@@ -358,6 +358,18 @@ priv fn Connection.gather_shared(mut c: Connection, room: u64) {
     c.put_handshake(APP, room)
     if !c.owed.is_empty() {
         for item in std.mem.replace(mut c.owed, []) {
+            if item is .Token { at } {
+                let len = c.given[at].len()
+                // It arrived after all.
+                if len == 0 { continue }
+                if c.scraps[APP].len() + 1 + bquic.wire.varint_len(len) + len > room {
+                    c.owed.push(item)
+                    continue
+                }
+                bquic.wire.put_new_token(mut c.scraps[APP], c.given[at].view_of())
+                c.notes[APP].push(item)
+                continue
+            }
             let .Some(f) = c.frame(item) else { continue }
             if put_within(mut c.scraps[APP], f, room) { c.notes[APP].push(item) } else { c.owed.push(item) }
         }

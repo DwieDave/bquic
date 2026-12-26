@@ -178,6 +178,69 @@ test "a token from an earlier connection counts for the address, and once" {
     }
 }
 
+fn token_of(seed: u64, len: u64) -> std.bytes.Bytes {
+    let (t, dice) = (std.bytes.Bytes.new(), Dice { state: seed })
+    for _ in 0..len { t.push_byte(dice.below(256).to_u8()) }
+    t
+}
+
+test "tokens reach the client on any line, once each, and lead back in" {
+    provide { bquic.native.Native } {
+        for seed in 1..9u64 {
+            let p = pair_up(TransportConfig { keep_alive_ms: 100 }, Line { loses: 30, doubles: 20, shuffles: 20 }, seed, "echo", "echo")?
+            defer p.part()
+            p.shake_hands()?
+            let ours = address_token(rules(), end_at(0), WALL)?
+            for t in [ours.clone(), token_of(seed, 512), ours.clone()] { p.ends[1].give_token(t.view_of())? }
+            let got: Vec<std.bytes.Bytes> = []
+            for _ in 0..50u64 {
+                p.run(100)?
+                while move p.ends[0].next_token() is .Some(t) { got.push(move t) }
+            }
+            assert got.len() == 2
+            let first = if got[0].len() == 512 { 1u64 } else { 0 }
+            assert got[first].view_of() == ours.view_of() && got[1 - first].view_of() == token_of(seed, 512).view_of()
+            for t in p.ends[1].given { assert t.is_empty() }
+            let tls = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
+            defer tls.close()
+            let again = Connection.client_returning(tls, "", p.config, end_at(0), end_at(1), p.now, b"", got[first].view_of())?
+            defer again.destroy()
+            let packet = std.bytes.Bytes.new()
+            assert again.write_packet(mut packet, p.now)? == 1_200
+            let c = Caller.new(packet.view_of(), .NotEct, end_at(1), end_at(3), p.now)?
+            assert c.check(rules(), WALL)? is .Token { .. }
+        }
+    }
+}
+
+test "a client keeps the newest tokens, and a server gives only what one can use" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { keep_alive_ms: 100 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        while p.ends.len_linear() < 2 { let _ = p.step()? }
+        assert (try p.ends[1].give_token(b"x")) is .Err(.InvalidState { .. })
+        p.shake_hands()?
+        assert p.ends[0].next_token() is .None && (try p.ends[0].give_token(b"x")) is .Err(.InvalidState { .. })
+        for len in [0u64, 513] { assert (try p.ends[1].give_token(token_of(1, len).view_of())) is .Err(.InvalidArgument { .. }) }
+        for i in 0..3u64 { p.ends[1].give_token(token_of(i, 500).view_of())? }
+        p.run(100)?
+        assert (p.ends[0].next_token() ?? std.bytes.Bytes.new()).view_of() == token_of(0, 500).view_of()
+        for i in 3..12u64 { p.ends[1].give_token(token_of(i, 500).view_of())? }
+        p.run(100)?
+        for i in 4..12u64 { assert (p.ends[0].next_token() ?? std.bytes.Bytes.new()).view_of() == token_of(i, 500).view_of() }
+        assert p.ends[0].next_token() is .None
+        let tls = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
+        defer tls.close()
+        match move (try Connection.client_returning(tls, "", p.config, end_at(0), end_at(1), p.now, b"", token_of(1, 513).view_of())) {
+            .Ok(c) => {
+                c.destroy()
+                assert false
+            },
+            .Err(e) => assert e is .InvalidArgument { .. },
+        }
+    }
+}
+
 test "used tokens are remembered as long as they would count, and no more than so many" {
     let u = UsedTokens.new(2)
     assert u.take([1; 16], WALL + 10, WALL)? && u.take([2; 16], WALL + 200_000 * MS, WALL)?

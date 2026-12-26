@@ -180,6 +180,7 @@ test "iroh comes back to us with 0-RTT, taken or not" {
             let child = start(path, ["connect", std.enc.hex_str(std.crypto.ed25519_public([2; 32])), "--addr", here.text(), "--early"])?
             defer child.abort()
             let (seen, b, until, early) = (std.bytes.Bytes.new(), Burst.new(), std.sys.Clock.now() + 8_000_000_000, false)
+            let (used, proven) = (UsedTokens.new(10), false)
             let lines: Vec<Connection> = Vec.new_linear()
             defer std.Vec.drain_with(move lines) { move c => c.destroy() }
             let (config, last_id) = (TransportConfig { early_data: true, max_paths: 8 }, std.bytes.Bytes.new())
@@ -192,7 +193,12 @@ test "iroh comes back to us with 0-RTT, taken or not" {
                     if n < 2 && who.view_of() != last_id.view_of() {
                         last_id = move who
                         let now = std.sys.Clock.now()
-                        let made = if n == 0 || same { Connection.server_marked(ctx, .None, b.packet(i), b.ecn(i), config, here, from, now)? } else { Connection.server_marked(fresh, .None, b.packet(i), b.ecn(i), config, here, from, now)? }
+                        let (comer, wall) = (Caller.new(b.packet(i), b.ecn(i), here, from, now)?, std.time.wall_ns().to_u64())
+                        // The second time it has one of the tokens that we gave it.
+                        if comer.check(rules(), wall)? is .Token { id, until_ns } && used.take(id, until_ns, wall)? { comer.trust() }
+                        proven = comer.is_proven()
+                        assert proven == (n == 1)
+                        let made = if n == 0 || same { comer.accept(ctx, config, now)? } else { comer.accept(fresh, config, now)? }
                         lines.push_linear(move made)
                         continue
                     }
@@ -201,6 +207,9 @@ test "iroh comes back to us with 0-RTT, taken or not" {
                 if lines.len_linear() == 0 { continue }
                 let last = lines.len_linear() - 1
                 while lines[last].next_event() is .Some(e) {
+                    if e is .HandshakeCompleted && lines[last].remote_addr() is .Some(to) {
+                        for _ in 0..2u64 { lines[last].give_token(address_token(rules(), to, std.time.wall_ns().to_u64())?)? }
+                    }
                     let .StreamReadable { id: stream, .. } = e else { continue }
                     if last == 1 && !lines[1].is_handshake_completed() { early = true }
                     let got = std.bytes.Bytes.new()
@@ -213,7 +222,7 @@ test "iroh comes back to us with 0-RTT, taken or not" {
             assert said(mut child, mut seen, "early")? == if same { "taken" } else { "refused" }
             for _ in 0..25u64 { if !seen.to_str()?.contains("echo early") { let _ = heard(mut child, mut seen, "echo early", 200_000_000)? } }
             // How early it is depends on when iroh's app writes.
-            assert (same || !early) && seen.to_str()?.contains("echo hello from rust") && seen.to_str()?.contains("echo early from rust")
+            assert proven && (same || !early) && seen.to_str()?.contains("echo hello from rust") && seen.to_str()?.contains("echo early from rust")
         }
     }
 }

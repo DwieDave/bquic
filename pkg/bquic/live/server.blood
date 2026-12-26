@@ -7,6 +7,10 @@ priv const MOST_EVENTS: u64 = 65_536
 priv const MOST_CALLERS: u64 = 65_536
 priv const MOST_BYTES_EACH: u64 = 10 << 20
 priv const MOST_BYTES: u64 = 100 << 20
+/// So many tokens are known to be used. When all have yet to expire, others count for nothing.
+priv const MOST_USED: u64 = 100_000
+/// So many a client gets. As noq has it.
+priv const TOKENS_EACH: u64 = 2
 
 /// What `Server.next_event` tells. `conn_id` is the server's number for the connection, never used twice.
 @derive(Copy, Eq, Show)
@@ -61,6 +65,7 @@ pub linear struct Server {
     priv unfinished: u64,
     priv retry_above: u64,
     priv rules: bquic.TokenRules,
+    priv used: bquic.UsedTokens,
     /// What is between our clock and the time since 1970.
     priv epoch: u64,
 }
@@ -72,12 +77,12 @@ pub fn Server.bind(local: std.sys.SocketAddr, config: bquic.ServerConfig) -> Ser
     errdefer tls.close()
     let (secret, seal): ([u8; 16], [u8; 32]) = ([0; 16], [0; 32])
     if bquic.native.Native.random(mut secret) != 0 || bquic.native.Native.random(mut seal) != 0 { fail .InternalError { detail: "the system has no random numbers" } }
-    // Some machines begin in 1970 until they are told the time. Only we read our tokens, so then 2020 does as well.
+    // Some machines begin in 1970 until they are told the time. Then 2020 does as well.
     let epoch = std.u64.saturating_sub(std.num.max(std.time.wall_ns(), 1_577_836_800_000_000_000).to_u64(), std.sys.Clock.now())
     let port = Port.open(local)?
     Server {
         port, tls, transport: config.transport.clone(), most: config.max_connections, last_id: 0, peers: Vec.new_linear(), places: Map.new(), by_cid: Map.new(), secret, events: std.VecDeque.new()
-        holds: config.hold_callers, callers: Map.new(), held: 0, swept: 0, unfinished: 0, retry_above: config.retry_above, rules: bquic.TokenRules { secret: seal }, epoch
+        holds: config.hold_callers, callers: Map.new(), held: 0, swept: 0, unfinished: 0, retry_above: config.retry_above, rules: config.tokens ?? bquic.TokenRules { secret: seal }, used: bquic.UsedTokens.new(MOST_USED), epoch
     }
 }
 
@@ -184,10 +189,14 @@ fn Server.take_packet(mut s: Server, packet: [u8], ecn: bquic.recovery.Ecn, from
     let came = try bquic.Caller.new(packet, ecn, s.port.here, from, now)
     let .Ok(c) = move came else { return }
     let answer = std.bytes.Bytes.new()
-    if (try c.check(s.rules, now + s.epoch)) is .Ok(.Stale) {
-        let _ = c.refuse(mut answer, bquic.INVALID_TOKEN)
-        let _ = std.sys.Net.send_to(s.port.fd, from, answer.view_of()) ?? 0
-        return
+    match c.check(s.rules, now + s.epoch) ?? .Nothing {
+        .Stale => {
+            let _ = c.refuse(mut answer, bquic.INVALID_TOKEN)
+            let _ = std.sys.Net.send_to(s.port.fd, from, answer.view_of()) ?? 0
+            return
+        },
+        .Token { id, until_ns } => if s.used.take(id, until_ns, now + s.epoch) ?? false { c.trust() },
+        .Nothing | .Retried => {},
     }
     if !c.is_proven() && s.unfinished + s.callers.len() >= s.retry_above {
         s.ask(c, now) ?? ()
@@ -270,7 +279,7 @@ priv fn Server.learn(mut s: Server, i: u64) needs { bquic.native.Native } {
 }
 
 /// Passes on what a connection tells.
-priv fn Server.hear(mut s: Server, i: u64) needs { bquic.native.Native } {
+priv fn Server.hear(mut s: Server, i: u64) needs { bquic.native.Native, std.sys.Clock } {
     let (conn_id, stale) = (s.peers[i].id, false)
     while s.peers[i].conn.next_event() is .Some(e) {
         match e {
@@ -278,7 +287,10 @@ priv fn Server.hear(mut s: Server, i: u64) needs { bquic.native.Native } {
                 s.peers[i].first = .None
                 s.unfinished -= 1
                 stale = true
-                if s.peers[i].conn.remote_addr() is .Some(peer_addr) { s.tell(.PeerConnected { conn_id, peer_addr }) }
+                if s.peers[i].conn.remote_addr() is .Some(peer_addr) {
+                    s.tell(.PeerConnected { conn_id, peer_addr })
+                    s.give_tokens(i, peer_addr) ?? ()
+                }
             },
             .ScidsChanged => stale = true,
             .StreamOpened { id } => s.tell(.StreamOpened { conn_id, stream_id: id }),
@@ -293,6 +305,11 @@ priv fn Server.hear(mut s: Server, i: u64) needs { bquic.native.Native } {
         }
     }
     if stale { s.learn(i) }
+}
+
+priv fn Server.give_tokens(mut s: Server, i: u64, to: std.sys.SocketAddr) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+    for _ in 0..TOKENS_EACH { s.peers[i].conn.give_token(bquic.address_token(s.rules, to, std.sys.Clock.now() + s.epoch)?)? }
+    s.peers[i].dirty = true
 }
 
 /// Lets go of connection `i`.

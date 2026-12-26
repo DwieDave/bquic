@@ -159,6 +159,8 @@ pub struct ClientConfig {
     /// Whose certificate it has to be. This and the next only for `bquic.live.Client`: a `Connection` gets them itself.
     pub server_name: str = "",
     pub transport: TransportConfig = TransportConfig {},
+    /// From `Client.next_token` of an earlier connection to this server, to be used once. Also only for `bquic.live.Client`.
+    pub token: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
 
 /// A server with a certificate.
@@ -176,6 +178,9 @@ pub struct ServerConfig {
     pub retry_above: u64 = 256,
     /// Also only for `bquic.live.Server`. Whoever comes waits for your word: see `ServerEvent.Called`.
     pub hold_callers: bool = false,
+    /// Also only for `bquic.live.Server`. Each client gets two tokens for its next connections, by which it is known to be
+    /// where it says. None: with a secret made up now, so that they count as long as this server runs.
+    pub tokens: Option<TokenRules> = .None,
 }
 
 /// Linear: release it with `close`. Connections made with it may live on.

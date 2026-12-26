@@ -131,3 +131,54 @@ test "callers without a word go when their time is over, and hold only so much" 
         assert s.callers.is_empty() && s.held == 0 && s.by_cid.is_empty()
     }
 }
+
+test "whoever was here before is let in without a Retry, once for each token" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        // Everybody has to show where it is.
+        let s = server_with(false, 0)?
+        defer s.close()
+        let tokens: Vec<std.bytes.Bytes> = []
+        {
+            let c = client_of(s)?
+            defer c.destroy()
+            assert next_of(mut s, mut c)? is .PeerConnected { conn_id: 1, .. }
+            let until = std.sys.Clock.now() + 5_000 * MS
+            while tokens.len() < 2 && std.sys.Clock.now() < until {
+                s.drive_once(1)?
+                c.drive_once(1)?
+                while move c.next_token() is .Some(t) { tokens.push(move t) }
+            }
+        }
+        assert tokens.len() == 2 && tokens[0].view_of() != tokens[1].view_of()
+        // Three come, the last with a token that was used.
+        for (which, peers) in [(0u64, 2u64), (1, 3), (0, 3)] {
+            let config = test_client_cfg(bquic.TransportConfig {}, ["h3"])
+            config.token = tokens[which].clone()
+            let c = begin(s.local_addr(), config)?
+            defer c.destroy()
+            c.flush()?
+            s.drive_once(100)?
+            assert s.peers.len_linear() == peers
+            assert next_of(mut s, mut c)? is .PeerConnected { .. }
+        }
+    }
+}
+
+test "a server that starts anew with the same secret knows its tokens" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        for (secret, peers) in [(3u8, 1u64), (4, 0)] {
+            let config = test_server_cfg(bquic.TransportConfig {}, ["h3"])
+            config.retry_above = 0
+            config.tokens = .Some(bquic.TokenRules { secret: [secret; 32] })
+            let s = Server.bind(std.sys.SocketAddr.localhost(0), config)?
+            defer s.close()
+            let to = test_client_cfg(bquic.TransportConfig {}, ["h3"])
+            to.token = bquic.address_token(bquic.TokenRules { secret: [3; 32] }, std.sys.SocketAddr.localhost(1), std.time.wall_ns().to_u64())?
+            let c = begin(s.local_addr(), to)?
+            defer c.destroy()
+            c.flush()?
+            s.drive_once(100)?
+            assert s.peers.len_linear() == peers
+        }
+    }
+}

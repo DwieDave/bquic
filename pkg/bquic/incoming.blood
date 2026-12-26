@@ -335,7 +335,19 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.F
             if c.role is .Server { fail Violation { code: 0x0a, why: "only a server says HANDSHAKE_DONE" } }
             c.confirm(now)
         },
-        .NewToken { .. } => if c.role is .Server { fail Violation { code: 0x0a, why: "only a server gives tokens" } },
+        .NewToken { at, len } => {
+            if c.role is .Server { fail Violation { code: 0x0a, why: "only a server gives tokens" } }
+            // The same may come twice (RFC 9000, section 19.7). Of too many the newest count.
+            if len > TOKEN_MOST { return }
+            for old in c.tokens { if old.view_of() == plain[at..at + len] { return } }
+            let token = std.bytes.Bytes.with_capacity(len)
+            token.push_bytes(plain[at..at + len])
+            if c.tokens.len() == TOKENS {
+                let _ = c.tokens.remove(0) ?? std.bytes.Bytes.new()
+                c.tokens_told = std.u64.saturating_sub(c.tokens_told, 1)
+            }
+            c.tokens.push(move token)
+        },
     }
 }
 
@@ -443,6 +455,7 @@ priv fn Connection.on_acked(mut c: Connection, l: u64, item: Item) {
         .Stream { .. } | .Reset { .. } => c.streams.on_acked(item),
         .Crypto { at, len } => c.crypto[l].out.on_acked(at, len, false),
         .Ack { path, up_to } => if l != APP { c.early[l].got.forget(up_to) } else if c.at_path(path) is .Some(i) { c.ways[i].nums.got.forget(up_to) },
+        .Token { at } => c.given[at] = std.bytes.Bytes.new(),
         _ => {},
     }
 }
@@ -451,7 +464,7 @@ fn Connection.on_lost(mut c: Connection, l: u64, item: Item) {
     match item {
         .Stream { .. } | .Reset { .. } | .StopSending { .. } | .MaxData | .MaxStreamData { .. } | .MaxStreams { .. } | .DataBlocked | .StreamDataBlocked { .. } | .StreamsBlocked { .. } => c.streams.on_lost(item),
         .Crypto { at, len } => c.crypto[l].out.on_lost(at, len, false),
-        .NewId { .. } | .RetireId { .. } | .HandshakeDone | .Abandon { .. } | .Status { .. } | .MaxPathId | .PathsBlocked { .. } | .PathIdsBlocked { .. } | .Address { .. } | .NoAddress { .. } | .ReachOut { .. } => c.owe(item),
+        .NewId { .. } | .RetireId { .. } | .HandshakeDone | .Token { .. } | .Abandon { .. } | .Status { .. } | .MaxPathId | .PathsBlocked { .. } | .PathIdsBlocked { .. } | .Address { .. } | .NoAddress { .. } | .ReachOut { .. } => c.owe(item),
         .Observed { path } => if c.at_path(path) is .Some(w) { c.ways[w].tell = c.tells() },
         .Ack { .. } | .Ping => {},
     }
