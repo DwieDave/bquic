@@ -84,6 +84,14 @@ pub struct TransportConfig {
     /// `ServerTlsCtx` for all connections. Somebody on the way can send such data a second time to another server with the
     /// same key: until `is_handshake_completed` do nothing with it that must not happen twice (RFC 9001, section 9.2).
     pub early_data: bool = false,
+    /// Lets whoever sees the packets pass measure the round trip (the spin bit: RFC 9000, section 17.4). One connection in eight
+    /// does not, whatever this says, so that not doing it tells nothing. Nobody gains by it but the network.
+    pub allow_spin: bool = false,
+    /// Every packet that carries more than an ACK is as long as the path takes, so that its length does not tell how much was
+    /// written. Costs what it adds. A packet that only asks whether the line lives stays short.
+    pub pad_packets: bool = false,
+    /// How much of the handshake may come out of order at each of its levels, from 4,096 bytes.
+    pub handshake_buffer: u64 = 65_536,
     /// With it `Resets` can end this connection at the peer after we have forgotten it. Whoever knows the
     /// key can end it too, so it is a secret, and one that stays the same over restarts. None: no reset is possible.
     pub reset_key: Option<[u8; 32]> = .None,

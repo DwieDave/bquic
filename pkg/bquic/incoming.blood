@@ -127,6 +127,9 @@ priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], w
     }
     if !bare.is_proper() { fail Violation { code: 0x0a, why: "reserved bits in a packet" } }
     if c.plain.is_empty() { fail Violation { code: 0x0a, why: "a packet without frames" } }
+    // The server gives back what it sees, the client the opposite, so that the bit turns once in a round trip.
+    let newest = if largest is .Some(l) { bare.pn > l } else { true }
+    if c.spins && newest && h.kind is .Short && c.there == c.ways[w].remote { c.ways[w].spin = if bare.spin() != (c.role is .Client) { bquic.wire.SPIN } else { 0 } }
     // Out of the connection for as long as its frames change that.
     let plain = std.mem.replace(mut c.plain, std.bytes.Bytes.new())
     let done = try c.take_frames(l, w, bare.pn, plain.view_of(), h, whole, mut frame, now)
@@ -292,7 +295,7 @@ priv fn Connection.shake(mut c: Connection, now: u64) needs { bquic.native.Nativ
     for l in 0..3u64 {
         if c.crypto[l].into.readable() == 0 { continue }
         let bytes = std.bytes.Bytes.new()
-        let _ = c.crypto[l].into.read(mut bytes, CRYPTO_ROOM)
+        let _ = c.crypto[l].into.read(mut bytes, c.config.handshake_buffer)
         let _ = c.crypto[l].into.new_max(now, 0)
         let state = c.tls.step(bytes.view_of())
         c.hear(state, now)?

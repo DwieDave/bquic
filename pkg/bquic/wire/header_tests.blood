@@ -88,6 +88,9 @@ test "headers come back as they went" {
     assert out.view_of() == hex("468394c8f03e515708123456").view_of()
     let h = parse_packet_header(out.view_of(), 8)?
     assert h.kind is .Short && h.dcid == to && h.pn_at == 9 && h.end == 12
+    let turned = std.bytes.Bytes.new()
+    put_short_header(mut turned, to, 0x12_3456, 3, true, SPIN)
+    assert turned.byte(0) == 0x66 && Bare { pn: 0, pn_len: 3, first: 0x66 }.spin() && !Bare { pn: 0, pn_len: 3, first: 0x46 }.spin()
 }
 
 test "version negotiation, and versions that are not ours" {

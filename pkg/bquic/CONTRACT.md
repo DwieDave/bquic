@@ -103,7 +103,7 @@ New, for address discovery: `send_observed` and `take_observed`, each on its own
 
 New, for the order of streams: `Connection.set_stream_priority(id, priority)`, higher first and 0 to begin with, and `.set_stream_incremental(id, incremental)`: whether the stream takes turns with those of its priority or goes before them as a whole. `TransportConfig.send_fairness` is what a new stream begins with, and `StreamState` says both. Among streams that take turns, one with at most 1,000 bytes to send does not wait behind those with more. `Connection.set_stream_affinity(id, affinity)` binds a stream's data to one path, a backup too, or holds it back (`StreamAffinity`). When that path closes, the stream waits until the application binds it anew. note: the longest packet a path takes is searched for on the main path only, so on another one the packets stay shorter.
 
-New, for settings: `TransportConfig.initial_rtt_ms`, `.initial_packet_size`, `.packet_size_search`, `.send_window` (all streams together), `.datagram_send_buffer` and `.datagram_receive_buffer` (bytes, each datagram counts 64 more than it is long). While connected: `Connection.set_max_streams(uni, n)`, `.set_receive_window(n)`, `.set_send_window(n)`; a limit that the peer was told is never taken back. `Connection.send_datagram(data, drop_oldest)`: without the second it fails with `WouldBlock` when full, and `Event.DatagramWritable` says when there is room.
+New, for settings: `TransportConfig.initial_rtt_ms`, `.initial_packet_size`, `.packet_size_search`, `.send_window` (all streams together), `.datagram_send_buffer` and `.datagram_receive_buffer` (bytes, each datagram counts 64 more than it is long). While connected: `Connection.set_max_streams(uni, n)`, `.set_receive_window(n)`, `.set_send_window(n)`; a limit that the peer was told is never taken back. `Connection.send_datagram(data, drop_oldest)`: without the second it fails with `WouldBlock` when full, and `Event.DatagramWritable` says when there is room. `TransportConfig.allow_spin` (the spin bit; off, where noq has it on), `.pad_packets` (each packet with more than an ACK as long as the path takes) and `.handshake_buffer`.
 
 New, to look at a connection: `Connection.path_stats(id)`. New, for the application's own keys: `Connection.export_keying_material(label, context, len)`.
 
@@ -138,7 +138,7 @@ pub fn parse_packet_header(packet: [u8], cid_len: u64) -> PacketHeader fails { E
 pub struct PacketHeader { kind, version, fixed_bit, dcid, scid, token_at: u64, token_len: u64, pn_at: u64, end: u64 }
 pub fn put_long_header(mut out: Bytes, kind: PacketKind, dcid: ConnectionId, scid: ConnectionId, token: [u8], pn: u64, pn_len: u64) -> u64
     // gives the place of the length field: two bytes, filled in by `seal`
-pub fn put_short_header(mut out: Bytes, dcid: ConnectionId, pn: u64, pn_len: u64, phase: bool)
+pub fn put_short_header(mut out: Bytes, dcid: ConnectionId, pn: u64, pn_len: u64, phase: bool, more: u8 = 0)
 pub fn pn_len(pn: u64, largest_acked: Option<u64>) -> u64
 
 // Protection. Secrets come from OpenSSL's handshake; everything after them is wire's.

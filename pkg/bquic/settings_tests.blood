@@ -1,0 +1,83 @@
+/// Settings that change what others see on the wire.
+namespace bquic
+
+test "the spin bit turns once in a round trip, and stays 0 for whoever does not want it" {
+    provide { bquic.native.Native } {
+        for wanted in [true, false] {
+            let p = pair_up(TransportConfig { allow_spin: wanted, keep_alive_ms: 1_000 }, Line {}, 1, "echo", "echo")?
+            defer p.part()
+            p.shake_hands()?
+            p.run(100)?
+            assert wanted || (!p.ends[0].spins && !p.ends[1].spins)
+            // One in eight does without.
+            for i in 0..2u64 { p.ends[i].spins = wanted }
+            let id = p.ends[0].open_bidi_stream()?
+            let (begun, last, turns, data) = (p.now, p.ends[0].ways[0].spin, 0u64, std.bytes.Bytes.zeroed(20_000))
+            while p.now < begun + 500_000_000 {
+                let _ = p.ends[0].stream_write(id, data.view_of(), false) catch { Error.WouldBlock => 0, _ => ? }
+                let _ = p.step()?
+                p.echo()?
+                let _ = p.ends[0].stream_read(id, mut std.bytes.Bytes.new(), 1_000_000)?
+                if p.ends[0].ways[0].spin != last {
+                    turns += 1
+                    last = p.ends[0].ways[0].spin
+                }
+            }
+            // A round trip is 10 ms here, and the bit of a client turns when the answer to its last turn comes.
+            assert if wanted { turns >= 40 && turns <= 50 } else { turns == 0 }
+        }
+    }
+}
+
+test "packets are filled up so that their length does not tell what is in them" {
+    provide { bquic.native.Native } {
+        for pads in [true, false] {
+            let p = pair_up(TransportConfig { pad_packets: pads, enable_datagrams: true, keep_alive_ms: 1_000 }, Line {}, 1, "echo", "echo")?
+            defer p.part()
+            p.shake_hands()?
+            p.run(3_000)?
+            let .Some(way) = p.ends[0].path_stats(0) else { assert false; return }
+            assert way.packet_size > 1_200
+            let (id, out) = (p.ends[0].open_bidi_stream()?, std.bytes.Bytes.new())
+            for len in [1u64, 200, 700] {
+                p.run(50)?
+                out.clear()
+                let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(len).view_of(), false)?
+                let n = p.ends[0].write_packet(mut out, p.now)?
+                assert if pads { n == way.packet_size } else { n < len + 60 }
+                p.put(1, out)
+            }
+            p.run(50)?
+            out.clear()
+            p.ends[0].send_datagram(b"one")?
+            let n = p.ends[0].write_packet(mut out, p.now)?
+            assert if pads { n == way.packet_size } else { n < 60 }
+            p.put(1, out)
+            p.run(50)?
+            let got = std.bytes.Bytes.new()
+            assert p.ends[1].stream_read(id, mut got, 10_000)?.bytes_read == 901 && p.ends[1].stats().frames_recv.datagram == 1
+            // What only acknowledges stays short: the server had nothing else to say for these.
+            let s = p.ends[1].stats()
+            assert s.bytes_sent / s.pkt_sent < 1_000
+        }
+    }
+}
+
+test "with padding all arrives over a bad line too" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { pad_packets: true, handshake_buffer: 4_096 }, Line { loses: 10, doubles: 5, shuffles: 20 }, 3, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        let id = p.ends[0].open_bidi_stream()?
+        let (data, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for i in 0..50_000u64 { data.push_byte((i % 251).to_u8()) }
+        let _ = p.ends[0].stream_write(id, data.view_of(), true)?
+        while out.len() < 50_000 && p.now < 60_000_000_000 {
+            let _ = p.step()?
+            p.echo()?
+            let _ = p.ends[0].stream_read(id, mut out, 1_000_000)?
+        }
+        assert out.view_of() == data.view_of()
+        for bad in [4_095u64, 16_777_217] { assert (try check_config(TransportConfig { handshake_buffer: bad })).is_err() }
+    }
+}

@@ -166,7 +166,7 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
     c.notes[APP].clear()
     c.wide = false
     let around = c.around(w, APP)
-    if c.can_write(APP) && used + around + 64 <= size { tail = c.gather_app(w, main, size - used - around, may, !first, now) }
+    if c.can_write(APP) && used + around + 64 <= size { tail = c.gather_app(w, main, size - used - around, may, !first && !c.config.pad_packets, now) }
     let has_app = !c.scraps[APP].is_empty()
     if has_app { used += around + c.scraps[APP].len() }
     if used == 0 { return 0 }
@@ -175,6 +175,11 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
         // RFC 9000, sections 14.1 and 8.2.1.
         let last: u64 = if has_app { APP } else if c.scraps[HANDSHAKE].is_empty() { INITIAL } else { HANDSHAKE }
         c.scraps[last].resize(c.scraps[last].len() + std.u64.saturating_sub(std.num.min(size, bquic.wire.MIN_INITIAL_DATAGRAM), used), 0)
+    }
+
+    if c.config.pad_packets && has_app && !probing && wants_answer(c.notes[APP]) {
+        let long = used + if first || c.wide { std.u64.saturating_sub(std.num.min(size, bquic.wire.MIN_INITIAL_DATAGRAM), used) } else { 0 }
+        c.scraps[APP].resize(c.scraps[APP].len() + std.u64.saturating_sub(size, long), 0)
     }
 
     let start = out.len()
@@ -446,7 +451,7 @@ priv fn Connection.seal_app(mut c: Connection, w: u64, tail: Option<(u64, Piece)
     if early {
         let _ = bquic.wire.put_long_header(mut out, .ZeroRtt, c.ways[w].theirs[0].cid, c.ways[0].mine[0].cid, b"", pn, len)
     } else {
-        bquic.wire.put_short_header(mut out, c.ways[w].theirs[0].cid, pn, len, c.phase)
+        bquic.wire.put_short_header(mut out, c.ways[w].theirs[0].cid, pn, len, c.phase, c.ways[w].spin)
     }
     if early {
         if c.zero.write is .Some(k) { c.seal_with(k, w, pn, len, start, tail, mut out) }
@@ -492,7 +497,7 @@ priv fn Connection.write_mtu_probe(mut c: Connection, w: u64, len: u64, mut out:
     c.scraps[APP].clear()
     c.scraps[APP].push_byte(1)
     c.scraps[APP].resize(len - (1 + c.ways[w].theirs[0].cid.len() + n + bquic.wire.TAG_LEN), 0)
-    bquic.wire.put_short_header(mut out, c.ways[w].theirs[0].cid, pn, n, c.phase)
+    bquic.wire.put_short_header(mut out, c.ways[w].theirs[0].cid, pn, n, c.phase, c.ways[w].spin)
     if c.app.write is .Some(k) { k.seal(c.ways[w].id, pn, n, start, c.scraps[APP].view_of(), b"", b"", mut out) }
     c.count_frames(w, APP)
     c.ways[w].nums.log.open()

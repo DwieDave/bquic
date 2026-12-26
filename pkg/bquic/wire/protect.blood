@@ -60,6 +60,10 @@ pub struct Bare {
 @inline
 pub fn Bare.phase(b: Bare) -> bool { b.first & 0x04 != 0 }
 
+/// The spin bit of a 1-RTT packet.
+@inline
+pub fn Bare.spin(b: Bare) -> bool { b.first & SPIN != 0 }
+
 /// Whether the reserved bits are 0. If not, and the packet opened, the peer breaks the protocol
 /// (RFC 9000, sections 17.2 and 17.3.1).
 @inline
