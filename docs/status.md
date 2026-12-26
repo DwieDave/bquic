@@ -33,7 +33,7 @@ Found by reading noq's tests and its functions.
 
 - The extension by which one end tells the other how often to acknowledge (draft-ietf-quic-ack-frequency).
 - The rate of delivery in the statistics.
-- A server with certificates cannot ask its client for one. With raw keys it does.
+- Lists of certificates that were taken back, and a check of the application's own while the handshake runs. It can read `peer_certs` once a client is connected, and close.
 - Ids of our own that are of no length, or that are replaced after some time.
 - An address that the server would rather be called at: a client reads it and does not go there, a server cannot name one.
 - A congestion control of the application's own, and a log of the keys, for Wireshark.

@@ -236,6 +236,54 @@ void *bquic_tls_ctx_cert(uint32_t is_server, uint32_t verify, const uint8_t *cer
     return ctx;
 }
 
+static BIO *pem_of(const uint8_t *pem, size_t len) { return len && len <= 1 << 24 ? BIO_new_mem_buf(pem, (int)len) : NULL; }
+
+/* A client's own certificate, those that lead to a root, and its key, to show when the server asks. PEM. Before its first
+ * connection. 0 when it worked, or `why` has the reason. */
+int32_t bquic_tls_show(void *ctx, const uint8_t *certs, size_t certs_len, const uint8_t *key, size_t key_len, uint8_t *why, size_t why_cap) {
+    ERR_clear_error();
+    BIO *a = pem_of(certs, certs_len), *b = pem_of(key, key_len);
+    int ok = a && b && use_chain(ctx, a, b);
+    if (!ok) explain(why, why_cap, "a certificate and its key belong together");
+    BIO_free(a);
+    BIO_free(b);
+    /* The roots are for the other side only. */
+    SSL_CTX_set_mode(ctx, SSL_MODE_NO_AUTO_CHAIN);
+    return ok ? 0 : -1;
+}
+
+/* A ticket ends with the first of the client's certificates: whoever comes back with it is not checked again. OpenSSL asks
+ * here before each one, so also before those that it gives to a client that came with a ticket. */
+static int shorten_ticket(SSL *ssl, void *arg) {
+    (void)arg;
+    SSL_SESSION *session = SSL_get0_session(ssl);
+    X509 *own = SSL_SESSION_get0_peer(session);
+    STACK_OF(X509) *rest = SSL_get_peer_cert_chain(ssl);
+    long long left = SSL_SESSION_get_timeout(session);
+    for (int i = -1; own && i < (rest ? sk_X509_num(rest) : 0); i++) {
+        int days = 0, seconds = 0;
+        if (ASN1_TIME_diff(&days, &seconds, NULL, X509_get0_notAfter(i < 0 ? own : sk_X509_value(rest, i))) != 1) return 0;
+        long long until = days * 86400LL + seconds;
+        if (until < left) left = until > 0 ? until : 0;
+    }
+    SSL_SESSION_set_timeout(session, (long)left);
+    return 1;
+}
+
+/* Has a server ask clients for a certificate that leads to one of `roots`, PEM. `optional`: whoever has none may come too.
+ * Before its first connection. 0 when it worked. */
+int32_t bquic_tls_ask(void *ctx, const uint8_t *roots, size_t len, uint32_t optional) {
+    ERR_clear_error();
+    BIO *a = pem_of(roots, len);
+    int ok = a && use_roots(ctx, a);
+    BIO_free(a);
+    ERR_clear_error();
+    if (!ok) return -1;
+    SSL_CTX_set_mode(ctx, SSL_MODE_NO_AUTO_CHAIN);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | (optional ? 0 : SSL_VERIFY_FAIL_IF_NO_PEER_CERT), NULL);
+    return SSL_CTX_set_session_ticket_cb(ctx, shorten_ticket, NULL, NULL) == 1 ? 0 : -1;
+}
+
 /* The last certificate that the server sent has to be the one we know, and is then the only root. The chain to it, the
  * dates and the name are checked as ever. */
 static int check_pinned(X509_STORE_CTX *store, void *arg) {
@@ -573,6 +621,28 @@ int32_t bquic_tls_peer_key(void *tls, uint8_t *out, size_t cap) {
     EVP_PKEY *peer = t->done ? SSL_get0_peer_rpk(t->ssl) : NULL;
     return peer && cap >= 32 && SSL_get_verify_result(t->ssl) == X509_V_OK && EVP_PKEY_get_raw_public_key(peer, out, &len) == 1 &&
         len == 32 ? 0 : -1;
+}
+
+/* The certificates that prove the peer, once the handshake is complete: its own, then those up to the root that we trust, or
+ * after a ticket only its own. DER, each with its length before it, 4 bytes, the lowest first. Gives the length of all and
+ * writes them if there is room. 0: there are none, or nobody checked. */
+size_t bquic_tls_peer_certs(void *tls, uint8_t *out, size_t cap) {
+    struct tls *t = tls;
+    X509 *own = t->done && SSL_get_verify_mode(t->ssl) != SSL_VERIFY_NONE && SSL_get_verify_result(t->ssl) == X509_V_OK ? SSL_get0_peer_certificate(t->ssl) : NULL;
+    STACK_OF(X509) *chain = own ? SSL_get0_verified_chain(t->ssl) : NULL;
+    size_t need = 0;
+    for (int i = 0; own && i < (chain ? sk_X509_num(chain) : 1); i++) {
+        X509 *cert = chain ? sk_X509_value(chain, i) : own;
+        int len = i2d_X509(cert, NULL);
+        if (len <= 0) return 0;
+        if (cap >= need + 4 + (size_t)len) {
+            for (int k = 0; k < 4; k++) out[need + (size_t)k] = (uint8_t)((unsigned)len >> 8 * k);
+            uint8_t *at = out + need + 4;
+            i2d_X509(cert, &at);
+        }
+        need += 4 + (size_t)len;
+    }
+    return need;
 }
 
 /* Random bytes nobody can guess. 0 when it worked. */

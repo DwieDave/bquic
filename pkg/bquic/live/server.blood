@@ -350,6 +350,8 @@ pub fn Server.stream_stop_sending(mut s: Server, conn_id: u64, stream_id: bquic.
 pub fn Server.send_datagram(mut s: Server, conn_id: u64, data: [u8]) fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.send_datagram(data)? }
 pub fn Server.recv_datagram(mut s: Server, conn_id: u64, mut out: std.bytes.Bytes) -> Option<u64> fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.recv_datagram(mut out)? }
 pub fn Server.negotiated_alpn(s: Server, conn_id: u64) -> Option<str> needs { bquic.native.Native } fails { bquic.Error } { s.peers[s.find(conn_id)?].conn.negotiated_alpn() }
+/// See `bquic.Connection.peer_certs`.
+pub fn Server.peer_certs(s: Server, conn_id: u64) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } fails { bquic.Error } { s.peers[s.find(conn_id)?].conn.peer_certs() }
 pub fn Server.conn_stats(s: Server, conn_id: u64) -> bquic.ConnStats fails { bquic.Error } { s.peers[s.find(conn_id)?].conn.stats() }
 
 /// Says goodbye to one client and forgets it.

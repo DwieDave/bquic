@@ -88,7 +88,7 @@ The two that do not apply: one splits an array of C addresses into runs for `wri
 | Making one | `Connection.client_with_tls`, `.server_with_tls` (takes the client's first packet in by itself), `.server_marked` (the same with its ECN mark), `.server_after_retry`, `.destroy`; `write_retry`, `write_version_negotiation` |
 | Packets | `Connection.read_packet`, `.read_marked`, `.write_packet`, `.write_burst` |
 | Time | `Connection.next_expiry_ns`, `.handle_expiry` |
-| State | `Connection.role`, `.is_handshake_completed`, `.is_closing`, `.is_draining`, `.is_closed`, `.close_info`, `.negotiated_alpn`, `.negotiated_group`, `.peer_raw_key`, `.remote_params`, `.stats` |
+| State | `Connection.role`, `.is_handshake_completed`, `.is_closing`, `.is_draining`, `.is_closed`, `.close_info`, `.negotiated_alpn`, `.negotiated_group`, `.peer_raw_key`, `.peer_certs`, `.remote_params`, `.stats` |
 | Streams | `Connection.open_bidi_stream`, `.open_uni_stream`, `.stream_write`, `.stream_finish`, `.stream_read`, `.stream_reset`, `.stream_stop_sending`, `.stream_state`, `.streams_bidi_left`, `.streams_uni_left`, `.max_data_left` |
 | Datagrams | `Connection.send_datagram`, `.recv_datagram`, `.max_datagram_size` |
 | Paths | `Connection.migrate`, `.remote_addr`, `.local_scids`, `.initiate_key_update`, `.seen_at` |
@@ -172,6 +172,8 @@ New, for many connections on one socket: `Connection.is_reset(packet, remote)`. 
 New, for streams: after an `open_…_stream` failed with `StreamLimit`, the event `StreamsAvailable { uni }` says that the peer allows more of that kind.
 
 New, for 0-RTT. Client: `Connection.next_ticket()` gives tickets some time after the handshake, each for one later connection by `Connection.client_with_ticket(..., ticket)`. If `.can_send_early()` is true then, streams can be opened and written to at once. `.early_taken()` tells whether the server took it. If not, everything goes again by itself after the handshake; streams beyond the server's new limits get `StreamReset`. A ticket is as secret as a key. Server: `TransportConfig.early_data`, and one `ServerTlsCtx` for all connections. A ticket counts while the server's own transport settings are as they were, and not after a restart. What comes before `is_handshake_completed` may be a copy that somebody sent again, and `peer_raw_key` is not known yet: the application has to wait with whatever must not happen twice.
+
+New, for certificates of clients: with `ServerConfig.client_ca_pem` a server asks each client for one, with `client_cert_optional` it also takes those that have none. `ClientConfig.cert_pem` and `.key_pem` are what a client shows. `Connection.peer_certs()` gives the certificates that prove the peer, at either end. A client that is refused was connected before: it hears `Closed` with 0x174 when it showed none.
 
 New, for flow control: `max_connection_window` lets the room for all streams together grow from `initial_max_data`, as `max_stream_window` does for one. Off unless set.
 
