@@ -100,6 +100,8 @@ struct Way {
     bytes_recv: u64,
     /// That limit is reached.
     stuck: bool,
+    /// What was due found no room in the window, or its turn has not come. An ACK or a timer changes that, not the clock.
+    full: bool,
     /// The first packet number that came with the present keys.
     phase_from: Option<u64>,
     /// The pacer has something for then.

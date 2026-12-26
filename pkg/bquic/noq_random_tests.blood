@@ -225,7 +225,10 @@ fn after(links: Links, nat: bool, steps: [Step]) -> bool needs { bquic.native.Na
     let m = maze(links, nat)?
     defer m.part()
     for s in steps { m.take(s)? }
-    m.holds()?
+    let goes_on = m.holds()?
+    // Nothing was ever due that could not be done.
+    assert m.stood == 0
+    goes_on
 }
 
 /// Whether `steps` may be the end of the connection: somebody closed it, the server is elsewhere and the client cannot know, or each end gave
@@ -428,5 +431,27 @@ test "whatever happens to the paths, both ends talk on or both come to an end" {
             if goes_on { talked += 1 }
         }
         assert talked * 2 > 300
+    }
+}
+
+/// The question on the second path is due, and what the client sent to a server that is gone fills the window.
+test "a question that finds no room in the window does not call for a turn again and again" {
+    provide { bquic.native.Native } {
+        let m = maze(.Pairs, false)?
+        defer m.part()
+        for s in [Step.Open { to: 0, backup: true }, .Move { by: 1, at: 0 }, .Say { by: 0, uni: true, len: 9_000, fin: true }] { m.take(s)? }
+        m.rest(40_000)?
+        assert m.stood == 0
+    }
+}
+
+/// The server's ACK for a path that was given up can only go on one whose new address the client has not proven, and there is no room.
+test "an ACK that cannot leave yet does not call for a turn again and again" {
+    provide { bquic.native.Native } {
+        let m = maze(.Pairs, false)?
+        defer m.part()
+        for s in [Step.Open { to: 0, backup: false }, .Turn { by: 0 }, .Status { by: 0, nth: 0, backup: true }, .Wait, .Turn { by: 1 }, .Move { by: 0, at: 0 }, .Shut { by: 1, nth: 1 }] { m.take(s)? }
+        m.rest(5_000)?
+        assert m.stood == 0
     }
 }
