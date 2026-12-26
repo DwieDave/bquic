@@ -1,0 +1,133 @@
+/// Callers at a `Server`: held until there is a word, or asked to come back.
+namespace bquic.live
+
+fn server_with(hold_callers: bool, retry_above: u64) -> Server needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+    let config = test_server_cfg(bquic.TransportConfig {}, ["h3"])
+    config.hold_callers = hold_callers
+    config.retry_above = retry_above
+    Server.bind(std.sys.SocketAddr.localhost(0), config)?
+}
+
+fn client_of(s: Server) -> Client needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+    begin(s.local_addr(), test_client_cfg(bquic.TransportConfig {}, ["other", "h3"]))?
+}
+
+/// The server's next event, while both go on.
+fn next_of(mut s: Server, mut c: Client) -> ServerEvent needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+    let until = std.sys.Clock.now() + 5_000 * MS
+    while std.sys.Clock.now() < until {
+        if s.next_event() is .Some(e) { return e }
+        c.drive_once(0)?
+        s.drive_once(1)?
+    }
+    fail .Timeout
+}
+
+fn call_at(mut s: Server, mut c: Client) -> u64 needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+    let .Called { caller_id, peer_addr } = next_of(mut s, mut c)? else { fail .InvalidState { detail: "something else" } }
+    assert peer_addr.port() == c.local_addr().port()
+    caller_id
+}
+
+test "a caller waits for the server's word, and keeps its number" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = server_with(true, std.u64.MAX)?
+        defer s.close()
+        let c = client_of(s)?
+        defer c.destroy()
+        let id = call_at(mut s, mut c)?
+        {
+            let .Some(who) = s.caller(id) else { assert false; return }
+            assert who.hello() == .Some(bquic.Hello { alpn: ["other", "h3"], server_name: .Some("localhost") }) && !who.is_proven() && who.may_retry()
+            assert s.held == who.size() && s.peers.is_empty()
+        }
+        s.accept(id)?
+        assert s.held == 0 && s.callers.is_empty() && s.unfinished == 1 && s.caller(id) is .None
+        assert next_of(mut s, mut c)? is .PeerConnected { conn_id, .. } && conn_id == id
+        assert s.unfinished == 0 && s.negotiated_alpn(id)? == .Some("h3")
+        assert (try s.accept(id)) is .Err(.InvalidState { .. })
+    }
+}
+
+test "a caller that is turned away knows it at once" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = server_with(true, std.u64.MAX)?
+        defer s.close()
+        let c = client_of(s)?
+        defer c.destroy()
+        s.refuse(call_at(mut s, mut c)?)?
+        assert s.held == 0 && s.callers.is_empty() && s.by_cid.is_empty()
+        assert (try next_of(mut s, mut c)) is .Err(.Closed { is_application: false, code: 2, .. })
+    }
+}
+
+test "a caller comes back after the server's Retry, and is not asked twice" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = server_with(true, std.u64.MAX)?
+        defer s.close()
+        let c = client_of(s)?
+        defer c.destroy()
+        let first = call_at(mut s, mut c)?
+        s.retry(first)?
+        assert s.callers.is_empty()
+        let id = call_at(mut s, mut c)?
+        assert id != first
+        assert (try s.retry(id)) is .Err(.InvalidState { .. })
+        {
+            let .Some(who) = s.caller(id) else { assert false; return }
+            assert who.is_proven()
+        }
+        s.accept(id)?
+        assert next_of(mut s, mut c)? is .PeerConnected { .. }
+    }
+}
+
+test "with many unfinished handshakes a new caller first shows where it is" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = server_with(false, 1)?
+        defer s.close()
+        // The first is let in as it is, and then says nothing more.
+        let (a, b) = (client_of(s)?, client_of(s)?)
+        defer a.destroy()
+        defer b.destroy()
+        a.flush()?
+        s.drive_once(100)?
+        assert s.peers.len_linear() == 1 && s.unfinished == 1
+        b.flush()?
+        s.drive_once(100)?
+        assert s.peers.len_linear() == 1
+        assert next_of(mut s, mut b)? is .PeerConnected { conn_id: 2, .. }
+        assert s.unfinished == 1
+        assert next_of(mut s, mut a)? is .PeerConnected { conn_id: 1, .. }
+        assert s.unfinished == 0
+        s.close_conn(1, 0, "")?
+        assert s.unfinished == 0 && s.peers.len_linear() == 1
+    }
+}
+
+test "callers without a word go when their time is over, and hold only so much" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = server_with(true, std.u64.MAX)?
+        defer s.close()
+        let c = client_of(s)?
+        defer c.destroy()
+        let (packet, from, now) = (std.bytes.Bytes.new(), std.sys.SocketAddr.localhost(9), std.sys.Clock.now())
+        assert c.conn.write_packet(mut packet, now)? >= 1_200
+        s.held = MOST_BYTES
+        s.take_packet(packet.view_of(), .NotEct, from, now)
+        assert s.callers.is_empty()
+        s.held = 0
+        s.take_packet(packet.view_of(), .NotEct, from, now - 9_000 * MS)
+        s.drive_once(0)?
+        assert s.callers.len() == 1 && s.held > 1_200
+        let one = s.held
+        s.take_packet(packet.view_of(), .NotEct, from, now)
+        assert s.callers.len() == 1 && s.held == 2 * one
+        s.ignore(s.last_id)?
+        assert s.callers.is_empty() && s.held == 0 && s.by_cid.is_empty()
+        s.take_packet(packet.view_of(), .NotEct, from, now - 10_000 * MS)
+        s.swept = 0
+        s.drive_once(0)?
+        assert s.callers.is_empty() && s.held == 0 && s.by_cid.is_empty()
+    }
+}

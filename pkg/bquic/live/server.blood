@@ -3,9 +3,18 @@ namespace bquic.live
 /// As many events wait for `next_event`. Then the oldest go, so that whoever does not ask is not buried.
 priv const MOST_EVENTS: u64 = 65_536
 
+/// What callers that wait for a word may hold: so many at once, so many bytes each, and so many together. As noq has it.
+priv const MOST_CALLERS: u64 = 65_536
+priv const MOST_BYTES_EACH: u64 = 10 << 20
+priv const MOST_BYTES: u64 = 100 << 20
+
 /// What `Server.next_event` tells. `conn_id` is the server's number for the connection, never used twice.
 @derive(Copy, Eq, Show)
 pub enum ServerEvent {
+    /// Only with `ServerConfig.hold_callers`: somebody wants a connection, and `Server.caller` tells what is known. It waits for
+    /// `accept`, `refuse`, `retry` or `ignore`, but no longer than a handshake may take. With `accept` its number becomes the
+    /// connection's.
+    Called { caller_id: u64, peer_addr: std.sys.SocketAddr },
     PeerConnected { conn_id: u64, peer_addr: std.sys.SocketAddr },
     StreamOpened { conn_id: u64, stream_id: bquic.wire.StreamId },
     StreamReadable { conn_id: u64, stream_id: bquic.wire.StreamId, fin: bool },
@@ -29,7 +38,6 @@ priv linear struct Peer {
 }
 
 /// Many connections on one UDP socket. Linear: release it with `close`.
-// note: no Retry, so a flood of made-up addresses can take all places until their handshakes time out.
 pub linear struct Server {
     priv port: Port,
     priv tls: bquic.ServerTlsCtx,
@@ -43,17 +51,34 @@ pub linear struct Server {
     priv by_cid: Map<u64, u64>,
     priv secret: [u8; 16],
     priv events: std.VecDeque<ServerEvent>,
+    priv holds: bool,
+    /// Those that wait for a word. Their numbers are of the same row as the connections'.
+    priv callers: Map<u64, bquic.Caller>,
+    /// How many bytes they hold.
+    priv held: u64,
+    priv swept: u64,
+    /// How many of `peers` have not completed their handshakes.
+    priv unfinished: u64,
+    priv retry_above: u64,
+    priv rules: bquic.TokenRules,
+    /// What is between our clock and the time since 1970.
+    priv epoch: u64,
 }
 
 /// Port 0 in `local` takes a free one.
-pub fn Server.bind(local: std.sys.SocketAddr, config: bquic.ServerConfig) -> Server needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { bquic.Error } {
+pub fn Server.bind(local: std.sys.SocketAddr, config: bquic.ServerConfig) -> Server needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     if config.max_connections == 0 { fail .InvalidConfig { detail: "max_connections has to be 1 at least" } }
     let tls = bquic.ServerTlsCtx.new(config)?
     errdefer tls.close()
-    let secret: [u8; 16] = [0; 16]
-    if bquic.native.Native.random(mut secret) != 0 { fail .InternalError { detail: "the system has no random numbers" } }
+    let (secret, seal): ([u8; 16], [u8; 32]) = ([0; 16], [0; 32])
+    if bquic.native.Native.random(mut secret) != 0 || bquic.native.Native.random(mut seal) != 0 { fail .InternalError { detail: "the system has no random numbers" } }
+    // Some machines begin in 1970 until they are told the time. Only we read our tokens, so then 2020 does as well.
+    let epoch = std.u64.saturating_sub(std.num.max(std.time.wall_ns(), 1_577_836_800_000_000_000).to_u64(), std.sys.Clock.now())
     let port = Port.open(local)?
-    Server { port, tls, transport: config.transport.clone(), most: config.max_connections, last_id: 0, peers: Vec.new_linear(), places: Map.new(), by_cid: Map.new(), secret, events: std.VecDeque.new() }
+    Server {
+        port, tls, transport: config.transport.clone(), most: config.max_connections, last_id: 0, peers: Vec.new_linear(), places: Map.new(), by_cid: Map.new(), secret, events: std.VecDeque.new()
+        holds: config.hold_callers, callers: Map.new(), held: 0, swept: 0, unfinished: 0, retry_above: config.retry_above, rules: bquic.TokenRules { secret: seal }, epoch
+    }
 }
 
 pub fn Server.local_addr(s: Server) -> std.sys.SocketAddr { s.port.here }
@@ -83,6 +108,13 @@ pub fn Server.drive_once(mut s: Server, timeout_ms: u64) needs { bquic.native.Na
             s.peers[i].conn.handle_expiry(now) ?? ()
             s.peers[i].dirty = true
         }
+    }
+    if !s.callers.is_empty() && now >= after(s.swept, 1_000) {
+        s.swept = now
+        let (over, limit): (Vec<u64>, u64) = ([], s.transport.handshake_timeout_ms)
+        let patience = if limit == 0 { std.u64.MAX } else { limit }
+        s.callers.for_each { id, c => if after(c.came_ns(), patience) <= now { over.push(id) } }
+        for id in over { s.ignore(id) ?? () }
     }
     s.flush_all()?
 }
@@ -126,11 +158,21 @@ priv fn Server.take_in(mut s: Server) -> bool needs { bquic.native.Native, std.s
 
 fn Server.take_packet(mut s: Server, packet: [u8], ecn: bquic.recovery.Ecn, from: std.sys.SocketAddr, now: u64) needs { bquic.native.Native, std.sys.Net } {
     let .Ok(h) = try bquic.wire.parse_packet_header(packet, bquic.CID_LEN) else { return }
-    if s.by_cid.lookup(key(s.secret, h.dcid)) is .Some(id) && s.places.lookup(id) is .Some(i) {
-        // A client that breaks the rules is told so and let go of in `flush_all`.
-        s.peers[i].conn.read_marked(packet, ecn, s.port.here, from, now) ?? ()
-        s.peers[i].dirty = true
-        return
+    if s.by_cid.lookup(key(s.secret, h.dcid)) is .Some(id) {
+        if s.places.lookup(id) is .Some(i) {
+            // A client that breaks the rules is told so and let go of in `flush_all`.
+            s.peers[i].conn.read_marked(packet, ecn, s.port.here, from, now) ?? ()
+            s.peers[i].dirty = true
+            return
+        }
+        if move s.callers.remove(id) is .Some(c) {
+            let (size, knew) = (c.size(), c.hello() is .Some(_))
+            let _ = c.add(packet, ecn, from, std.num.min(MOST_BYTES_EACH, size + (MOST_BYTES - s.held)))
+            s.held += c.size() - size
+            if !knew && c.hello() is .Some(_) { s.tell(.Called { caller_id: id, peer_addr: c.remote_addr() }) }
+            s.callers.insert(id, move c)
+            return
+        }
     }
     if packet.len() < bquic.MIN_INITIAL_UDP_PAYLOAD { return }
     if h.kind is .Unknown {
@@ -139,13 +181,82 @@ fn Server.take_packet(mut s: Server, packet: [u8], ecn: bquic.recovery.Ecn, from
         return
     }
     if !(h.kind is .Initial) || s.peers.len_linear() >= s.most { return }
-    let made = try bquic.Connection.server_marked(s.tls, .None, packet, ecn, s.transport, s.port.here, from, now)
-    let .Ok(conn) = move made else { return }
+    let came = try bquic.Caller.new(packet, ecn, s.port.here, from, now)
+    let .Ok(c) = move came else { return }
+    let answer = std.bytes.Bytes.new()
+    if (try c.check(s.rules, now + s.epoch)) is .Ok(.Stale) {
+        let _ = c.refuse(mut answer, bquic.INVALID_TOKEN)
+        let _ = std.sys.Net.send_to(s.port.fd, from, answer.view_of()) ?? 0
+        return
+    }
+    if !c.is_proven() && s.unfinished + s.callers.len() >= s.retry_above {
+        s.ask(c, now) ?? ()
+        return
+    }
     s.last_id += 1
-    s.places.insert(s.last_id, s.peers.len_linear())
-    s.peers.push_linear(Peer { id: s.last_id, conn, cids: [], first: .Some(h.dcid), dirty: true })
+    let id = s.last_id
+    if !s.holds {
+        s.take(id, move c, now) ?? ()
+        return
+    }
+    if s.callers.len() >= MOST_CALLERS || s.held + c.size() > MOST_BYTES { return }
+    s.held += c.size()
+    s.by_cid.insert(key(s.secret, h.dcid), id)
+    if c.hello() is .Some(_) { s.tell(.Called { caller_id: id, peer_addr: from }) }
+    s.callers.insert(id, move c)
+}
+
+/// Begins the connection of a caller.
+priv fn Server.take(mut s: Server, id: u64, move c: bquic.Caller, now: u64) needs { bquic.native.Native } fails { bquic.Error } {
+    let first = c.dcid()
+    let conn = c.accept(s.tls, s.transport, now)?
+    s.places.insert(id, s.peers.len_linear())
+    s.peers.push_linear(Peer { id, conn, cids: [], first: .Some(first), dirty: true })
+    s.unfinished += 1
     s.learn(s.peers.len_linear() - 1)
 }
+
+/// Sends a Retry.
+priv fn Server.ask(s: Server, c: bquic.Caller, now: u64) needs { bquic.native.Native, std.sys.Net } fails { bquic.Error } {
+    let out = std.bytes.Bytes.new()
+    let _ = c.retry(s.rules, now + s.epoch, mut out)?
+    let _ = std.sys.Net.send_to(s.port.fd, c.remote_addr(), out.view_of()) ?? 0
+}
+
+/// A caller that waits for a word, to ask it for its `hello`, whether it `is_proven` and so on. None: it is gone.
+pub fn Server.caller(s: Server, caller_id: u64) -> Option<view bquic.Caller> { s.callers.get_view(caller_id) }
+
+/// The caller does not wait any more.
+priv fn Server.let_go(mut s: Server, caller_id: u64) -> bquic.Caller fails { bquic.Error } {
+    let gone = s.callers.remove(caller_id)
+    let .Some(c) = move gone else { fail .InvalidState { detail: "no caller $caller_id" } }
+    s.held -= c.size()
+    let _ = s.by_cid.remove(key(s.secret, c.dcid()))
+    c
+}
+
+/// Takes the caller. From now on `caller_id` is the number of its connection, and `PeerConnected` follows if all goes well.
+pub fn Server.accept(mut s: Server, caller_id: u64) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+    if s.peers.len_linear() >= s.most { fail .InvalidState { detail: "as many connections as max_connections allows" } }
+    let c = s.let_go(caller_id)?
+    s.take(caller_id, move c, std.sys.Clock.now())?
+}
+
+/// Turns the caller away and says so, with a code of QUIC itself such as `bquic.REFUSED` or `bquic.NO_PROTOCOL`.
+pub fn Server.refuse(mut s: Server, caller_id: u64, code: u64 = bquic.REFUSED) needs { bquic.native.Native, std.sys.Net } fails { bquic.Error } {
+    let (c, out) = (s.let_go(caller_id)?, std.bytes.Bytes.new())
+    let _ = c.refuse(mut out, code)
+    let _ = std.sys.Net.send_to(s.port.fd, c.remote_addr(), out.view_of()) ?? 0
+}
+
+/// Lets the caller show that it is where it says. If it does, it comes as a new one that `is_proven`. Fails if it did already.
+pub fn Server.retry(mut s: Server, caller_id: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } fails { bquic.Error } {
+    if s.callers.get_view(caller_id) is .Some(c) { s.ask(c, std.sys.Clock.now())? }
+    let _ = s.let_go(caller_id)?
+}
+
+/// Forgets the caller and says nothing. It may well try again.
+pub fn Server.ignore(mut s: Server, caller_id: u64) fails { bquic.Error } { let _ = s.let_go(caller_id)? }
 
 priv fn key(secret: [u8; 16], cid: bquic.wire.ConnectionId) -> u64 { std.crypto.siphash13(std.bytes.load_u64_le(secret, 0), std.bytes.load_u64_le(secret, 8), cid.to_bytes()) }
 
@@ -165,6 +276,7 @@ priv fn Server.hear(mut s: Server, i: u64) needs { bquic.native.Native } {
         match e {
             .HandshakeCompleted => {
                 s.peers[i].first = .None
+                s.unfinished -= 1
                 stale = true
                 if s.peers[i].conn.remote_addr() is .Some(peer_addr) { s.tell(.PeerConnected { conn_id, peer_addr }) }
             },
@@ -187,7 +299,8 @@ priv fn Server.hear(mut s: Server, i: u64) needs { bquic.native.Native } {
 priv fn Server.forget(mut s: Server, i: u64) needs { bquic.native.Native } {
     let gone = try s.peers.swap_remove(i)
     let .Ok(p) = move gone else { return }
-    let Peer { id, conn, cids, .. } = move p
+    let Peer { id, conn, cids, first, .. } = move p
+    if first is .Some(_) { s.unfinished -= 1 }
     conn.destroy()
     let _ = s.places.remove(id)
     for c in cids { let _ = s.by_cid.remove(key(s.secret, c)) }

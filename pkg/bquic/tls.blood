@@ -171,6 +171,11 @@ pub struct ServerConfig {
     pub transport: TransportConfig = TransportConfig {},
     /// Whoever comes when there are so many gets no answer.
     pub max_connections: u64 = 1_024,
+    /// Also only for `bquic.live.Server`. While so many callers have not completed their handshakes, a new one first has to
+    /// show by a Retry that it is where it says, for one more round trip. 0: each has to. `std.u64.MAX`: none.
+    pub retry_above: u64 = 256,
+    /// Also only for `bquic.live.Server`. Whoever comes waits for your word: see `ServerEvent.Called`.
+    pub hold_callers: bool = false,
 }
 
 /// Linear: release it with `close`. Connections made with it may live on.
