@@ -287,6 +287,8 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
         c.open_way(w, c.here, c.there, now)
         c.ways[w].came = whole
     }
+    // Until now it was any address of ours. That we know it is no move.
+    if c.there == c.ways[w].remote && is_any(c.ways[w].local) { c.ways[w].local = c.here }
     if !c.met && l == INITIAL {
         // The server's own id, instead of the one we made up.
         c.met = true

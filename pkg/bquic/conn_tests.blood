@@ -471,3 +471,30 @@ test "both ends get the same secret bytes for a label, and others for another" {
         assert q.ends[0].export_keying_material("a", b"", 32)?.view_of() != all[0].view_of()
     }
 }
+
+test "who may be at any address of ours learns the real one from the first packet, and that is no move" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { keep_alive_ms: 100 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let any = std.sys.SocketAddr.unspecified(1)
+        p.ends[0].ways[0].local = any
+        let packet = std.bytes.Bytes.new()
+        assert p.ends[0].write_packet(mut packet, p.now)? > 0 && p.ends[0].addressed().0 == any
+        p.put(1, packet)
+        // Not one that somebody made up.
+        packet.clear()
+        packet.resize(1_200, 0xc0)
+        p.ends[0].read_packet(packet.view_of(), end_at(7), end_at(1), p.now)?
+        assert p.ends[0].ways[0].local == any
+        p.shake_hands()?
+        p.run(300)?
+        assert p.ends[0].ways[0].local == end_at(0) && p.ends[0].addressed().0 == end_at(0)
+        assert p.ends[0].ways[0].asks == 0 && p.ends[1].ways[0].asks == 0
+        // Once it is known it stays, wherever packets come.
+        packet.clear()
+        while p.ends[1].write_packet(mut packet, p.now)? == 0 { p.now += 10 * MS; p.ends[1].handle_expiry(p.now)? }
+        let before = p.ends[0].pkt_recv
+        p.ends[0].read_packet(packet.view_of(), end_at(7), end_at(1), p.now)?
+        assert p.ends[0].pkt_recv > before && p.ends[0].ways[0].local == end_at(0)
+    }
+}

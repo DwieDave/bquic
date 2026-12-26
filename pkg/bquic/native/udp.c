@@ -120,6 +120,8 @@ int32_t bquic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
     int on = 1;
     (void)setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &on, sizeof(on));
     (void)setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &on, sizeof(on));
+    (void)setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on));
+    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on));
     int sz = (buf_bytes > (uint32_t)INT_MAX) ? INT_MAX : (int)buf_bytes;
     /* Best-effort kernel socket buffer sizing; fall back gracefully if capped by OS sysctl. */
     while (sz >= 262144) {
@@ -174,37 +176,83 @@ int32_t bquic_udp_beside(int32_t fd, const bq_addr *remote) {
 
 #define BQ_UDP_BATCH_MAX 64u
 
-/* Room for the one thing we ask of the system beside a packet, or tell it: its ECN bits. They go with each packet, since a
- * socket serves many connections and not every path takes them. */
+/* Room for what we ask of the system beside a packet, or tell it: its ECN bits, and which of our addresses it came to or
+ * leaves from. They go with each packet, since a socket serves many connections and not every path takes the bits. */
 typedef union {
-    char bytes[CMSG_SPACE(sizeof(int))];
+    char bytes[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct in6_pktinfo))];
     struct cmsghdr head;
-} bq_mark;
+} bq_notes;
 
-/* Gives the length, 0 for a packet without. An IPv4 address in IPv6's clothes gets none: macOS has no way to. */
-static size_t bq_put_mark(bq_mark *m, const bq_addr *remote) {
-    int bits = remote->ecn & 3, six = remote->family == 6;
-    if (bits == 0) return 0;
-    memset(m, 0, sizeof(*m));
-    m->head.cmsg_len = CMSG_LEN(sizeof(bits));
-    m->head.cmsg_level = six ? IPPROTO_IPV6 : IPPROTO_IP;
-    m->head.cmsg_type = six ? IPV6_TCLASS : IP_TOS;
-    memcpy(CMSG_DATA(&m->head), &bits, sizeof(bits));
-    return sizeof(m->bytes);
+static size_t bq_put_note(bq_notes *n, size_t at, int level, int type, const void *data, size_t len) {
+    struct cmsghdr *h = (struct cmsghdr *)(void *)(n->bytes + at);
+    h->cmsg_len = CMSG_LEN(len);
+    h->cmsg_level = level;
+    h->cmsg_type = type;
+    memcpy(CMSG_DATA(h), data, len);
+    return at + CMSG_SPACE(len);
 }
 
-/* All zero where the system said nothing. */
-static uint8_t bq_get_mark(const bq_mark *m) {
-    if (m->head.cmsg_len < CMSG_LEN(1)) return 0;
-    const unsigned char *data = CMSG_DATA(&m->head);
-    if (m->head.cmsg_level == IPPROTO_IPV6 && m->head.cmsg_type == IPV6_TCLASS) {
-        int bits = 0;
-        if (m->head.cmsg_len < CMSG_LEN(sizeof(bits))) return data[0] & 3;
-        memcpy(&bits, data, sizeof(bits));
-        return (uint8_t)(bits & 3);
+static int bq_is_mapped(const uint8_t *ip) {
+    static const uint8_t head[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    return memcmp(ip, head, sizeof(head)) == 0;
+}
+
+/* Gives the length, 0 for a packet without. An IPv4 address in IPv6's clothes gets none on macOS, which has no way to. */
+static size_t bq_put_notes(bq_notes *n, const bq_addr *remote, const bq_addr *local) {
+    int bits = remote->ecn & 3, six = remote->family == 6;
+    size_t len = 0;
+    memset(n, 0, sizeof(*n));
+    if (bits != 0) len = bq_put_note(n, len, six ? IPPROTO_IPV6 : IPPROTO_IP, six ? IPV6_TCLASS : IP_TOS, &bits, sizeof(bits));
+    if (local->family == 0 || local->family != remote->family) return len;
+#ifdef __APPLE__
+    if (six && bq_is_mapped(local->ip)) return len;
+#endif
+    if (six) {
+        struct in6_pktinfo from;
+        memset(&from, 0, sizeof(from));
+        memcpy(&from.ipi6_addr, local->ip, 16);
+        from.ipi6_ifindex = local->scope_id;
+        return bq_put_note(n, len, IPPROTO_IPV6, IPV6_PKTINFO, &from, sizeof(from));
     }
-    /* One byte. macOS names it after the option. */
-    return m->head.cmsg_level == IPPROTO_IP && (m->head.cmsg_type == IP_TOS || m->head.cmsg_type == IP_RECVTOS) ? data[0] & 3 : 0;
+    struct in_pktinfo from;
+    memset(&from, 0, sizeof(from));
+    memcpy(&from.ipi_spec_dst, local->ip, 4);
+    return bq_put_note(n, len, IPPROTO_IP, IP_PKTINFO, &from, sizeof(from));
+}
+
+/* `n` was all zero before the system wrote to it. `to` stays without a family where it said nothing. */
+static void bq_get_notes(const bq_notes *n, bq_addr *from, bq_addr *to) {
+    memset(to, 0, sizeof(*to));
+    for (size_t at = 0; at + CMSG_LEN(0) <= sizeof(n->bytes);) {
+        const struct cmsghdr *h = (const struct cmsghdr *)(const void *)(n->bytes + at);
+        size_t whole = (size_t)h->cmsg_len;
+        if (whole <= CMSG_LEN(0) || whole > sizeof(n->bytes) - at) return;
+        size_t len = whole - CMSG_LEN(0);
+        const unsigned char *data = CMSG_DATA(h);
+        if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == IPV6_TCLASS) {
+            int bits = data[0];
+            if (len >= sizeof(bits)) memcpy(&bits, data, sizeof(bits));
+            from->ecn = (uint8_t)(bits & 3);
+        } else if (h->cmsg_level == IPPROTO_IP && (h->cmsg_type == IP_TOS || h->cmsg_type == IP_RECVTOS)) {
+            /* One byte. macOS names it after the option. */
+            from->ecn = data[0] & 3;
+        } else if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == IPV6_PKTINFO && len >= sizeof(struct in6_pktinfo)) {
+            struct in6_pktinfo at6;
+            memcpy(&at6, data, sizeof(at6));
+            to->family = 6;
+            memcpy(to->ip, &at6.ipi6_addr, 16);
+            /* Only there an address says nothing without its interface. */
+            if (IN6_IS_ADDR_LINKLOCAL(&at6.ipi6_addr)) to->scope_id = (uint32_t)at6.ipi6_ifindex;
+        } else if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_PKTINFO && len >= sizeof(struct in_pktinfo)) {
+            struct in_pktinfo at4;
+            memcpy(&at4, data, sizeof(at4));
+            to->family = from->family;
+            /* In IPv6's clothes, as the sender's comes on such a socket. */
+            if (from->family == 6) to->ip[10] = to->ip[11] = 0xff;
+            memcpy(to->ip + (from->family == 6 ? 12 : 0), &at4.ipi_addr, 4);
+        }
+        at += CMSG_SPACE(len);
+    }
 }
 
 #ifdef __APPLE__
@@ -256,12 +304,13 @@ int32_t bquic_udp_recv_each(int32_t fd, uint8_t *buf, size_t slot_stride, uint32
 int32_t bquic_udp_send_batch(
     int32_t fd,
     const bq_addr *remote,
+    const bq_addr *local,
     const uint8_t *buf,
     const uint32_t *lens,
     size_t count,
     size_t *sent_out
 ) {
-    if (fd < 0 || !remote || !buf || !lens || !sent_out) return BQ_ERR_INVALID_ARG;
+    if (fd < 0 || !remote || !local || !buf || !lens || !sent_out) return BQ_ERR_INVALID_ARG;
     *sent_out = 0;
     if (count == 0) return BQ_OK;
     if (count > BQ_UDP_BATCH_MAX) count = BQ_UDP_BATCH_MAX;
@@ -273,8 +322,8 @@ int32_t bquic_udp_send_batch(
         if (bq_addr_to_sockaddr(remote, &ss, &slen) != 0) return BQ_ERR_INVALID_ARG;
         msg_name = &ss;
     }
-    bq_mark mark;
-    size_t mark_len = bq_put_mark(&mark, remote);
+    bq_notes notes;
+    size_t notes_len = bq_put_notes(&notes, remote, local);
 
 #ifdef __APPLE__
     if (!sendmsg_x) return bquic_udp_send_each(fd, remote, buf, lens, count, sent_out);
@@ -289,8 +338,8 @@ int32_t bquic_udp_send_batch(
         hdrs[i].msg_namelen = slen;
         hdrs[i].msg_iov = &iovs[i];
         hdrs[i].msg_iovlen = 1;
-        hdrs[i].msg_control = mark_len ? &mark : NULL;
-        hdrs[i].msg_controllen = (socklen_t)mark_len;
+        hdrs[i].msg_control = notes_len ? &notes : NULL;
+        hdrs[i].msg_controllen = (socklen_t)notes_len;
         off += lens[i];
     }
     ssize_t n = sendmsg_x(fd, hdrs, (unsigned int)count, 0);
@@ -316,8 +365,8 @@ int32_t bquic_udp_send_batch(
         hdrs[i].msg_hdr.msg_namelen = slen;
         hdrs[i].msg_hdr.msg_iov = &iovs[i];
         hdrs[i].msg_hdr.msg_iovlen = 1;
-        hdrs[i].msg_hdr.msg_control = mark_len ? &mark : NULL;
-        hdrs[i].msg_hdr.msg_controllen = mark_len;
+        hdrs[i].msg_hdr.msg_control = notes_len ? &notes : NULL;
+        hdrs[i].msg_hdr.msg_controllen = notes_len;
         off += lens[i];
     }
     int n = sendmmsg(fd, hdrs, (unsigned int)count, MSG_DONTWAIT);
@@ -340,20 +389,23 @@ int32_t bquic_udp_recv_batch(
     size_t slot_stride,
     uint32_t *lens_out,
     bq_addr *addrs_out,
+    bq_addr *locals_out,
     size_t max_pkts,
     size_t *recv_out
 ) {
-    if (fd < 0 || !buf || slot_stride == 0 || !lens_out || !addrs_out || !recv_out) {
+    if (fd < 0 || !buf || slot_stride == 0 || !lens_out || !addrs_out || !locals_out || !recv_out) {
         return BQ_ERR_INVALID_ARG;
     }
     *recv_out = 0;
     if (max_pkts == 0) return BQ_OK;
     if (max_pkts > BQ_UDP_BATCH_MAX) max_pkts = BQ_UDP_BATCH_MAX;
+    /* For where only `recv_each` is to be had. */
+    memset(locals_out, 0, max_pkts * sizeof(*locals_out));
 
     struct sockaddr_storage addrs[BQ_UDP_BATCH_MAX];
     struct iovec iovs[BQ_UDP_BATCH_MAX];
-    bq_mark marks[BQ_UDP_BATCH_MAX];
-    memset(marks, 0, max_pkts * sizeof(marks[0]));
+    bq_notes notes[BQ_UDP_BATCH_MAX];
+    memset(notes, 0, max_pkts * sizeof(notes[0]));
 
 #ifdef __APPLE__
     if (!recvmsg_x) return bquic_udp_recv_each(fd, buf, slot_stride, lens_out, addrs_out, max_pkts, recv_out);
@@ -366,8 +418,8 @@ int32_t bquic_udp_recv_batch(
         hdrs[i].msg_namelen = (socklen_t)sizeof(addrs[i]);
         hdrs[i].msg_iov = &iovs[i];
         hdrs[i].msg_iovlen = 1;
-        hdrs[i].msg_control = &marks[i];
-        hdrs[i].msg_controllen = (socklen_t)sizeof(marks[i]);
+        hdrs[i].msg_control = &notes[i];
+        hdrs[i].msg_controllen = (socklen_t)sizeof(notes[i]);
     }
     ssize_t n = recvmsg_x(fd, hdrs, (unsigned int)max_pkts, MSG_DONTWAIT);
     if (n < 0) {
@@ -378,7 +430,7 @@ int32_t bquic_udp_recv_batch(
     for (ssize_t i = 0; i < n; i++) {
         lens_out[i] = (uint32_t)hdrs[i].msg_datalen;
         bq_sockaddr_to_addr((const struct sockaddr *)&addrs[i], hdrs[i].msg_namelen, &addrs_out[i]);
-        addrs_out[i].ecn = bq_get_mark(&marks[i]);
+        bq_get_notes(&notes[i], &addrs_out[i], &locals_out[i]);
     }
     *recv_out = (size_t)n;
     return BQ_OK;
@@ -392,8 +444,8 @@ int32_t bquic_udp_recv_batch(
         hdrs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(addrs[i]);
         hdrs[i].msg_hdr.msg_iov = &iovs[i];
         hdrs[i].msg_hdr.msg_iovlen = 1;
-        hdrs[i].msg_hdr.msg_control = &marks[i];
-        hdrs[i].msg_hdr.msg_controllen = sizeof(marks[i]);
+        hdrs[i].msg_hdr.msg_control = &notes[i];
+        hdrs[i].msg_hdr.msg_controllen = sizeof(notes[i]);
     }
     int n = recvmmsg(fd, hdrs, (unsigned int)max_pkts, MSG_DONTWAIT, NULL);
     if (n < 0) {
@@ -403,7 +455,7 @@ int32_t bquic_udp_recv_batch(
     for (int i = 0; i < n; i++) {
         lens_out[i] = (uint32_t)hdrs[i].msg_len;
         bq_sockaddr_to_addr((const struct sockaddr *)&addrs[i], hdrs[i].msg_hdr.msg_namelen, &addrs_out[i]);
-        addrs_out[i].ecn = bq_get_mark(&marks[i]);
+        bq_get_notes(&notes[i], &addrs_out[i], &locals_out[i]);
     }
     *recv_out = (size_t)n;
     return BQ_OK;

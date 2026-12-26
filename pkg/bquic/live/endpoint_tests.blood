@@ -586,7 +586,7 @@ test "live Server ignores spoofed short-header packets and preserves peer remote
                                                         let forged = std.bytes.Bytes.with_capacity(17)
                                                         forged.push_byte(0x40u8)
                                                         scids[0].write_to(mut forged)
-                                                        s.take_packet(forged.view_of(), .NotEct, atk_addr, std.sys.Clock.now())
+                                                        s.take_packet(forged.view_of(), .NotEct, s.local_addr(), atk_addr, std.sys.Clock.now())
                                                         spoof_ok = s.peers.len_linear() == 1u64
                                                             && s.peers[0].conn.remote_addr() == orig_remote
                                                         let _ = try std.sys.Net.send_to(attacker, s.local_addr(), forged.view_of())
@@ -759,7 +759,7 @@ test "a client that no packet can reach does not stop the server" {
             count += 1
             // Or the second would have to wait its turn.
             now += 1_000_000
-            s.take_packet(packet.view_of(), .NotEct, nowhere, now)
+            s.take_packet(packet.view_of(), .NotEct, s.local_addr(), nowhere, now)
             packet.clear()
         }
         assert count > 1 && s.peers.len_linear() == 1 && s.peers[0].dirty

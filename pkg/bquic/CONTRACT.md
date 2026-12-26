@@ -92,7 +92,7 @@ The two that do not apply: one splits an array of C addresses into runs for `wri
 | Datagrams | `Connection.send_datagram`, `.recv_datagram`, `.max_datagram_size` |
 | Paths | `Connection.migrate`, `.remote_addr`, `.local_scids`, `.initiate_key_update`, `.seen_at` |
 | Events and ending | `Connection.next_event`, `.close` |
-| Sockets | `Burst.new`, `.len`, `.packet`, `.addr`, `.ecn`, `.alike`, `.piece`, `.receive`, `.send`, `.send_on`; `tune`, `beside`, `peer_of` |
+| Sockets | `Burst.new`, `.len`, `.is_full`, `.packet`, `.addr`, `.local`, `.ecn`, `.alike`, `.piece`, `.receive`, `.send`, `.send_on`; `tune`, `beside`, `send_one`, `peer_of` |
 
 Types: `TransportConfig`, `RawKeyConfig`, `Error`, `Event`, `CloseInfo`, `ConnStats`, `RemoteParams`, `StreamState`, `StreamRead`.
 
@@ -133,6 +133,12 @@ pub fn UsedTokens.take(mut u, id: [u8; 16], until_ns: u64, wall_ns: u64) -> bool
 - `bquic.live.Server` gives two to each client and does all this by itself. `ServerConfig.tokens` sets a secret that outlives it. `Client.next_token` and `ClientConfig.token` are the other side.
 
 `bquic.live.Server` with `ServerConfig.hold_callers` tells of each with `Called`, and waits for `accept`, `refuse`, `retry` or `ignore`. `Server.caller` gives the `Caller`.
+
+New, for a socket at 0.0.0.0 or [::]: `Burst.local(i, here)` is `here` with the address of ours that packet `i` came to. Given to `Caller.new` and `read_marked`, it becomes the path's, and `Burst.send` sends from there. `send_one(fd, packet, local, remote)` does the same for one packet that no connection wrote.
+
+- A path that began at 0.0.0.0 or [::] takes the address of the first new packet that opens. That is no move. Later only `migrate`, or the client's own move at a server, changes it.
+- A client that passes `here` itself leaves the choice to the system for each packet, and so lives on when its network changes. `bquic.live.Client` does that, `bquic.live.Server` uses `Burst.local`.
+- With `send_on` nothing changes: its socket has one address.
 
 New, for multipath (`TransportConfig.max_paths` above 1, and the peer wants it too): `Connection.is_multipath`, `.open_path(local, remote, backup, now) -> u32` (client only), `.close_path(id, code, now)`, `.set_path_backup(id, backup)`, `.paths()`, `.addressed()` (from and to of the packet written last), and the events `PathOpened`, `PathClosed`, `PathStatus`. `answered_from(local, remote)` is for a client that sends its first packets to several addresses at once: it names the one that answered, before the handshake is confirmed, and changes nothing else. `migrate` stays: with a peer that has multipath it opens a path and moves there, with others it is RFC 9000's migration.
 
