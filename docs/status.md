@@ -29,17 +29,21 @@ Measured at 0.1.0 on a busy Mac, over UDP on loopback through `line.c`: a stream
 
 ## Missing beside noq
 
-Found by reading noq's tests.
+Found by reading noq's tests and its functions.
 
-- A second round of NAT traversal does not ask again on a path that is there already.
-- The longest packet is searched for on the main path only.
-- How many paths there may be cannot be raised while connected.
-- A goodbye gets no answer, so whoever closes waits three timeouts instead of one round trip. It takes no owed ACKs along either.
-- What was under way when the line broke is asked for ever more rarely. So it may take as long again as the gap until it goes on, when the application sends nothing new and there is no keep-alive. noq asks every few seconds.
-- A client does not look at whether a packet came from an address of the server that it knows. RFC 9000, section 9, says that it must drop those that did not. The packet still has to be sealed with the connection's keys.
-- No event says that the peer allows more streams again, and a server cannot refuse a bad Retry token with INVALID_TOKEN.
-- An end that only receives never lets go of old ranges in its ACKs, so they stay up to about 160 bytes long on a line with losses.
-- The first connection id of a client has no reset token, so a client that forgot the connection cannot end it with a reset.
+- The extension by which one end tells the other how often to acknowledge (draft-ietf-quic-ack-frequency).
+- A call that says that the network has changed.
+- What a path had sent and lost once it is closed: `PathClosed` comes without it.
+- An event for when the handshake is confirmed.
+- A call that sends many datagrams at once, and the rate of delivery in the statistics.
+- A server with certificates cannot ask its client for one. With raw keys it does.
+- Ids of our own that are of no length, or that are replaced after some time.
+- An address that the server would rather be called at: a client reads it and does not go there, a server cannot name one.
+- A congestion control of the application's own, and a log of the keys, for Wireshark.
+
+## Where it leaves the RFCs
+
+- After a gap in the line a connection asks again every two seconds at the latest. RFC 9002, section 6.2.1, lets that time double without end, and then it can take as long again as the gap until it goes on. noq does the same.
 
 ## Not verified
 
