@@ -24,9 +24,9 @@ A `Connection` has no socket and no clock. The program gives it the packets that
 
 **Not there:** HyStart++ for CUBIC, and sharing one connection's load between equal paths.
 
-BBR differs from its draft in six places. Five are marked "Not in the draft" in [`bbr.blood`](pkg/bquic/recovery/bbr.blood). The sixth is what a mark of congestion (ECN CE) does, which the draft leaves open: here it counts as a loss.
+BBR differs from its draft in seven places. Six are marked "Not in the draft" in [`bbr.blood`](pkg/bquic/recovery/bbr.blood). The seventh is what a mark of congestion (ECN CE) does, which the draft leaves open: here it counts as a loss.
 
-BBR does not share a line evenly with CUBIC. In our simulation it takes most of it where the queue is short, and about half where the queue is deep. A CUBIC that joins a BBR on a line of 100 Mbit/s got at least 40 % in 400 simulated runs with a queue of 200 ms, and at least 18 % in 400 runs with one of 20 ms. Two CUBICs left each other at least 35 % there, in 40 runs. When a path becomes longer, BBR notices it after up to ten seconds, as in the draft.
+BBR does not share a line evenly with CUBIC. In our simulation it takes most of it where the queue is short, and about half where the queue is deep. A CUBIC that joins a BBR on a line of 100 Mbit/s got at least 40 % in 400 simulated runs with a queue of 200 ms, and at least 18 % in 400 runs with one of 20 ms. Two CUBICs left each other at least 35 % there, in 40 runs. When a path becomes longer, BBR notices it after up to ten seconds, as in the draft, and is slow until then: over 100 ms instead of 20, with 1 % of the packets lost, it carried about a tenth of 100 Mbit/s in our simulation, and most of it afterwards.
 
 ## Building
 

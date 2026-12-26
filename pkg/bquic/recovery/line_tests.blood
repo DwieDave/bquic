@@ -265,6 +265,14 @@ test "a path that loses by itself is not taken for a full queue because its roun
     assert longer.late_bytes > 10_000_000
 }
 
+test "a BBR that has become slow on a path that loses becomes fast again" {
+    // While each lost packet was too much for the little under way, this was 0.3 to 4 MB/s.
+    for press in [5u64, 11, 17] {
+        let t = Trial { delay: 10 * MS, rate: 12_500_000, queue: 2_500_000, window: 10_000_000, press: press * MS, change_at: 4_000 * MS, then_delay: FAR, then_lose: 10, seconds: 64, from: 24 }
+        assert run(t)?.late_bytes > 6_500_000
+    }
+}
+
 /// One of several that share a line: an endless stream without a limit of its own. Nothing is sent again, only counted.
 /// `hello`: when its first packet is answered, `start`: from when on it sends.
 priv struct Flow { p: Path, r: Received, back: Way, pn: u64 = 0, got: u64 = 0, hello: u64 = NEVER, start: u64 = NEVER, wake: u64 = 0 }
@@ -291,7 +299,7 @@ priv fn Flow.shake_hands(mut f: Flow, mut line: Way, at: u64, now: u64) fails { 
     f.start = now
 }
 
-/// Mbit/s of each from second 20 on, or 15 s after the last one came, then the queue there in ms: its mean over the packets of
+/// Which part of the line in % each got from second 20 on, or 15 s after the last one came, then the queue there in ms: its mean over the packets of
 /// that time.
 priv fn share(kinds: [Congestion], delay: u64, rate: u64, queue: u64, apart: u64, seconds: u64) -> Vec<u64> fails { Violation } {
     let line = Way { delay, rate, queue }
@@ -363,7 +371,7 @@ priv fn share(kinds: [Congestion], delay: u64, rate: u64, queue: u64, apart: u64
         sent += s.delivered_bytes + s.lost_bytes + s.in_flight
     }
     assert sent == line.given
-    let out = [f.got * 8_000 / ((end - from) / MS) / 1_000_000 for f in flows]
+    let out = [f.got * 100_000 / ((end - from) / MS) / rate for f in flows]
     out.push(waited / std.num.max(packets, 1) / 1_000)
     move out
 }
@@ -392,7 +400,7 @@ test "a CUBIC that comes to a line with a BBR on it is not starved" {
     assert one[1] >= 25
     // At 20 Mbit/s, where four packets may wait on what counts as an empty line.
     let slow = share([.Bbr, .Cubic], 20 * MS, 2_500_000, 1_250_000, 937 * MS, 80)?
-    assert slow[1] >= 6
+    assert slow[1] >= 30
 }
 
 test "a CUBIC that comes late to a line with a BBR on it is not starved" {
@@ -410,6 +418,13 @@ test "a CUBIC that comes to a BBR where the queue is short keeps a fifth" {
     for start in [733u64, 4_247, 20_011] {
         let one = share([.Bbr, .Cubic], 20 * MS, 12_500_000, 250_000, start * MS, start / 1_000 + 60)?
         assert one[1] >= 20
+    }
+}
+
+test "on a slow line with a queue of seven packets a CUBIC keeps its part beside a BBR" {
+    // If BBR took no notice of a few packets lost while the queue is full, the CUBIC would keep 20 to 28 %.
+    for start in [1_100u64, 1_720, 2_960] {
+        assert share([.Bbr, .Cubic], 20 * MS, 625_000, 10_000, start * MS, 60)?[1] >= 32
     }
 }
 
