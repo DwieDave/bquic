@@ -586,6 +586,12 @@ pub fn Path.amplification_blocked(mut p: Path, blocked: bool, now: u64) {
     p.blocked = blocked
 }
 
+/// The line may work again: the next timeout comes as if none had gone by before. Window and round trip stay.
+pub fn Path.wake(mut p: Path, now: u64) {
+    p.ptos = 0
+    p.waiting_from = now
+}
+
 /// The path leads another way now. Packet numbers go on; everything measured starts anew.
 pub fn Path.moved(mut p: Path, now: u64) {
     let packet = std.num.min(std.num.max(p.config.packet, LEAST_PACKET), p.mtu.most)

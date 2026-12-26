@@ -1,0 +1,100 @@
+/// What happens to a connection when the machine's network changes and the application says so.
+namespace bquic
+
+/// noq: network_change_selective_hint.
+test "a path whose address is gone is replaced, the other stays" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        p.run(200)?
+        assert p.ends[0].open_path(end_at(2), end_at(1), true, p.now)? == 1
+        p.run(100)?
+        // The Wi-Fi is off, and another interface has taken its place.
+        p.cut = [end_at(0)]
+        p.home = end_at(3)
+        p.ends[0].network_changed([0], p.now)?
+        assert p.talks(100)?
+        assert p.told.contains(.PathClosed { id: 0, code: POOR }) && p.told.contains(.PathOpened { id: 2 }) && !p.told.contains(.PathClosed { id: 1, code: POOR })
+        let (ways, theirs) = (p.ends[0].paths(), p.ends[1].paths())
+        assert ways.len() == 2 && theirs.len() == 2
+        for x in ways { assert x.local != end_at(0) && !is_any(x.local) && x.backup == (x.id == 1) }
+    }
+}
+
+/// noq: network_change_multipath_no_hint_replaces_path.
+test "the only path is replaced too, and nothing that was under way is lost" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        p.run(200)?
+        let id = p.ends[0].open_bidi_stream()?
+        let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(50_000).view_of(), true)?
+        let _ = p.step()?
+        p.cut = [end_at(0)]
+        p.home = end_at(3)
+        p.ends[0].network_changed([0], p.now)?
+        p.run(500)?
+        let back = std.bytes.Bytes.new()
+        assert p.ends[0].stream_read(id, mut back, 100_000)?.fin && back.len() == 50_000
+        assert p.told.contains(.PathOpened { id: 1 }) && p.told.contains(.PathClosed { id: 0, code: POOR }) && p.line_of(0) == .Some(end_at(3))
+    }
+}
+
+/// noq: network_change_single_path_recovery.
+test "without multipath the path goes on from the new address, however long it was silent" {
+    provide { bquic.native.Native } {
+        for says in [false, true] {
+            let p = web(TransportConfig { allow_migration: true, keep_alive_ms: 1_000 })?
+            defer p.part()
+            p.run(200)?
+            assert p.talks(100)?
+            // It was silent for a while, with something under way, so that the next timeout is far.
+            p.cut = [end_at(0)]
+            assert !p.talks(6_000)?
+            p.home = end_at(3)
+            if says { p.ends[0].network_changed([0], p.now)? }
+            assert p.talks(100)? == says
+            if says { assert p.ends[0].paths().len() == 1 && p.line_of(0) == .Some(end_at(3)) && p.line_of(1) == .Some(end_at(3)) }
+        }
+    }
+}
+
+/// noq: network_change_server_two_paths_selective_hint, network_change_server_single_path_non_recoverable_falls_back,
+/// network_change_server_no_hint_recovers.
+test "a server gives up what it knows to be lost, but never its last path, and opens none" {
+    provide { bquic.native.Native } {
+        for round in 0..3u64 {
+            let two = round < 2
+            let lost: Vec<u32> = if round == 1 { [] } else { [0] }
+            let left: Vec<u32> = match round { 0 => [1], 1 => [0, 1], _ => [0] }
+            let p = web(several())?
+            defer p.part()
+            p.run(200)?
+            if two {
+                assert p.ends[0].open_path(end_at(2), end_at(1), false, p.now)? == 1
+                p.run(100)?
+            }
+            p.ends[1].network_changed(lost, p.now)?
+            assert p.talks(200)?
+            for i in 0..2u64 {
+                let there: Vec<u32> = []
+                for x in p.ends[i].paths() { there.push(x.id) }
+                assert there == left
+            }
+        }
+    }
+}
+
+test "a network that changes during the handshake does no harm, and a connection that is over says so" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        p.home = end_at(3)
+        p.ends[0].network_changed([0], p.now)?
+        p.run(500)?
+        assert p.talks(200)? && p.ends[0].paths().len() == 1
+        let out = std.bytes.Bytes.new()
+        let _ = p.ends[0].close(0, "", mut out, p.now)?
+        assert (try p.ends[0].network_changed([], p.now)).is_err()
+    }
+}

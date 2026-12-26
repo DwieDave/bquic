@@ -144,6 +144,8 @@ New, for multipath (`TransportConfig.max_paths` above 1, and the peer wants it t
 
 New, to raise a limit: `Connection.set_max_paths(n, now)` allows more paths at once while connected, at most 256, and never fewer than before.
 
+New, when the machine's network changes: `Connection.network_changed(lost, now)`. `lost` are the ids of the paths that lead nowhere now, such as one whose `PathInfo.local` is no address of ours any more; ask `paths()` before the call. With multipath they are given up with PATH_UNSTABLE_OR_POOR, and a client opens another to the same address for each; the last path stays if that is not possible. All others are asked at once. Until the next packet comes in, `addressed()` then gives 0.0.0.0 or [::] as our address, with the same port: the system chooses. An application that goes by our address to find the right socket has to know that.
+
 New, for direct paths (`max_peer_addresses` above 0 on both sides, needs multipath): `Connection.add_address(addr)`, `.remove_address(addr)`, `.peer_addresses()`, `.reach_out(now)`, and the events `AddressAdded`, `AddressRemoved`. The server's `add_address` tells the client at once. Only the client begins a round, with `reach_out`, and it needs an address of its own first. A path that is found comes as `PathOpened` and is a backup until `set_path_backup(id, false)`. When to begin the next round is the application's to decide.
 
 New, for address discovery: `send_observed` and `take_observed`, each on its own, and the event `ObservedAddress { path, addr }`: where the peer sees us.
