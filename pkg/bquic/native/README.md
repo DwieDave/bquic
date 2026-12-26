@@ -1,6 +1,6 @@
 # bquic.native
 
-All of bquic's C. `mask.c` is one block of AES for header protection, which Blood's `std.crypto` does not give out. `tls.c` is OpenSSL's TLS handshake, without records. `udp.c` sends and receives UDP in bursts; it comes from Blood's package `quic` ([`LICENSE.quic`](LICENSE.quic)). The rest is OpenSSL, for TLS alone.
+All of bquic's C. `mask.c` is one block of AES for header protection, which Blood's `std.crypto` does not give out. `tls.c` is OpenSSL's TLS 1.3: the handshake without records, for QUIC, and whole TLS over a byte stream that the caller moves. `udp.c` sends and receives UDP in bursts; it comes from Blood's package `quic` ([`LICENSE.quic`](LICENSE.quic)). The rest is OpenSSL, for TLS alone.
 
 `macos` (Apple silicon, macOS 15 and later) and `linux` (x86-64) hold OpenSSL 3.5.10 as static libraries with their headers, built by `native.sh` with [`openssl.patch`](openssl.patch): one line that names the Apple M5, as OpenSSL's own commit `9b810d9256` did for 4.0 and later. On macOS OpenSSL takes its fastest AES-GCM only on processors it knows by name.
 
