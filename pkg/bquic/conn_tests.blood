@@ -411,6 +411,8 @@ test "datagrams wait within their bounds, in bytes" {
         let p = pair_up(config, Line {}, 1, "echo", "echo")?
         defer p.part()
         p.shake_hands()?
+        // The ids are all given, too.
+        for _ in 0..20u64 { let _ = p.step()? }
         while p.ends[0].next_event() is .Some(_) {}
         let (block, got) = (std.bytes.Bytes.zeroed(400), std.bytes.Bytes.new())
         // Each counts 64 more than it is long.

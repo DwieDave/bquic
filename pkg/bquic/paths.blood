@@ -35,6 +35,9 @@ priv const STRAYS_MOST: u64 = 16
 priv const TRIES: u64 = 12
 /// No longer than this between two questions, as in noq.
 priv const PAUSE_MOST: u64 = 2_000 * MS
+
+/// The most that three timeouts count for, as in noq: 60 seconds.
+priv const THREE_PTO_MOST: u64 = 60_000 * MS
 /// PATH_UNSTABLE_OR_POOR.
 priv const POOR: u64 = 0x3e76
 /// APPLICATION_ABANDON_PATH.
@@ -90,6 +93,9 @@ fn Connection.longest_pto(c: Connection) -> u64 {
     if most == 0 { c.ways[0].net.pto() } else { most }
 }
 
+/// How long what is over is kept, for what may still be under way. The peer has a hand in it, by how late it answers, so there is an end.
+fn Connection.three_pto(c: Connection) -> u64 { std.num.min(3 * c.longest_pto(), THREE_PTO_MOST) }
+
 /// How long to wait for an answer to a question on way `w` after `asks` others: twice as long each time.
 fn Connection.pause(c: Connection, w: u64, asks: u64) -> u64 {
     let first = c.ways[w].net.pto()
@@ -124,7 +130,7 @@ fn Connection.give_ids(mut c: Connection, w: u64) needs { bquic.native.Native } 
 }
 
 /// Uses another id of the peer's from now on, if there is one, so that nobody can tell that it is the same connection.
-priv fn Connection.fresh_cid(mut c: Connection, w: u64) {
+fn Connection.fresh_cid(mut c: Connection, w: u64) {
     if c.ways[w].theirs.len() < 2 { return }
     let (path, seq) = (c.ways[w].id, c.ways[w].theirs[0].seq)
     c.ways[w].theirs = c.ways[w].theirs.slice(1, c.ways[w].theirs.len())
@@ -132,7 +138,7 @@ priv fn Connection.fresh_cid(mut c: Connection, w: u64) {
 }
 
 /// Asks the peer to show that it is there (RFC 9000, section 8.2).
-priv fn Connection.ask(mut c: Connection, w: u64, now: u64) {
+fn Connection.ask(mut c: Connection, w: u64, now: u64) {
     c.ways[w].asked.clear()
     c.ways[w].asks = 0
     c.ways[w].asked_wide = false
@@ -164,7 +170,7 @@ fn Connection.open_way(mut c: Connection, w: u64, local: std.sys.SocketAddr, rem
 fn Connection.leave(mut c: Connection, w: u64, code: u64, now: u64) {
     if c.ways[w].stage == .Left { return }
     let (id, was_open) = (c.ways[w].id, c.ways[w].stage == .Open)
-    c.ways[w].until = now + 3 * c.longest_pto()
+    c.ways[w].until = now + c.three_pto()
     c.ways[w].stage = .Left
     c.owe(.Abandon { path: id, code })
     c.lose_all(w)
@@ -240,7 +246,7 @@ fn Connection.follow(mut c: Connection, w: u64, here: std.sys.SocketAddr, there:
 
 priv fn Connection.way_idle_at(c: Connection, w: u64) -> u64 {
     if !c.multi || c.config.path_idle_ms == 0 || !c.has_other(w) { return NEVER }
-    std.u64.saturating_add(c.ways[w].heard_at, std.num.max(std.u64.saturating_mul(c.config.path_idle_ms, MS), 3 * c.ways[w].net.pto()))
+    std.u64.saturating_add(c.ways[w].heard_at, std.num.max(std.u64.saturating_mul(c.config.path_idle_ms, MS), std.num.min(3 * c.ways[w].net.pto(), THREE_PTO_MOST)))
 }
 
 priv fn Connection.way_ping_at(c: Connection, w: u64) -> u64 {
@@ -538,6 +544,21 @@ pub fn Connection.close_path(mut c: Connection, id: u32, code: u64, now_ns: u64)
     if c.ways[w].stage != .Open || !c.has_other(w) { fail .InvalidState { detail: "not a path that can be closed" } }
     c.clock = std.num.max(c.clock, now_ns)
     c.leave(w, code, c.clock)
+}
+
+/// From now on there may be `n` paths at once, more than before: what the peer was told is never taken back.
+pub fn Connection.set_max_paths(mut c: Connection, n: u64, now_ns: u64) needs { bquic.native.Native } fails { Error } {
+    c.usable()?
+    if !c.multi { fail .InvalidState { detail: "the peer has no multipath" } }
+    if n < c.config.max_paths || n > 256 { fail .InvalidArgument { detail: "not fewer than before, and at most 256" } }
+    c.clock = std.num.max(c.clock, now_ns)
+    if n == c.config.max_paths { return }
+    for _ in c.config.max_paths..n {
+        c.paths_ours += 1
+        c.add_way(c.paths_ours, c.clock)
+    }
+    c.config.max_paths = n
+    c.owe(.MaxPathId)
 }
 
 /// Says whether a path is only for when no other is left. The peer is told, and does as it likes.

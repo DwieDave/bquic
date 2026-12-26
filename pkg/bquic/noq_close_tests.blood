@@ -298,3 +298,58 @@ test "a goodbye takes the ACKs along that are owed, so that the other end knows 
         assert p.news(0).contains(.StreamDelivered { id })
     }
 }
+
+/// noq: client_stateless_reset. The id a client begins with has no token, those it gives later do.
+test "a client that has lost the connection can say so too" {
+    let key: [u8; 32] = [5; 32]
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { reset_key: .Some(key) })?
+        defer p.part()
+        let (packet, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let id = p.ends[1].open_uni_stream()?
+        let _ = p.ends[1].stream_write(id, "is anybody there? is anybody there?", false)?
+        assert p.ends[1].write_packet(mut packet, p.now)? > 0 && write_stateless_reset(key, packet.view_of(), mut out) > 0
+        p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)?
+        assert p.ends[1].is_draining()
+    }
+}
+
+test "whoever has many connections finds the one that a reset is for" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        let .Some(token) = p.ends[0].ways[0].theirs[0].token else { assert false; return }
+        let reset = reset_with(token)
+        assert p.ends[0].is_reset(reset.view_of(), end_at(1)) && !p.ends[0].is_reset(reset.view_of(), end_at(5)) && !p.ends[1].is_reset(reset.view_of(), end_at(0))
+        assert !p.ends[0].is_reset(reset.view_range(0, 20), end_at(1)) && !p.ends[0].is_reset(b"", end_at(1))
+        p.ends[0].read_packet(reset.view_of(), end_at(0), end_at(1), p.now)?
+        assert p.ends[0].is_draining() && !p.ends[0].is_reset(reset.view_of(), end_at(1))
+    }
+}
+
+/// noq: late_ack_does_not_extend_idle_timeout, late_ack_does_not_extend_close_timer. The situation and the 60 s are noq's.
+test "answers that come 20 seconds late do not keep a connection for longer than a minute, silent or closed" {
+    provide { bquic.native.Native } {
+        for closes in [false, true] {
+            let p = at_rest(TransportConfig {})?
+            defer p.part()
+            p.line = Line { delay: 10_000 * MS, ..Line {} }
+            p.ends[1].owe(.Ping)
+            // Until the answers to the repeated questions are here, too: one under way is asked for again, and that begins the idle time anew.
+            assert p.wait(41_000) == .None
+            assert p.ends[1].stats().smoothed_rtt_ns > 2_000 * MS && p.ends[1].stats().bytes_in_flight == 0
+            let (start, bye) = (p.now, std.bytes.Bytes.new())
+            if closes { let _ = p.ends[1].close(0, "", mut bye, p.now)? }
+            // From now on nothing arrives.
+            p.line = Line { loses: 100, ..Line {} }
+            p.ways[0].clear()
+            p.ways[1].clear()
+            while p.ends[1].life != .Closed {
+                p.now = std.num.max(p.now + 1, p.ends[1].next_expiry_ns() ?? std.u64.MAX)
+                let _ = try p.ends[1].handle_expiry(p.now)
+                let _ = p.flush()
+            }
+            if p.now - start > 60_000 * MS { fail Error.InvalidState { detail: "kept for ${(p.now - start) / MS} ms, closed: $closes" } }
+        }
+    }
+}

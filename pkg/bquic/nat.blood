@@ -207,6 +207,13 @@ pub fn Connection.reach_out(mut c: Connection, now_ns: u64) fails { Error } {
     c.nat.begin(c.nat.round + 1)
     for x in mut c.nat.candidates { x.left = QUESTIONS }
     c.nat.tick(c.clock)
+    // A path that is there already is asked too, whether it still leads somewhere.
+    for w in 0..c.ways.len() {
+        if c.ways[w].stage != .Open || c.ways[w].ask_at != NEVER { continue }
+        let named = false
+        for x in c.nat.candidates { if x.addr == c.ways[w].remote { named = true } }
+        if named { c.ask(w, c.clock) }
+    }
     let round = c.nat.round
     for o in c.nat.own { c.owe(.ReachOut { round, seq: o.seq }) }
 }

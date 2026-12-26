@@ -149,8 +149,8 @@ test "with multipath every ACK names its path, and every path gets its ids once"
         for i in 0..2u64 {
             assert t.count(i) { f => if f is .Ack(a) { a.path == .Some(0) } else { false } } > 0
             assert t.count(i) { f => if f is .Ack(a) { a.path == .None } else { false } } == 0
-            // One of path 0's came with the handshake.
-            assert t.count(i) { f => f is .NewConnectionId { path: .Some(0), .. } } == CIDS - 1
+            // One of path 0's came with the handshake. The client's has no token, so the server asks for another in its place.
+            assert t.count(i) { f => f is .NewConnectionId { path: .Some(0), .. } } == (if i == 0 { CIDS } else { CIDS - 1 })
             for path in 1..4u32 {
                 assert t.count(i) { f => if f is .NewConnectionId { path: of, .. } { of == .Some(path) } else { false } } == 2
                 assert p.ends[1 - i].ways[p.ends[1 - i].at_path(path) ?? 0].theirs.len() == 2
@@ -588,5 +588,69 @@ test "after a silence what waits arrives within two and a half seconds" {
             let got = std.bytes.Bytes.new()
             assert p.ends[0].stream_read(id, mut got, 100)?.fin && got.len() == 25
         }
+    }
+}
+
+/// noq: nat_traversal_revalidates_existing_path.
+test "another round asks again on a path that is there already" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease(TransportConfig { max_peer_addresses: 8, ..several() }, mut t)?
+        defer p.part()
+        p.ends[1].add_address(end_at(1))?
+        p.ends[0].add_address(end_at(0))?
+        p.go(mut t, 200)?
+        p.ends[0].reach_out(p.now)?
+        p.go(mut t, 2_000)?
+        assert p.ends[0].paths().len() == 1
+        let before = t.count(0) { f => f is .PathChallenge { .. } }
+        p.ends[0].reach_out(p.now)?
+        p.go(mut t, 2_000)?
+        assert t.count(0) { f => f is .PathChallenge { .. } } > before
+    }
+}
+
+/// noq: set_max_concurrent_multipath_paths.
+test "how many paths there may be can be raised while connected" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = web(TransportConfig { max_paths: 2, ..several() })?
+        defer p.part()
+        p.go(mut t, 300)?
+        let first = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+        p.go(mut t, 300)?
+        assert t.told[0].contains(.PathOpened { id: first }) && (try p.ends[0].open_path(end_at(3), end_at(1), false, p.now)).is_err()
+        for i in 0..2u64 { p.ends[i].set_max_paths(4, p.now)? }
+        assert (try p.ends[0].set_max_paths(3, p.now)).is_err()
+        p.go(mut t, 300)?
+        for i in 3..5u64 {
+            let id = p.ends[0].open_path(end_at(i), end_at(1), false, p.now)?
+            p.go(mut t, 300)?
+            assert t.told[0].contains(.PathOpened { id }) && t.told[1].contains(.PathOpened { id })
+        }
+        assert (try p.ends[0].open_path(end_at(6), end_at(1), false, p.now)).is_err() && p.ends[0].paths().len() == 4
+    }
+}
+
+/// noq: late_ack_does_not_extend_path_idle_timeout.
+test "answers that come late do not keep a silent path for longer than a minute" {
+    provide { bquic.native.Native } {
+        let t = tap()
+        let p = at_ease_on_two(TransportConfig { max_paths: 4, max_idle_timeout_ms: 0, path_idle_ms: 25_000, path_keep_alive_ms: 500 }, false, mut t)?
+        defer p.part()
+        // Each time only the oldest answers arrive, and the rest gets lost.
+        for _ in 0..3u64 {
+            t.hold = .Some(0)
+            p.go(mut t, 24_000)?
+            while t.held.len() > 4 { let _ = t.held.pop()? }
+            p.release(mut t)
+            p.go(mut t, 100)?
+        }
+        assert p.ends[1].paths().len() == 2
+        // From now on the server hears nothing any more, and has to find out by itself.
+        t.hold = .Some(0)
+        let start = p.now
+        while p.ends[1].paths().len() == 2 { p.go(mut t, 1_000)? }
+        if p.now - start > 60_000 * MS { fail Error.InvalidState { detail: "kept for ${(p.now - start) / MS} ms" } }
     }
 }

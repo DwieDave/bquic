@@ -610,7 +610,7 @@ priv fn Connection.complete(mut c: Connection, now: u64) needs { bquic.native.Na
     let agreed = if chosen is .Some(name) { c.role is .Server || c.alpn.contains(name) } else { false }
     if !agreed { fail Violation { code: 0x178, why: "no application protocol in common" } }
     c.tls_done = true
-    if c.role is .Client { c.end_early(now)? } else if c.zero.read is .Some(_) { c.zero_until = now + 3 * c.longest_pto() }
+    if c.role is .Client { c.end_early(now)? } else if c.zero.read is .Some(_) { c.zero_until = now + c.three_pto() }
     c.streams.events.push_back(.HandshakeCompleted)
     c.give_ids(0)
     c.ways[0].tell = c.tells()
@@ -649,7 +649,7 @@ fn Connection.fault(mut c: Connection, v: Violation, frame: u64, now: u64) {
     c.bye = .Some(CloseInfo { is_application: false, code: v.code, frame_type: frame, reason: v.why.clone() })
     c.bye_owed = true
     c.life = .Closing
-    c.until = now + 3 * c.longest_pto()
+    c.until = now + c.three_pto()
 }
 
 /// Ends the connection and appends the packet that says so to `out`. Gives its length, 0 when there is none to send.
@@ -658,7 +658,7 @@ pub fn Connection.close(mut c: Connection, app_error_code: u64, reason: str, mut
     c.clock = std.num.max(c.clock, now_ns)
     if c.life == .Open {
         c.life = .Closing
-        c.until = c.clock + 3 * c.longest_pto()
+        c.until = c.clock + c.three_pto()
         c.bye = .Some(CloseInfo { is_application: true, code: app_error_code, frame_type: 0, reason: reason.clone() })
     }
     if c.life != .Closing { return 0 }
@@ -679,7 +679,7 @@ priv fn shortest(times: [u64]) -> u64 {
 fn Connection.silence(c: Connection) -> u64 { shortest([c.config.max_idle_timeout_ms, c.peer.max_idle_timeout, c.config.path_idle_ms]) }
 
 /// How long nothing may come before the connection is over; never when neither side set a limit.
-priv fn Connection.idle_after(c: Connection) -> u64 { std.num.max(shortest([c.config.max_idle_timeout_ms, c.peer.max_idle_timeout]), 3 * c.longest_pto()) }
+priv fn Connection.idle_after(c: Connection) -> u64 { std.num.max(shortest([c.config.max_idle_timeout_ms, c.peer.max_idle_timeout]), c.three_pto()) }
 
 priv fn Connection.idle_at(c: Connection) -> u64 {
     let from = if c.asked_at == NEVER { c.heard_at } else { std.num.max(c.heard_at, c.asked_at) }

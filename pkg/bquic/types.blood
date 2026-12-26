@@ -192,6 +192,8 @@ pub enum Event {
     StreamDelivered { id: bquic.wire.StreamId },
     /// Both sides are finished. What was received can still be read.
     StreamClosed { id: bquic.wire.StreamId, error_code: u64 },
+    /// After an `open_…_stream` failed with `StreamLimit`: the peer allows more of this kind.
+    StreamsAvailable { uni: bool },
     DatagramReceived,
     /// After `send_datagram` failed with `WouldBlock`: there is some room again.
     DatagramWritable,

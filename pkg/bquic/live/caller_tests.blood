@@ -157,7 +157,8 @@ test "whoever was here before is let in without a Retry, once for each token" {
             let c = begin(s.local_addr(), config)?
             defer c.destroy()
             c.flush()?
-            s.drive_once(100)?
+            // A timer of the one before may end a wait early.
+            for _ in 0..5u64 { s.drive_once(20)? }
             assert s.peers.len_linear() == peers
             assert next_of(mut s, mut c)? is .PeerConnected { .. }
         }

@@ -221,3 +221,21 @@ test "datagrams that have become too long for the path make room, and the applic
         assert p.ends[1].recv_datagram(mut got)? == .Some(5)
     }
 }
+
+/// noq: StreamEvent::Available.
+test "whoever found no room for a stream hears when there is some, and nobody else does" {
+    provide { bquic.native.Native } {
+        for tries in [true, false] {
+            let p = at_rest(TransportConfig { initial_max_streams_uni: 1, keep_alive_ms: 10 })?
+            defer p.part()
+            let (id, got) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.new())
+            let _ = p.ends[0].stream_write(id, "a word", true)?
+            if tries { assert (try p.ends[0].open_uni_stream()) is .Err(.StreamLimit) }
+            p.run(20)?
+            assert p.ends[1].stream_read(id, mut got, 100)?.fin
+            p.run(20)?
+            assert p.news(0).contains(.StreamsAvailable { uni: true }) == tries
+            let _ = p.ends[0].open_uni_stream()?
+        }
+    }
+}

@@ -351,7 +351,12 @@ fn Streams.on_max_stream_data(mut s: Streams, id: bquic.wire.StreamId, max: u64,
 
 fn Streams.on_max_streams(mut s: Streams, uni: bool, max: u64) {
     let d = if uni { UNI } else { BIDI }
-    s.ours_max[d] = std.num.max(s.ours_max[d], max)
+    if max <= s.ours_max[d] { return }
+    s.ours_max[d] = max
+    if s.full[d] is .Some(_) {
+        s.full[d] = .None
+        s.events.push_back(.StreamsAvailable { uni })
+    }
 }
 
 // What became of our packets.

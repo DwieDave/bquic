@@ -91,7 +91,7 @@ priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], w
     // RFC 9000, section 14.1.
     if l == INITIAL && c.role is .Server && whole < bquic.wire.MIN_INITIAL_DATAGRAM { return }
     let .Some(w) = way else {
-        if l == APP && c.is_reset(pkt) { c.drain(CloseInfo { is_application: false, code: 0, frame_type: 0, reason: "the peer has lost the connection" }, now) }
+        if l == APP && c.ends_in_token(pkt) { c.drain(CloseInfo { is_application: false, code: 0, frame_type: 0, reason: "the peer has lost the connection" }, now) }
         return
     }
     let zero = h.kind is .ZeroRtt
@@ -121,7 +121,7 @@ priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], w
     let bare = match opened {
         .Ok(b) => b,
         .Err(_) => {
-            if l == APP && c.is_reset(pkt) { c.drain(CloseInfo { is_application: false, code: 0, frame_type: 0, reason: "the peer has lost the connection" }, now) }
+            if l == APP && c.ends_in_token(pkt) { c.drain(CloseInfo { is_application: false, code: 0, frame_type: 0, reason: "the peer has lost the connection" }, now) }
             c.forged += 1
             if l == APP && c.app.read is .Some(k) && c.forged >= k.suite().integrity_limit() { fail Violation { code: 0x0f, why: "too many forged packets" } }
             return
@@ -165,7 +165,7 @@ priv fn Connection.unseal(mut c: Connection, l: u64, w: u64, pkt: [u8], pn_at: u
         k.open(path, bare.pn, c.head.view_of(), sealed, mut c.plain)?
         if c.ways[w].phase_from == .None {
             c.ways[w].phase_from = .Some(bare.pn)
-            if c.before is .Some(_) { c.before_until = now + 3 * c.longest_pto() }
+            if c.before is .Some(_) { c.before_until = now + c.three_pto() }
         }
         return bare
     }
@@ -178,7 +178,7 @@ priv fn Connection.unseal(mut c: Connection, l: u64, w: u64, pkt: [u8], pn_at: u
     n.open(path, bare.pn, c.head.view_of(), sealed, mut c.plain)?
     c.turn_keys()
     c.ways[w].phase_from = .Some(bare.pn)
-    c.before_until = now + 3 * c.longest_pto()
+    c.before_until = now + c.three_pto()
     bare
 }
 
@@ -206,9 +206,17 @@ pub fn Connection.initiate_key_update(mut c: Connection, now_ns: u64) needs { bq
 
 /// Whether it ends in the token of an id that we send to (RFC 9000, section 10.3.1). Those of closed paths and those not used yet
 /// must not count.
-priv fn Connection.is_reset(c: Connection, pkt: [u8]) -> bool {
+priv fn Connection.ends_in_token(c: Connection, pkt: [u8]) -> bool {
     if pkt.len() < 21 { return false }
     for w in c.ways { if w.stage == .Open && !w.theirs.is_empty() && w.theirs[0].token is .Some(token) && std.crypto.ct_eq(token, pkt[pkt.len() - 16..pkt.len()]) { return true } }
+    false
+}
+
+/// Whether `packet`, which came from `remote`, says that the peer has lost this connection. For whoever has many connections on
+/// one socket: such a packet names no id of ours, so ask this when no connection knows its id, and give it to the one that says yes.
+pub fn Connection.is_reset(c: Connection, packet: [u8], remote: std.sys.SocketAddr) -> bool {
+    if c.life != .Open || packet.is_empty() || packet[0] & 0x80 != 0 { return false }
+    for w in c.ways { if w.stage == .Open && w.remote == remote { return c.ends_in_token(packet) } }
     false
 }
 
@@ -217,7 +225,7 @@ priv fn Connection.drain(mut c: Connection, move why: CloseInfo, now: u64) {
     if c.life == .Open { c.streams.events.push_back(.ConnectionClosed { is_application: why.is_application, code: why.code }) }
     c.ended = .Some(move why)
     c.life = .Draining
-    c.until = now + 3 * c.longest_pto()
+    c.until = now + c.three_pto()
 }
 
 /// The peer said goodbye. It gets one answer, so that it need not wait to know that it was heard (RFC 9000, section 10.2.2). Whoever
@@ -227,7 +235,7 @@ priv fn Connection.on_bye(mut c: Connection, move why: CloseInfo, now: u64) {
         // Only that ours was heard, and no reason of its own.
         c.bye_owed = false
         c.life = .Draining
-        c.until = now + 3 * c.longest_pto()
+        c.until = now + c.three_pto()
         return
     }
     c.bye_owed = c.life == .Open
@@ -404,6 +412,8 @@ priv fn Connection.take_new_id(mut c: Connection, w: u64, id: Theirs, retire_to:
     let back: u64 = 0
     for x in c.owed { if x is .RetireId { .. } { back += 1 } }
     if c.ways[w].theirs.len() > CIDS || back > 4 * CIDS * c.ways.len() { fail Violation { code: 0x09, why: "more ids than we keep" } }
+    // The id a client begins with has no token, so by that one it could never say that it has lost the connection.
+    if c.role is .Server && c.confirmed && c.ways[w].theirs[0].token is .None { c.fresh_cid(w) }
 }
 
 priv fn id_none() -> Mine { Mine { seq: 0, cid: bquic.wire.ConnectionId.empty(), token: [0; 16] } }
