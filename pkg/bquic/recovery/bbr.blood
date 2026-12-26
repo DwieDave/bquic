@@ -22,6 +22,8 @@ const PROBE_RTT_FOR: u64 = 200_000_000
 const EXTRA_ROUNDS: u64 = 10
 /// After so many round trips without a queue the shortest one needs no probe.
 const EMPTY_ROUNDS: u64 = 10
+/// So many packets waiting are no queue.
+const FEW_PACKETS: f64 = 4.0
 
 @derive(Copy, Eq, Show)
 enum Phase { Startup, Drain, Down, Cruise, Refill, Up, ProbeRtt }
@@ -94,10 +96,11 @@ struct Bbr {
     priv least_rtt: u64 = NEVER
     priv least_at: u64
     priv least_expired: bool = false
-    /// The latest round trip was as short as the shortest: nothing waits on the line.
+    /// The latest round trip was as short as the shortest, but for a 64th or a few packets: no queue stands on the line.
     priv empty: bool = false
-    /// For how many round trips in a row that was so.
+    /// For how many round trips in a row it was so at least once: a queue that empties in each does not stand.
     priv empty_rounds: u64 = 0
+    priv was_empty: bool = false
     /// How many times ProbeRTT was entered.
     probe_rtts: u64 = 0
     priv flight_long: u64 = NEVER
@@ -471,14 +474,15 @@ priv fn Bbr.update_least_rtt(mut b: Bbr, a: Ack) {
     b.least_expired = a.now > b.least_at + LEAST_RTT_FOR || b.looks_longer(a)
     if b.least_expired { b.probe_window = b.pipe(b.bw, PROBE_RTT_GAIN) }
     if a.has {
-        b.empty = a.rtt <= std.u64.saturating_add(b.least_rtt, b.least_rtt / 64)
-        b.empty_rounds = if !b.empty {
-            0
-        } else if b.round_start {
-            b.empty_rounds + 1
-        } else {
-            b.empty_rounds
+        // On a full line up to three packets of ours always wait, and at 20 Mbit/s one of them takes a 64th of 40 ms. The fourth
+        // is for clocks and threads that are late.
+        let few = if b.most_bw > 0.0 { (FEW_PACKETS * a.packet.to_f64() * 1.0e9 / b.most_bw).to_u64() } else { 0 }
+        b.empty = a.rtt <= std.u64.saturating_add(b.least_rtt, std.num.max(b.least_rtt / 64, few))
+        if b.round_start {
+            b.empty_rounds = if b.was_empty { b.empty_rounds + 1 } else { 0 }
+            b.was_empty = false
         }
+        if b.empty { b.was_empty = true }
     }
     if a.has && (a.rtt < b.least_rtt || b.least_expired) {
         b.least_rtt = a.rtt
