@@ -151,10 +151,11 @@ test "iroh takes our 0-RTT when we come back" {
     }
 }
 
-/// The caller's own id, if `packet` is an Initial of version 1. A new one is a new connection, which may well be here before
+/// The caller's own id, if `packet` is an Initial of version 1; its fixed bit may be 0, since we allow that (RFC 9287) and iroh
+/// remembers it with the ticket. A new one is a new connection, which may well be here before
 /// the last word of the one before.
 fn caller_of(packet: [u8]) -> Option<std.bytes.Bytes> {
-    if packet.len < 1_200 || packet[0] & 0xf0 != 0xc0 { return .None }
+    if packet.len < 1_200 || packet[0] & 0xb0 != 0x80 { return .None }
     let at = 6 + packet[5].to_u64()
     let id = std.bytes.Bytes.new()
     id.push_bytes(packet[at + 1..at + 1 + packet[at].to_u64()])
