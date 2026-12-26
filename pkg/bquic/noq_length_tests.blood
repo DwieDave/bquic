@@ -220,3 +220,42 @@ test "when the server's first answer gets lost both ask again, in datagrams of 1
         assert p.now < 3_000 * MS
     }
 }
+
+/// noq: pure_sender_voluntarily_acks. RFC 9000, section 13.2.4: may, not must.
+test "whoever only receives hears now and then that its ACKs arrived, and need not say everything again" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { enable_datagrams: true })?
+        defer p.part()
+        let got = std.bytes.Bytes.new()
+        for _ in 0..200u64 {
+            p.ends[0].send_datagram("hello")?
+            assert p.wait(5) == .None
+            while p.ends[1].recv_datagram(mut got)? is .Some(_) { got.clear() }
+        }
+        let ranges = p.ends[1].ways[0].nums.got.ranges()
+        assert ranges[ranges.len() - 1].first > 1
+    }
+}
+
+test "on a line that loses, the ACKs of whoever only receives stay short, and silence stays silence" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig { enable_datagrams: true })?
+        defer p.part()
+        p.line.loses = 5
+        let (got, before) = (std.bytes.Bytes.new(), p.ends[1].stats())
+        for _ in 0..4_000u64 {
+            p.ends[0].send_datagram("hello")?
+            assert p.wait(5) == .None
+            while p.ends[1].recv_datagram(mut got)? is .Some(_) { got.clear() }
+        }
+        let after = p.ends[1].stats()
+        let (packets, bytes) = (after.pkt_sent - before.pkt_sent, after.bytes_sent - before.bytes_sent)
+        assert packets > 1_000 && bytes / packets < 50
+        // Nobody answers an answer.
+        p.line.loses = 0
+        let _ = p.wait(2_000)
+        let quiet = p.ends[0].stats().pkt_sent + p.ends[1].stats().pkt_sent
+        let _ = p.wait(5_000)
+        assert p.ends[0].stats().pkt_sent + p.ends[1].stats().pkt_sent == quiet
+    }
+}

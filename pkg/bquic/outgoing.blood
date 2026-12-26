@@ -203,6 +203,9 @@ priv fn Connection.count_sent(mut c: Connection, w: u64, n: u64) {
     c.bytes_sent += n
 }
 
+/// After so many packets with nothing but ACKs in them the next one asks for an answer.
+priv const UNASKED_MOST: u64 = 32
+
 /// The ACK that `got` owes, if it is due or something else goes along.
 priv fn put_owed_ack(mut into: std.bytes.Bytes, mut notes: Vec<Item>, mut got: bquic.recovery.Received, mut nums: Vec<u64>, path: u32, multi: bool, room: u64, now: u64) {
     let .Some(largest) = got.largest() else { return }
@@ -316,7 +319,14 @@ priv fn Connection.gather_app(mut c: Connection, w: u64, main: bool, room: u64, 
             if at <= now || (go && at != NEVER) { put_owed_ack(mut c.scraps[APP], mut c.notes[APP], mut c.ways[i].nums.got, mut c.nums, c.ways[i].id, c.multi, room, now) }
         }
     }
-    if !go { return .None }
+    if !go {
+        // Whoever only receives never learns which of its ACKs arrived, and would name ever more ranges (RFC 9000, section 13.2.4).
+        if c.ways[w].unasked >= UNASKED_MOST && !c.ways[w].full && !c.scraps[APP].is_empty() && c.scraps[APP].len() < room {
+            c.scraps[APP].push_byte(1)
+            c.notes[APP].push(.Ping)
+        }
+        return .None
+    }
     let acked = c.scraps[APP].len()
     if c.ways[w].answer is .Some(data) && put_within(mut c.scraps[APP], .PathResponse { data }, room) {
         c.ways[w].answer = .None
@@ -476,6 +486,7 @@ priv fn Connection.seal_app(mut c: Connection, w: u64, tail: Option<(u64, Piece)
     let eliciting = wants_answer(c.notes[APP])
     c.ways[w].nums.log.open()
     for item in c.notes[APP] { c.ways[w].nums.log.note(item) }
+    c.ways[w].unasked = if eliciting { 0 } else { c.ways[w].unasked + 1 }
     c.ways[w].net.on_sent(.App, bquic.recovery.Packet { pn, bytes: out.len() - start, eliciting, in_flight: eliciting }, now)
     if eliciting && c.asked_at == NEVER { c.asked_at = now }
     if early { return }
