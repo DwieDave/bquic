@@ -354,7 +354,7 @@ priv fn Path.steer(mut p: Path, a: Ack) {
             if p.bbr.wants_app_limited() { p.app_limited = std.num.max(p.delivered + p.in_flight, 1) }
         },
         .Cubic => {
-            p.cubic.on_ack(a.fresh, a.limited, a.smoothed, a.packet, a.now)
+            p.cubic.on_ack(a)
             p.follow_cubic(a.packet)
         },
     }

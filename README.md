@@ -21,9 +21,9 @@ A `Connection` has no socket and no clock. The program gives it the packets that
 
 [`CONTRACT.md`](pkg/bquic/CONTRACT.md) says how they fit together. It also lists what is not there yet.
 
-**There today:** RFC 9000, 9001 and 9002, with Retry, version negotiation, key updates and moving to another address; datagrams (RFC 9221); certificates, and raw public keys instead of them (RFC 7250), which is what iroh uses; TLS over any byte stream, which blood-iroh's https relay needs; stateless resets; 0-RTT; several paths in one connection, as iroh speaks draft-ietf-quic-multipath; iroh's address discovery and NAT traversal; marks of congestion (ECN), sent and counted; the search for the longest packet a path takes (RFC 8899); CUBIC (RFC 9438) and BBRv3 (draft-ietf-ccwg-bbr).
+**There today:** RFC 9000, 9001 and 9002, with Retry, version negotiation, key updates and moving to another address; datagrams (RFC 9221); certificates, and raw public keys instead of them (RFC 7250), which is what iroh uses; TLS over any byte stream, which blood-iroh's https relay needs; stateless resets; 0-RTT; several paths in one connection, as iroh speaks draft-ietf-quic-multipath; iroh's address discovery and NAT traversal; marks of congestion (ECN), sent and counted; the search for the longest packet a path takes (RFC 8899); CUBIC (RFC 9438) with HyStart++ (RFC 9406) and BBRv3 (draft-ietf-ccwg-bbr).
 
-**Not there:** HyStart++ for CUBIC, and sharing one connection's load between equal paths.
+**Not there:** sharing one connection's load between equal paths.
 
 BBR differs from its draft in seven places. Six are marked "Not in the draft" in [`bbr.blood`](pkg/bquic/recovery/bbr.blood). The seventh is what a mark of congestion (ECN CE) does, which the draft leaves open: here it counts as a loss.
 
