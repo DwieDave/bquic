@@ -430,11 +430,15 @@ fn Connection.take_new_id(mut c: Connection, w: u64, id: Theirs, retire_to: u64)
         if t.seq == id.seq && t.cid != id.cid || t.cid == id.cid && t.seq != id.seq { fail Violation { code: 0x0a, why: "one id with two numbers" } }
         if t.seq == id.seq { known = true }
     }
-    if id.seq < c.ways[w].retired_to {
+    // What is below the one in use was given back before, or comes too late to be used.
+    if id.seq < c.ways[w].retired_to || c.ways[w].stage == .Open && !c.ways[w].theirs.is_empty() && id.seq < c.ways[w].theirs[0].seq {
         if !known { c.owe(.RetireId { path, seq: id.seq }) }
         return
     }
-    if !known { c.ways[w].theirs.push(id) }
+    if !known {
+        c.ways[w].theirs.push(id)
+        c.ways[w].theirs.sort_by_key { t => t.seq }
+    }
     if retire_to > c.ways[w].retired_to {
         c.ways[w].retired_to = retire_to
         let kept: Vec<Theirs> = []
