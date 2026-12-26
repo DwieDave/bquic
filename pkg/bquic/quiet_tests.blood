@@ -75,8 +75,8 @@ test "a server goes back to the client's address when nobody answers at the new 
 /// A server prints and a client only listens. The client's last packet, a bare ACK, reaches the server from `end_at(5)`: because somebody
 /// was quicker with a copy of it, or, if it `moved`, because that is the client's address from now on. How long the output then takes, in ms.
 /// `junk`: packets that nobody can read come from there too, with the right id and so often. `looks`: so often the server is asked
-/// for packets, whatever it says is due.
-fn printed_after(moved: bool, paths: u64, junk: u64 = NEVER, looks: u64 = NEVER) -> Option<u64> needs { bquic.native.Native } fails { Error } {
+/// for packets, whatever it says is due. `lost`: so many of the server's first packets there are lost.
+fn printed_after(moved: bool, paths: u64, junk: u64 = NEVER, looks: u64 = NEVER, lost: u64 = 0) -> Option<u64> needs { bquic.native.Native } fails { Error } {
     let p = at_rest(TransportConfig { max_paths: paths })?
     defer p.part()
     let (out, got, home) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), if moved { end_at(5) } else { end_at(0) })
@@ -95,13 +95,17 @@ fn printed_after(moved: bool, paths: u64, junk: u64 = NEVER, looks: u64 = NEVER)
     broken.push_bytes(out.view_of()[0..out.len() - 1])
     let junk_at = if junk == NEVER { NEVER } else { p.now + junk }
     let _ = p.ends[1].stream_write(id, std.bytes.Bytes.zeroed(20_000).view_of(), true)?
-    let start = p.now
+    let (start, left) = (p.now, lost)
     while p.now < start + 25_000 * MS {
         for i in 0..2u64 {
             loop {
                 out.clear()
                 if p.ends[i].write_packet(mut out, p.now)? == 0 { break }
-                if i == 0 || p.ends[1].addressed().1 == home { p.put(1 - i, out) }
+                if i == 1 && left > 0 {
+                    left -= 1
+                } else if i == 0 || p.ends[1].addressed().1 == home {
+                    p.put(1 - i, out)
+                }
             }
         }
         if p.ends[0].stream_state(id)?.readable_bytes > 0 && p.ends[0].stream_read(id, mut got, 1_000_000)?.fin { return .Some((p.now - start) / MS) }
@@ -182,4 +186,8 @@ test "a server that hears the client from its true address again is stuck no mor
         // What it says now is asked for again if it is lost.
         assert p.ends[1].write_packet(mut out, p.now)? > 0 && p.ends[1].ways[0].net.timer() != NEVER
     }
+}
+
+test "a server asks a second time at the new address when the first question is lost, however little came from there" {
+    provide { bquic.native.Native } { for paths in [0u64, 8] { assert (printed_after(true, paths, NEVER, NEVER, 1)? ?? 99_999) < 1_000 } }
 }

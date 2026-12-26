@@ -95,7 +95,7 @@ priv fn Connection.lane(c: Connection, w: u64, main: bool) -> Lane { Lane { path
 
 /// Whether way `w` has something of its own to send now.
 priv fn Connection.has_due(c: Connection, w: u64, now: u64) -> bool {
-    c.ways[w].stage == .Open && !c.ways[w].theirs.is_empty() && c.can_write(APP) && !c.ways[w].stuck 
+    c.ways[w].stage == .Open && !c.ways[w].theirs.is_empty() && c.can_write(APP) && (!c.ways[w].stuck || (c.ways[w].ask_at <= now && c.can_ask(w)))
         && (c.has_own(w, now) || c.ways[w].nums.probes > 0 || c.ways[w].nums.got.ack_at() <= now || c.streams.has_small(c.lane(w, false)) || c.streams.has_bulk(c.lane(w, false)))
 }
 
@@ -119,6 +119,12 @@ fn Connection.can_write(c: Connection, l: u64) -> bool {
     }
 }
 
+/// The length of a packet with a question, and an ACK in as much room again.
+priv fn Connection.question_len(c: Connection, w: u64) -> u64 { c.around(w, APP) + 18 }
+
+/// Whether as much may go where the peer seems to have moved.
+fn Connection.can_ask(c: Connection, w: u64) -> bool { c.ways[w].before is .Some(_) && bquic.wire.unvalidated_room(c.ways[w].came, c.ways[w].went) >= c.question_len(w) }
+
 /// Whether way `w` has something that needs a datagram of 1,200 bytes.
 priv fn Connection.has_wide(c: Connection, w: u64, now: u64) -> bool { c.ways[w].answer != .None || c.ways[w].ask_at <= now }
 
@@ -136,8 +142,15 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
         let room = bquic.wire.unvalidated_room(c.ways[w].came, c.ways[w].went)
         // In the handshake less than a whole packet is not worth it: the client's next one makes room for three. Later one who
         // moved may send few and short ones, and has to be asked nevertheless: even if it only listens, and all that came is an ACK.
-        asking = c.ways[w].before is .Some(_) && c.ways[w].ask_at <= now
-        if c.confirmed && room >= if asking { QUESTION + 9 } else { 100 } { size = std.num.min(size, room) }
+        // What waits leaves room to ask once more, since a question can be lost.
+        let moved = c.ways[w].before is .Some(_)
+        asking = moved && c.ways[w].ask_at <= now
+        if asking && room < bquic.wire.MIN_INITIAL_DATAGRAM {
+            if c.can_ask(w) { size = c.question_len(w) }
+        } else {
+            if moved && !asking { room = std.u64.saturating_sub(room, c.question_len(w)) }
+            if c.confirmed && room >= 100 { size = std.num.min(size, room) }
+        }
         if room < size {
             c.ways[w].stuck = true
             c.ways[w].net.amplification_blocked(true, now)
@@ -196,14 +209,15 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
     if has_app { used += around + c.scraps[APP].len() }
     if used == 0 { return 0 }
     c.ways[w].asked_wide = c.ways[w].asked_wide || (c.wide && size >= bquic.wire.MIN_INITIAL_DATAGRAM)
-    if first || c.wide {
-        // RFC 9000, sections 14.1 and 8.2.1.
+    // RFC 9000, sections 14.1 and 8.2.1: a question is as long as that only where so much may go.
+    let long_one = first || (c.wide && size >= bquic.wire.MIN_INITIAL_DATAGRAM)
+    if long_one {
         let last: u64 = if has_app { APP } else if c.scraps[HANDSHAKE].is_empty() { INITIAL } else { HANDSHAKE }
         c.scraps[last].resize(c.scraps[last].len() + std.u64.saturating_sub(std.num.min(size, bquic.wire.MIN_INITIAL_DATAGRAM), used), 0)
     }
 
     if c.config.pad_packets && has_app && !probing && wants_answer(c.notes[APP]) {
-        let long = used + if first || c.wide { std.u64.saturating_sub(std.num.min(size, bquic.wire.MIN_INITIAL_DATAGRAM), used) } else { 0 }
+        let long = used + if long_one { std.u64.saturating_sub(std.num.min(size, bquic.wire.MIN_INITIAL_DATAGRAM), used) } else { 0 }
         c.scraps[APP].resize(c.scraps[APP].len() + std.u64.saturating_sub(size, long), 0)
     }
 

@@ -344,7 +344,10 @@ fn Connection.way_at(c: Connection, w: u64) -> u64 {
             let at = std.num.min(std.num.min(c.ways[w].net.timer(), c.ways[w].pace_at), std.num.min(c.way_idle_at(w), c.way_ping_at(w)))
             at = std.num.min(at, c.ways[w].back_at)
             // Nothing leaves while the peer first has to make room for it, or has given us no id, or before the handshake is over.
-            if c.ways[w].stuck || c.ways[w].theirs.is_empty() || !c.can_write(APP) { at } else { std.num.min(at, std.num.min(c.ways[w].nums.got.ack_at(), if c.ways[w].full { NEVER } else { c.ways[w].ask_at })) }
+            if c.ways[w].theirs.is_empty() || !c.can_write(APP) { return at }
+            // Only a question may still fit then.
+            if c.ways[w].stuck { return if c.can_ask(w) { std.num.min(at, c.ways[w].ask_at) } else { at } }
+            std.num.min(at, std.num.min(c.ways[w].nums.got.ack_at(), if c.ways[w].full { NEVER } else { c.ways[w].ask_at }))
         },
     }
 }
