@@ -29,8 +29,12 @@
 #if defined(__linux__) && !defined(UDP_SEGMENT)
 #define UDP_SEGMENT 103
 #endif
+#if defined(__linux__) && !defined(UDP_GRO)
+#define UDP_GRO 104
+#endif
 
 #define BQ_OK 0
+#define BQ_MORE 1
 #define BQ_ERR_INVALID_ARG -1
 #define BQ_ERR_INVALID_STATE -5
 #define BQ_ERR_INTERNAL -18
@@ -126,6 +130,10 @@ int32_t bquic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
     (void)setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &on, sizeof(on));
     (void)setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on));
     (void)setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on));
+#ifdef __linux__
+    /* Packets that came one after the other and are alike are handed over as one piece, for bquic_udp_recv_batch to cut. */
+    (void)setsockopt(fd, IPPROTO_UDP, UDP_GRO, &on, sizeof(on));
+#endif
     int sz = (buf_bytes > (uint32_t)INT_MAX) ? INT_MAX : (int)buf_bytes;
     /* Best-effort kernel socket buffer sizing; fall back gracefully if capped by OS sysctl. */
     while (sz >= 262144) {
@@ -226,13 +234,15 @@ static size_t bq_put_notes(bq_notes *n, const bq_addr *remote, const bq_addr *lo
     return bq_put_note(n, len, IPPROTO_IP, IP_PKTINFO, &from, sizeof(from));
 }
 
-/* `n` was all zero before the system wrote to it. `to` stays without a family where it said nothing. */
-static void bq_get_notes(const bq_notes *n, bq_addr *from, bq_addr *to) {
+/* `n` was all zero before the system wrote to it. `to` stays without a family where it said nothing. Gives how long the
+ * packets of a piece are, 0 for a packet by itself. */
+static size_t bq_get_notes(const bq_notes *n, bq_addr *from, bq_addr *to) {
+    int each = 0;
     memset(to, 0, sizeof(*to));
     for (size_t at = 0; at + CMSG_LEN(0) <= sizeof(n->bytes);) {
         const struct cmsghdr *h = (const struct cmsghdr *)(const void *)(n->bytes + at);
         size_t whole = (size_t)h->cmsg_len;
-        if (whole <= CMSG_LEN(0) || whole > sizeof(n->bytes) - at) return;
+        if (whole <= CMSG_LEN(0) || whole > sizeof(n->bytes) - at) break;
         size_t len = whole - CMSG_LEN(0);
         const unsigned char *data = CMSG_DATA(h);
         if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == IPV6_TCLASS) {
@@ -256,9 +266,14 @@ static void bq_get_notes(const bq_notes *n, bq_addr *from, bq_addr *to) {
             /* In IPv6's clothes, as the sender's comes on such a socket. */
             if (from->family == 6) to->ip[10] = to->ip[11] = 0xff;
             memcpy(to->ip + (from->family == 6 ? 12 : 0), &at4.ipi_addr, 4);
+#ifdef __linux__
+        } else if (h->cmsg_level == IPPROTO_UDP && h->cmsg_type == UDP_GRO && len >= sizeof(each)) {
+            memcpy(&each, data, sizeof(each));
+#endif
         }
         at += CMSG_SPACE(len);
     }
+    return each > 0 ? (size_t)each : 0;
 }
 
 #ifdef __APPLE__
@@ -304,7 +319,7 @@ int32_t bquic_udp_recv_each(int32_t fd, uint8_t *buf, size_t slot_stride, uint32
         lens_out[*recv_out] = (uint32_t)n;
         bq_sockaddr_to_addr((const struct sockaddr *)&from, flen, &addrs_out[*recv_out]);
     }
-    return BQ_OK;
+    return BQ_MORE;
 }
 
 #ifdef __linux__
@@ -424,24 +439,43 @@ int32_t bquic_udp_send_batch(
 #endif
 }
 
+#ifdef __linux__
+/* The room for a piece, of which none is lost then, and into how many packets Linux lets one be cut (UDP_MAX_SEGMENTS). */
+#define BQ_PIECE_ROOM 65536u
+#define BQ_PIECE_PKTS 128u
+#endif
+
+/* Packet i has `lens_out[i]` bytes at `starts_out[i]` in `buf`. BQ_MORE: all the room was used, so there may be more.
+ * `slot_stride` is the room for one packet; on Linux each place takes BQ_PIECE_ROOM instead, and BQ_PIECE_PKTS of `max_pkts`. */
 int32_t bquic_udp_recv_batch(
     int32_t fd,
     uint8_t *buf,
+    size_t buf_len,
     size_t slot_stride,
     uint32_t *lens_out,
+    uint64_t *starts_out,
     bq_addr *addrs_out,
     bq_addr *locals_out,
     size_t max_pkts,
     size_t *recv_out
 ) {
-    if (fd < 0 || !buf || slot_stride == 0 || !lens_out || !addrs_out || !locals_out || !recv_out) {
+    if (fd < 0 || !buf || slot_stride == 0 || !lens_out || !starts_out || !addrs_out || !locals_out || !recv_out) {
         return BQ_ERR_INVALID_ARG;
     }
     *recv_out = 0;
-    if (max_pkts == 0) return BQ_OK;
+#ifdef __linux__
+    size_t most = max_pkts;
+    slot_stride = BQ_PIECE_ROOM;
+    max_pkts /= BQ_PIECE_PKTS;
+#endif
+    if (max_pkts > buf_len / slot_stride) max_pkts = buf_len / slot_stride;
+    if (max_pkts == 0) return BQ_ERR_INVALID_ARG;
     if (max_pkts > BQ_UDP_BATCH_MAX) max_pkts = BQ_UDP_BATCH_MAX;
+#ifndef __linux__
     /* For where only `recv_each` is to be had. */
     memset(locals_out, 0, max_pkts * sizeof(*locals_out));
+    for (size_t i = 0; i < max_pkts; i++) starts_out[i] = i * slot_stride;
+#endif
 
     struct sockaddr_storage addrs[BQ_UDP_BATCH_MAX];
     struct iovec iovs[BQ_UDP_BATCH_MAX];
@@ -471,10 +505,10 @@ int32_t bquic_udp_recv_batch(
     for (ssize_t i = 0; i < n; i++) {
         lens_out[i] = (uint32_t)hdrs[i].msg_datalen;
         bq_sockaddr_to_addr((const struct sockaddr *)&addrs[i], hdrs[i].msg_namelen, &addrs_out[i]);
-        bq_get_notes(&notes[i], &addrs_out[i], &locals_out[i]);
+        (void)bq_get_notes(&notes[i], &addrs_out[i], &locals_out[i]);
     }
     *recv_out = (size_t)n;
-    return BQ_OK;
+    return (size_t)n == max_pkts ? BQ_MORE : BQ_OK;
 #elif defined(__linux__)
     struct mmsghdr hdrs[BQ_UDP_BATCH_MAX];
     for (size_t i = 0; i < max_pkts; i++) {
@@ -493,13 +527,23 @@ int32_t bquic_udp_recv_batch(
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return BQ_OK;
         return BQ_ERR_INTERNAL;
     }
-    for (int i = 0; i < n; i++) {
-        lens_out[i] = (uint32_t)hdrs[i].msg_len;
-        bq_sockaddr_to_addr((const struct sockaddr *)&addrs[i], hdrs[i].msg_hdr.msg_namelen, &addrs_out[i]);
-        bq_get_notes(&notes[i], &addrs_out[i], &locals_out[i]);
+    size_t got = 0;
+    for (size_t i = 0; i < (size_t)n && got < most; i++) {
+        bq_addr from, to;
+        bq_sockaddr_to_addr((const struct sockaddr *)&addrs[i], hdrs[i].msg_hdr.msg_namelen, &from);
+        size_t len = hdrs[i].msg_len, each = bq_get_notes(&notes[i], &from, &to), at = 0;
+        if (each == 0) each = len;
+        /* An empty packet is one too. */
+        do {
+            starts_out[got] = i * slot_stride + at;
+            lens_out[got] = (uint32_t)(len - at < each ? len - at : each);
+            addrs_out[got] = from;
+            locals_out[got++] = to;
+            at += each;
+        } while (at < len && got < most);
     }
-    *recv_out = (size_t)n;
-    return BQ_OK;
+    *recv_out = got;
+    return (size_t)n == max_pkts ? BQ_MORE : BQ_OK;
 #else
     return bquic_udp_recv_each(fd, buf, slot_stride, lens_out, addrs_out, max_pkts, recv_out);
 #endif

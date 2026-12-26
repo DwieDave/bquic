@@ -4,8 +4,8 @@ namespace bquic.live
 
 priv const MS: u64 = 1_000_000
 
-/// So many bursts are read before anything else has its turn.
-priv const ROUNDS: u64 = 8
+/// Once so many packets were read, everything else has its turn.
+priv const MOST_IN: u64 = 512
 
 priv fn io(e: std.sys.IoError) -> bquic.Error { .IoError { detail: "network error (${e.kind})" } }
 
@@ -168,7 +168,8 @@ pub fn Client.drive_once(mut c: Client, timeout_ms: u64) needs { bquic.native.Na
 
 /// Whether anything came.
 priv fn Client.take_in(mut c: Client) -> bool needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
-    for round in 0..ROUNDS {
+    let taken: u64 = 0
+    while taken < MOST_IN {
         c.port.got.receive(c.port.fd)?
         let now = std.sys.Clock.now()
         for i in 0..c.port.got.len() {
@@ -179,7 +180,8 @@ priv fn Client.take_in(mut c: Client) -> bool needs { bquic.native.Native, std.s
                 fail e
             }
         }
-        if !c.port.got.is_full() { return round > 0 || c.port.got.len() > 0 }
+        taken += c.port.got.len()
+        if !c.port.got.is_full() { return taken > 0 }
     }
     true
 }
