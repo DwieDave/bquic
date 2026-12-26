@@ -97,7 +97,7 @@ fn Server.tell(mut s: Server, e: ServerEvent) {
 
 /// Sends, takes in what came, after waiting up to `timeout_ms` for something, and sends again. It fails only when our own
 /// socket or poller does, never for what a client sent or where it is.
-pub fn Server.drive_once(mut s: Server, timeout_ms: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+pub fn Server.drive_once(mut s: Server, timeout_ms: u64) needs { bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     s.flush_all()?
     if !s.take_in()? {
         // note: everybody is asked each time. With many thousand connections a heap of their times is better.
@@ -144,14 +144,14 @@ pub fn Server.flush_all(mut s: Server) needs { bquic.native.Native, std.sys.Cloc
 }
 
 /// Whether anything came.
-priv fn Server.take_in(mut s: Server) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Clock } fails { bquic.Error } {
+priv fn Server.take_in(mut s: Server) -> bool needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     for round in 0..ROUNDS {
         // Out of the server while its packets change that.
         let got = std.mem.replace(mut s.port.got, bquic.Burst.new())
         let r = try got.receive(s.port.fd)
         if r is .Ok(_) {
             let now = std.sys.Clock.now()
-            for i in 0..got.len() { if got.addr(i) is .Some(from) { s.take_packet(got.packet(i), got.ecn(i), from, now) } }
+            for i in 0..got.len() { if got.addr(i) is .Some(from) { s.take_packet(got.packet(i), got.ecn(i), got.local(i, s.port.here), from, now) } }
         }
         let n = got.len()
         s.port.got = move got
@@ -161,12 +161,12 @@ priv fn Server.take_in(mut s: Server) -> bool needs { bquic.native.Native, std.s
     true
 }
 
-fn Server.take_packet(mut s: Server, packet: [u8], ecn: bquic.recovery.Ecn, from: std.sys.SocketAddr, now: u64) needs { bquic.native.Native, std.sys.Net } {
+fn Server.take_packet(mut s: Server, packet: [u8], ecn: bquic.recovery.Ecn, here: std.sys.SocketAddr, from: std.sys.SocketAddr, now: u64) needs { bquic.native.Native } {
     let .Ok(h) = try bquic.wire.parse_packet_header(packet, bquic.CID_LEN) else { return }
     if s.by_cid.lookup(key(s.secret, h.dcid)) is .Some(id) {
         if s.places.lookup(id) is .Some(i) {
             // A client that breaks the rules is told so and let go of in `flush_all`.
-            s.peers[i].conn.read_marked(packet, ecn, s.port.here, from, now) ?? ()
+            s.peers[i].conn.read_marked(packet, ecn, here, from, now) ?? ()
             s.peers[i].dirty = true
             return
         }
@@ -182,17 +182,17 @@ fn Server.take_packet(mut s: Server, packet: [u8], ecn: bquic.recovery.Ecn, from
     if packet.len() < bquic.MIN_INITIAL_UDP_PAYLOAD { return }
     if h.kind is .Unknown {
         let answer = std.bytes.Bytes.new()
-        if (try bquic.write_version_negotiation(h.scid.to_bytes(), h.dcid.to_bytes(), mut answer)) is .Ok(_) { let _ = std.sys.Net.send_to(s.port.fd, from, answer.view_of()) ?? 0 }
+        if (try bquic.write_version_negotiation(h.scid.to_bytes(), h.dcid.to_bytes(), mut answer)) is .Ok(_) { bquic.send_one(s.port.fd, answer.view_of(), here, from) }
         return
     }
     if !(h.kind is .Initial) || s.peers.len_linear() >= s.most { return }
-    let came = try bquic.Caller.new(packet, ecn, s.port.here, from, now)
+    let came = try bquic.Caller.new(packet, ecn, here, from, now)
     let .Ok(c) = move came else { return }
     let answer = std.bytes.Bytes.new()
     match c.check(s.rules, now + s.epoch) ?? .Nothing {
         .Stale => {
             let _ = c.refuse(mut answer, bquic.INVALID_TOKEN)
-            let _ = std.sys.Net.send_to(s.port.fd, from, answer.view_of()) ?? 0
+            bquic.send_one(s.port.fd, answer.view_of(), here, from)
             return
         },
         .Token { id, until_ns } => if s.used.take(id, until_ns, now + s.epoch) ?? false { c.trust() },
@@ -226,10 +226,10 @@ priv fn Server.take(mut s: Server, id: u64, move c: bquic.Caller, now: u64) need
 }
 
 /// Sends a Retry.
-priv fn Server.ask(s: Server, c: bquic.Caller, now: u64) needs { bquic.native.Native, std.sys.Net } fails { bquic.Error } {
+priv fn Server.ask(s: Server, c: bquic.Caller, now: u64) needs { bquic.native.Native } fails { bquic.Error } {
     let out = std.bytes.Bytes.new()
     let _ = c.retry(s.rules, now + s.epoch, mut out)?
-    let _ = std.sys.Net.send_to(s.port.fd, c.remote_addr(), out.view_of()) ?? 0
+    bquic.send_one(s.port.fd, out.view_of(), c.local_addr(), c.remote_addr())
 }
 
 /// A caller that waits for a word, to ask it for its `hello`, whether it `is_proven` and so on. None: it is gone.
@@ -252,14 +252,14 @@ pub fn Server.accept(mut s: Server, caller_id: u64) needs { bquic.native.Native,
 }
 
 /// Turns the caller away and says so, with a code of QUIC itself such as `bquic.REFUSED` or `bquic.NO_PROTOCOL`.
-pub fn Server.refuse(mut s: Server, caller_id: u64, code: u64 = bquic.REFUSED) needs { bquic.native.Native, std.sys.Net } fails { bquic.Error } {
+pub fn Server.refuse(mut s: Server, caller_id: u64, code: u64 = bquic.REFUSED) needs { bquic.native.Native } fails { bquic.Error } {
     let (c, out) = (s.let_go(caller_id)?, std.bytes.Bytes.new())
     let _ = c.refuse(mut out, code)
-    let _ = std.sys.Net.send_to(s.port.fd, c.remote_addr(), out.view_of()) ?? 0
+    bquic.send_one(s.port.fd, out.view_of(), c.local_addr(), c.remote_addr())
 }
 
 /// Lets the caller show that it is where it says. If it does, it comes as a new one that `is_proven`. Fails if it did already.
-pub fn Server.retry(mut s: Server, caller_id: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } fails { bquic.Error } {
+pub fn Server.retry(mut s: Server, caller_id: u64) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     if s.callers.get_view(caller_id) is .Some(c) { s.ask(c, std.sys.Clock.now())? }
     let _ = s.let_go(caller_id)?
 }
@@ -351,16 +351,17 @@ pub fn Server.negotiated_alpn(s: Server, conn_id: u64) -> Option<str> needs { bq
 pub fn Server.conn_stats(s: Server, conn_id: u64) -> bquic.ConnStats fails { bquic.Error } { s.peers[s.find(conn_id)?].conn.stats() }
 
 /// Says goodbye to one client and forgets it.
-pub fn Server.close_conn(mut s: Server, conn_id: u64, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } fails { bquic.Error } {
+pub fn Server.close_conn(mut s: Server, conn_id: u64, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     let i = s.place(conn_id)?
     s.say_bye(i, app_error_code, reason)
     s.forget(i)
 }
 
-priv fn Server.say_bye(mut s: Server, i: u64, code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
+priv fn Server.say_bye(mut s: Server, i: u64, code: u64, reason: str) needs { bquic.native.Native, std.sys.Clock } {
     let bye = std.bytes.Bytes.new()
     let n = try s.peers[i].conn.close(code, reason, mut bye, std.sys.Clock.now())
-    if n is .Ok(_) && !bye.is_empty() && s.peers[i].conn.remote_addr() is .Some(to) { let _ = std.sys.Net.send_to(s.port.fd, to, bye.view_of()) ?? 0 }
+    let (from, to) = s.peers[i].conn.addressed()
+    if n is .Ok(_) && !bye.is_empty() { bquic.send_one(s.port.fd, bye.view_of(), from, to) }
 }
 
 /// Says goodbye to all, with the code 0.

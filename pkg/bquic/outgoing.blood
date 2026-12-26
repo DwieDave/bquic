@@ -41,6 +41,7 @@ pub fn Connection.write_packet(mut c: Connection, mut out: std.bytes.Bytes, now_
 pub fn Connection.write_burst(mut c: Connection, mut b: Burst, now_ns: u64) -> bool needs { bquic.native.Native } fails { Error } {
     b.turn(true)
     let (last, to) = (c.sent_to, raw_addr_of(c.sent_to))
+    let (last_from, from) = (c.sent_from, raw_source_of(c.sent_from))
     while b.len < BURST {
         let at = b.bytes.len()
         let n = c.write_packet(mut b.bytes, now_ns)?
@@ -49,10 +50,15 @@ pub fn Connection.write_burst(mut c: Connection, mut b: Burst, now_ns: u64) -> b
             last = c.sent_to
             to = raw_addr_of(last)
         }
+        if c.sent_from != last_from {
+            last_from = c.sent_from
+            from = raw_source_of(last_from)
+        }
         to.ecn = ecn_bits(c.sent_mark)
         b.starts[b.len] = at
         b.sizes[b.len] = n.to_u32()
         b.addrs[b.len] = to
+        b.locals[b.len] = from
         b.len += 1
     }
     true

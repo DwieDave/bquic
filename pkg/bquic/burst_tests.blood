@@ -212,3 +212,71 @@ test "packets keep their ECN marks, and those with different marks go apart" {
         }
     }
 }
+
+/// What comes to `fd` within a second: at which of our addresses, and from where.
+priv fn one_at(fd: std.os.Fd, here: std.sys.SocketAddr) -> (std.sys.SocketAddr, std.sys.SocketAddr) needs { bquic.native.Native, std.sys.Clock } fails { Error } {
+    let (b, until) = (Burst.new(), std.sys.Clock.now() + 1_000_000_000)
+    while std.sys.Clock.now() < until {
+        b.receive(fd)?
+        if b.len() > 0 && b.addr(0) is .Some(from) { return (b.local(0, here), from) }
+    }
+    fail .Timeout
+}
+
+test "a packet says at which of our addresses it came, and the answer leaves from there" {
+    provide { std.sys.Host, bquic.native.Native } {
+        // Each system has a second address on its loopback, one that it would not choose by itself.
+        let second = if std.os.linux() { "127.0.0.2:0" } else { "[fe80::1%1]:0" }
+        for name in ["127.0.0.1:0", "[::1]:0", second] {
+            let there = std.sys.SocketAddr.parse(name)?
+            let any = if there.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+            let shared = std.sys.bind_udp(any)?
+            defer close(move shared)
+            std.sys.Net.set_nonblocking(shared, true)?
+            tune(shared)
+            let peer = std.sys.bind_udp(if there.is_v4() { std.sys.SocketAddr.localhost(0) } else { std.sys.SocketAddr.localhost_v6(0) })?
+            defer close(move peer)
+            std.sys.Net.set_nonblocking(peer, true)?
+            let port = std.sys.Net.local_port(shared)?
+            let _ = std.sys.Net.send_to(peer, there.with_port(port), "x")?
+            let (at, from) = one_at(shared, any.with_port(port))?
+            assert at == there.with_port(port)
+            // With a mark and without, as they go in one note to the system.
+            for ecn in [0u8, 2] {
+                let out = packets([700, 700, 20], from)
+                for i in 0..3u64 {
+                    out.locals[i] = raw_source_of(at)
+                    out.addrs[i].ecn = ecn
+                }
+                assert out.alike(0) == 3
+                out.send(shared, 0, 3)
+                let all = arrivals(peer, 3) { mut b => (try b.receive(peer)).is_ok() }?
+                assert [c.from for c in all] == [.Some(at), .Some(at), .Some(at)]
+            }
+            send_one(shared, "y", at, from)
+            assert one_at(peer, from)?.1 == at
+            // Any address: the system chooses, and it still goes.
+            send_one(shared, "z", any, from)
+            let _ = one_at(peer, from)?
+        }
+    }
+}
+
+test "packets from different addresses of ours go apart, and a socket with one address tells it too" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let b = packets([300, 300, 300], std.sys.SocketAddr.localhost(1))
+        b.locals[2] = raw_addr_of(std.sys.SocketAddr.localhost(9))
+        assert b.alike(0) == 2
+        assert raw_source_of(std.sys.SocketAddr.unspecified(5)).family == 0 && raw_source_of(std.sys.SocketAddr.unspecified_v6(5)).family == 0
+        // Bound to an address and told the same one.
+        let (from, to) = (udp()?, udp()?)
+        defer close(move from)
+        defer close(move to)
+        send_one(from, "x", place(from)?, place(to)?)
+        // Nobody asked the system: `tune` was not called.
+        assert one_at(to, place(to)?)? == (place(to)?, place(from)?)
+        tune(to)
+        send_one(from, "x", place(from)?, place(to)?)
+        assert one_at(to, std.sys.SocketAddr.unspecified(place(to)?.port()))? == (place(to)?, place(from)?)
+    }
+}
