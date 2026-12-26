@@ -1,5 +1,8 @@
 namespace bquic
 
+/// The main way's, when it is path 0.
+priv const ALL: Lane = Lane { path: .Some(0), any: true }
+
 priv fn limits() -> Limits { Limits { data: 60_000, bidi_local: 20_000, bidi_remote: 20_000, uni: 10_000, streams_bidi: 3, streams_uni: 2 } }
 
 priv fn pair() -> (Streams, Streams) {
@@ -29,7 +32,7 @@ priv fn carry(mut a: Streams, mut b: Streams, mut dice: Dice, lose: u64, now: u6
                 _ => assert false,
             }
         }
-        if a.next(1_200, true) is .Some((i, p)) {
+        if a.next(1_200, true, ALL) is .Some((i, p)) {
             let id = a.slots[i].id
             a.took(i, p)
             sent.push(.Stream { id: id.raw(), at: p.at, len: p.len, fin: p.fin })
@@ -139,14 +142,14 @@ test "a small stream goes before a big one, and has the last of the connection's
     a.sent_max = 20_000
     let _ = a.write(big, block.view_of(), false)?
     let sent: u64 = 0
-    while a.next(1_200, true) is .Some((i, p)) {
+    while a.next(1_200, true, ALL) is .Some((i, p)) {
         assert a.slots[i].id == big
         a.took(i, p)
         sent += p.len
     }
     assert sent == 20_000 - 16_384
     let _ = a.write(key, "k", false)?
-    let .Some((i, p)) = a.next(1_200, false) else { assert false; return }
+    let .Some((i, p)) = a.next(1_200, false, ALL) else { assert false; return }
     assert a.slots[i].id == key && p.len == 1
 }
 
@@ -162,13 +165,13 @@ test "whoever comes to a limit says so once, and only while it is so" {
     let block = std.bytes.Bytes.zeroed(30_000)
     let first = a.open(false, 0)?
     let _ = a.write(first, block.view_of(), false)?
-    while a.next(1_200, true) is .Some((i, p)) { a.took(i, p) }
+    while a.next(1_200, true, ALL) is .Some((i, p)) { a.took(i, p) }
     assert owed_by(mut a) == [.StreamDataBlocked { id: first, limit: 20_000 }]
     // The app goes on, and something is lost and goes again: that is nothing new.
     for _ in 0..3u64 {
-        assert a.write(first, "more", false)? == 4 && a.next(1_200, true) == .None && owed_by(mut a).is_empty()
+        assert a.write(first, "more", false)? == 4 && a.next(1_200, true, ALL) == .None && owed_by(mut a).is_empty()
         a.on_lost(.Stream { id: first.raw(), at: 0, len: 500, fin: false })
-        while a.next(1_200, true) is .Some((i, p)) { a.took(i, p) }
+        while a.next(1_200, true, ALL) is .Some((i, p)) { a.took(i, p) }
         assert owed_by(mut a).is_empty()
     }
     a.owe(.StreamDataBlocked { id: first.raw() })
@@ -178,14 +181,14 @@ test "whoever comes to a limit says so once, and only while it is so" {
     let (second, third) = (a.open(false, 0)?, a.open(false, 0)?)
     let _ = a.write(second, block.view_of(), false)?
     let _ = a.write(third, block.view_of(), false)?
-    while a.next(1_200, true) is .Some((i, p)) { a.took(i, p) }
+    while a.next(1_200, true, ALL) is .Some((i, p)) { a.took(i, p) }
     let told = owed_by(mut a)
     assert told.contains(.DataBlocked { limit: 60_000 })
     // One that waits for the connection's limit ends, and another takes its place.
     let slot = a.by_id.lookup(third.raw()) ?? 99
     assert a.dry.contains(slot)
     let _ = a.write(third, "more", false)?
-    assert a.next(1_200, true) == .None && owed_by(mut a).is_empty()
+    assert a.next(1_200, true, ALL) == .None && owed_by(mut a).is_empty()
     a.owe(.DataBlocked)
     a.on_max_data(200_000)
     assert owed_by(mut a).is_empty() && a.dry.is_empty()
@@ -251,7 +254,7 @@ test "whoever has written all of a stream hears once that the peer has it, also 
 /// Whose data goes, piece by piece, until nothing is left: each stream named once for as long as it is its turn.
 priv fn turns_of(mut s: Streams) -> Vec<bquic.wire.StreamId> {
     let all: Vec<bquic.wire.StreamId> = []
-    while s.next(1_200, true) is .Some((i, p)) {
+    while s.next(1_200, true, ALL) is .Some((i, p)) {
         s.took(i, p)
         if all.is_empty() || all[all.len() - 1] != s.slots[i].id { all.push(s.slots[i].id) }
     }
@@ -269,7 +272,7 @@ test "a higher priority goes first, and equals take turns unless they are to go 
         s.rank(c, .Some(-1), .None)?
         let n: u64 = if little { 10 } else { 3_000 }
         let _ = s.write(c, block.view_of()[0..n], true)?
-        assert s.state(b)?.priority == 1 && s.has_small() == false && s.next(1_200, false) == .None
+        assert s.state(b)?.priority == 1 && s.has_small(ALL) == false && s.next(1_200, false, ALL) == .None
         assert turns_of(mut s) == [b, a, c]
     }
     let (s, _) = pair()

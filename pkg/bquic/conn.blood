@@ -810,6 +810,11 @@ pub fn Connection.set_stream_priority(mut c: Connection, id: bquic.wire.StreamId
 /// a whole; of several such, the one opened first. Every stream begins with `TransportConfig.send_fairness`.
 pub fn Connection.set_stream_incremental(mut c: Connection, id: bquic.wire.StreamId, incremental: bool) fails { Error } { c.streams.rank(id, .None, .Some(incremental))? }
 
+/// Binds the data that the stream sends to a path, or holds it back; also what goes again after a loss. A reset goes at once
+/// whatever this says. When the path closes (`Event.PathClosed`), the stream waits until this is called again. Other streams
+/// don't: what waits fills this stream's own room only.
+pub fn Connection.set_stream_affinity(mut c: Connection, id: bquic.wire.StreamId, affinity: StreamAffinity) fails { Error } { c.streams.bind(id, affinity)? }
+
 pub fn Connection.stream_state(c: Connection, id: bquic.wire.StreamId) -> StreamState fails { Error } { c.streams.state(id)? }
 
 /// The longest datagram that can be sent now; 0 when the peer takes none.

@@ -302,3 +302,61 @@ test "a client that gets no path says once what keeps it" {
         assert p.talks(1_000)? && p.ends[1].paths().len() == 2
     }
 }
+
+test "a stream goes over the path it is bound to, and waits when that is gone" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        p.run(200)?
+        let much = std.bytes.Bytes.zeroed(300_000)
+        let tied = p.ends[0].open_bidi_stream()?
+        // Before the path is there, nothing goes, and the others go on.
+        p.ends[0].set_stream_affinity(tied, .Path { id: 1 })?
+        let _ = p.ends[0].stream_write(tied, much.view_of()[0..100], false)?
+        assert p.talks(100)? && p.ends[1].streams.came == 4 && p.ends[0].stream_state(tied)?.tx_queued_bytes == 100
+        // A backup, which carries nothing else.
+        assert p.ends[0].open_path(end_at(2), end_at(1), true, p.now)? == 1
+        p.run(100)?
+        let (first, second) = (p.ends[0].ways[0].went, p.ends[0].ways[1].went)
+        let _ = p.ends[0].stream_write(tied, much.view_of()[100..much.len()], true)?
+        p.loses = 5
+        p.run(4_000)?
+        p.loses = 0
+        let back = std.bytes.Bytes.new()
+        assert p.ends[0].stream_read(tied, mut back, 1_000_000)?.fin && back.len() == 300_000
+        assert p.line_of(0) == .Some(end_at(0)) && p.ends[0].ways[1].went - second > 300_000 && p.ends[0].ways[0].went - first < 30_000
+        // Its path dies while it sends. It waits, also when the path is given up, until it is told to go elsewhere.
+        let id = p.ends[0].open_bidi_stream()?
+        p.ends[0].set_stream_affinity(id, .Path { id: 1 })?
+        p.cut.push(end_at(2))
+        let _ = p.ends[0].stream_write(id, much.view_of(), true)?
+        p.run(8_000)?
+        assert p.told.contains(.PathClosed { id: 1, code: 0x3e76 }) && p.talks(100)?
+        back.clear()
+        assert p.ends[0].stream_read(id, mut back, 1_000_000)?.bytes_read == 0
+        p.ends[0].set_stream_affinity(id, .Blocked)?
+        p.run(1_000)?
+        assert p.ends[0].stream_read(id, mut back, 1_000_000)?.bytes_read == 0 && p.ends[0].stream_state(id)?.affinity == .Blocked
+        p.ends[0].set_stream_affinity(id, .Any)?
+        p.run(1_500)?
+        assert p.ends[0].stream_read(id, mut back, 1_000_000)?.fin && back.len() == 300_000 && p.ends[0].streams.bound == 0
+    }
+}
+
+test "a stream that is held back leaves nothing behind when it is reset" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        p.run(200)?
+        for i in 0..200u64 {
+            let id = p.ends[0].open_uni_stream()?
+            p.ends[0].set_stream_affinity(id, .Blocked)?
+            let _ = p.ends[0].stream_write(id, "held", false)?
+            p.ends[0].stream_reset(id, i)?
+            p.run(100)?
+            assert p.talks(100)?
+        }
+        // The last 64 are remembered for the app.
+        assert p.ends[0].streams.slots.len() < 100 && p.ends[0].streams.bound <= 64
+    }
+}

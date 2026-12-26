@@ -26,7 +26,14 @@ struct Stream {
     priority: i32,
     /// It takes turns with those of its priority. If not, it goes before them and as a whole.
     turns: bool,
+    /// Whether it is in `small`, if `queued`.
+    little: bool,
+    affinity: StreamAffinity,
 }
+
+/// What may go on a way: streams bound to this path, and with `any` those bound to none.
+@derive(Copy)
+struct Lane { path: Option<u32>, any: bool }
 
 /// The limits that the peer's transport parameters set, or ours. As in RFC 9000, "local" is who sent them.
 @derive(Copy)
@@ -82,6 +89,8 @@ struct Streams {
     /// ones the one with little to send goes first.
     small: Vec<u64>,
     bulk: Vec<u64>,
+    /// How many streams are bound to a path, or blocked.
+    bound: u64,
     /// What `turns` is for a new stream.
     fair: bool,
     /// Streams that wait for the connection's MAX_DATA.
@@ -105,7 +114,7 @@ fn Streams.new(own: u64, mine: Limits, most_window: u64, most_data: u64, now: u6
         tombs: std.VecDeque.new(), mine, peer: Limits {}, most_window
         room: std.num.max(mine.bidi_local, 65_536)
         sent: 0, sent_max: 0, came: 0, came_max: mine.data, whole: Window.new(mine.data, most_data, now), read: 0
-        small: [], bulk: [], fair: true, dry: [], owed: [], events: std.VecDeque.new()
+        small: [], bulk: [], bound: 0, fair: true, dry: [], owed: [], events: std.VecDeque.new()
     }
 }
 
@@ -165,7 +174,7 @@ priv fn Streams.add(mut s: Streams, id: bquic.wire.StreamId, now: u64) -> u64 {
         id, writes: is_ours || !is_uni, reads: !is_ours || !is_uni
         out: Sending.new(send_max), into: Receiving.new(window, s.most_window, now)
         queued: false, blocked: false, stalled: false, told: false, partly: false, told_fin: false, reset_acked: false, stop_code: 0, closed: false
-        priority: 0, turns: s.fair
+        priority: 0, turns: s.fair, little: false, affinity: .Any
     }
     let i = s.free.pop() ?? s.slots.len()
     if i == s.slots.len() { s.slots.push(move stream) } else { s.slots[i] = move stream }
@@ -179,8 +188,9 @@ priv fn Streams.drop(mut s: Streams, i: u64) {
     s.slots[i].out = Sending.new(0)
     s.slots[i].into = Receiving.new(0, 0, 0)
     s.dry.retain { d => d != i }
-    // The queues may still name it.
+    // The queues may still name it, and only what may go somewhere comes out of them.
     s.slots[i].closed = true
+    s.tie(i, .Any)
     if !s.slots[i].queued { s.free.push(i) }
 }
 
@@ -450,6 +460,7 @@ fn Streams.state(s: Streams, id: bquic.wire.StreamId) -> StreamState fails { Err
         closed: s.slots[i].closed
         priority: s.slots[i].priority
         incremental: s.slots[i].turns
+        affinity: s.slots[i].affinity
     }
 }
 
@@ -464,6 +475,7 @@ priv fn Streams.before(s: Streams, a: u64, b: u64) -> bool {
 priv fn Streams.enqueue(mut s: Streams, i: u64, little: bool) {
     let at = if little { s.small.len() } else { s.bulk.len() }
     while at > 0 && s.before(i, if little { s.small[at - 1] } else { s.bulk[at - 1] }) { at -= 1 }
+    s.slots[i].little = little
     // `at` is at most the length.
     if little { s.small.insert(at, i) ?? () } else { s.bulk.insert(at, i) ?? () }
 }
@@ -474,9 +486,45 @@ fn Streams.rank(mut s: Streams, id: bquic.wire.StreamId, priority: Option<i32>, 
     s.slots[i].priority = priority ?? s.slots[i].priority
     s.slots[i].turns = turns ?? s.slots[i].turns
     if !s.slots[i].queued { return }
-    let little = s.small.contains(i)
+    let little = s.slots[i].little
     if little { s.small.retain { x => x != i } } else { s.bulk.retain { x => x != i } }
     s.enqueue(i, little)
+}
+
+fn Streams.bind(mut s: Streams, id: bquic.wire.StreamId, affinity: StreamAffinity) fails { Error } {
+    let i = s.find(id)?
+    if !s.slots[i].writes { fail .StreamState { detail: "nothing is sent on this stream" } }
+    if !s.slots[i].closed { s.tie(i, affinity) }
+}
+
+priv fn Streams.tie(mut s: Streams, i: u64, affinity: StreamAffinity) {
+    if s.slots[i].affinity != .Any { s.bound -= 1 }
+    if affinity != .Any { s.bound += 1 }
+    s.slots[i].affinity = affinity
+}
+
+/// The place in `small` or `bulk` of the first stream that may go on `lane`.
+priv fn Streams.first(s: Streams, little: bool, lane: Lane) -> Option<u64> {
+    if !lane.any && s.bound == 0 { return .None }
+    for at in 0..(if little { s.small.len() } else { s.bulk.len() }) {
+        let fits = match s.slots[if little { s.small[at] } else { s.bulk[at] }].affinity {
+            .Any => lane.any,
+            .Path { id } => lane.path == .Some(id),
+            .Blocked => false,
+        }
+        if fits { return .Some(at) }
+    }
+    .None
+}
+
+/// Whose turn it is on `lane`: whether it is one of `small`, and its place there or in `bulk`.
+priv fn Streams.turn(s: Streams, lane: Lane) -> Option<(bool, u64)> {
+    let much = s.first(false, lane)
+    if s.first(true, lane) is .Some(x) {
+        if much is .Some(y) && s.before(s.bulk[y], s.small[x]) { return .Some((false, y)) }
+        return .Some((true, x))
+    }
+    if much is .Some(y) { .Some((false, y)) } else { .None }
 }
 
 priv fn Streams.wake(mut s: Streams, i: u64) {
@@ -495,19 +543,19 @@ fn Streams.held(s: Streams) -> bool {
 }
 
 /// Whether it is the turn of a stream with little to send, so that a packet may go as `Urgent` while another has much.
-fn Streams.has_small(s: Streams) -> bool { !s.small.is_empty() && (s.bulk.is_empty() || !s.before(s.bulk[0], s.small[0])) }
+fn Streams.has_small(s: Streams, lane: Lane) -> bool { s.turn(lane) is .Some((true, _)) }
 
-fn Streams.has_bulk(s: Streams) -> bool { !s.bulk.is_empty() }
+fn Streams.has_bulk(s: Streams, lane: Lane) -> bool { s.first(false, lane) is .Some(_) }
 
-/// The next piece to send, with its frame's head in at most `room` bytes, and the place of its stream. `bulk`: also
+/// The next piece to send on `lane`, with its frame's head in at most `room` bytes, and the place of its stream. `bulk`: also
 /// from streams that have much. `took` has to follow.
-fn Streams.next(mut s: Streams, room: u64, bulk: bool) -> Option<(u64, Piece)> {
+fn Streams.next(mut s: Streams, room: u64, bulk: bool, lane: Lane) -> Option<(u64, Piece)> {
     loop {
-        let little = s.has_small()
-        if !little && (!bulk || s.bulk.is_empty()) { return .None }
-        let i = if little { s.small[0] } else { s.bulk[0] }
+        let .Some((little, at)) = s.turn(lane) else { return .None }
+        if !little && !bulk { return .None }
+        let i = if little { s.small[at] } else { s.bulk[at] }
         if little && s.slots[i].out.waiting() > SMALL {
-            let _ = s.small.try_remove(0)
+            let _ = s.small.try_remove(at)
             s.enqueue(i, false)
             continue
         }
@@ -518,7 +566,7 @@ fn Streams.next(mut s: Streams, room: u64, bulk: bool) -> Option<(u64, Piece)> {
         if room <= head { return .None }
         if s.slots[i].out.piece(room - head, credit) is .Some(p) { return .Some((i, p)) }
         // It has nothing that may go: out of the queue, until something changes.
-        let _ = if little { s.small.try_remove(0) } else { s.bulk.try_remove(0) }
+        let _ = if little { s.small.try_remove(at) } else { s.bulk.try_remove(at) }
         s.slots[i].queued = false
         let more = s.slots[i].out.end - s.slots[i].out.next
         if s.slots[i].closed {
@@ -541,9 +589,10 @@ fn Streams.took(mut s: Streams, i: u64, p: Piece) {
     if !p.again { s.sent += p.len }
     s.slots[i].out.on_sent(p)
     // Whoever has more goes behind its equals. `next` takes those out that don't.
-    let little = !s.small.is_empty() && s.small[0] == i
+    let (little, at) = (s.slots[i].little, 0u64)
     if (if little { s.small.len() } else { s.bulk.len() }) < 2 { return }
-    let _ = if little { s.small.try_remove(0) } else { s.bulk.try_remove(0) }
+    while (if little { s.small[at] } else { s.bulk[at] }) != i { at += 1 }
+    let _ = if little { s.small.try_remove(at) } else { s.bulk.try_remove(at) }
     s.enqueue(i, little)
 }
 

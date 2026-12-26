@@ -25,7 +25,11 @@ pub fn Connection.write_packet(mut c: Connection, mut out: std.bytes.Bytes, now_
     }
     // The others only say what is their own.
     for w in 0..c.ways.len() {
-        if main == .Some(w) || !c.has_due(w, now) { continue }
+        if main == .Some(w) { continue }
+        if !c.has_due(w, now) {
+            if c.streams.bound > 0 && c.ways[w].stage == .Open { c.rest(w, now) }
+            continue
+        }
         let n = c.write_way(w, false, mut out, now)
         if n > 0 { return n }
     }
@@ -63,9 +67,16 @@ priv fn Connection.around(c: Connection, w: u64, l: u64) -> u64 {
     1 + 4 + 1 + dcid + 1 + CID_LEN + token + 2 + bquic.wire.pn_len(c.early[l].log.next(), c.early[l].acked) + bquic.wire.TAG_LEN
 }
 
+/// Nothing goes on way `w` though something could: what it carries is not all it can carry.
+priv fn Connection.rest(mut c: Connection, w: u64, now: u64) { if c.streams.held() { c.ways[w].net.held_back(now) } else { c.ways[w].net.idle(now) } }
+
+/// Which streams may go on way `w`.
+priv fn Connection.lane(c: Connection, w: u64, main: bool) -> Lane { Lane { path: if main || c.ways[w].proven { .Some(c.ways[w].id) } else { .None }, any: main } }
+
 /// Whether way `w` has something of its own to send now.
 priv fn Connection.has_due(c: Connection, w: u64, now: u64) -> bool {
-    c.ways[w].stage == .Open && !c.ways[w].theirs.is_empty() && c.can_write(APP) && !c.ways[w].stuck && (c.has_own(w, now) || c.ways[w].nums.probes > 0 || c.ways[w].nums.got.ack_at() <= now)
+    c.ways[w].stage == .Open && !c.ways[w].theirs.is_empty() && c.can_write(APP) && !c.ways[w].stuck 
+        && (c.has_own(w, now) || c.ways[w].nums.probes > 0 || c.ways[w].nums.got.ack_at() <= now || c.streams.has_small(c.lane(w, false)) || c.streams.has_bulk(c.lane(w, false)))
 }
 
 /// The same without what goes whatever the window says.
@@ -76,7 +87,7 @@ priv fn Connection.has_own(c: Connection, w: u64, now: u64) -> bool { c.ways[w].
 priv fn Connection.has_little(c: Connection, w: u64, main: bool, now: u64) -> bool {
     if main { for l in 0..3u64 { if c.crypto[l].out.waiting() > 0 && c.can_write(l) { return true } } }
     if !c.can_write(APP) { return false }
-    c.has_own(w, now) || (main && (!c.owed.is_empty() || !c.streams.owed.is_empty() || !c.datagrams_out.is_empty() || c.streams.has_small()))
+    c.has_own(w, now) || (main && (!c.owed.is_empty() || !c.streams.owed.is_empty() || !c.datagrams_out.is_empty())) || c.streams.has_small(c.lane(w, main))
 }
 
 fn Connection.can_write(c: Connection, l: u64) -> bool {
@@ -114,7 +125,7 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
     }
     let probing = c.ways[w].nums.probes > 0 || (main && (c.early[INITIAL].probes > 0 || c.early[HANDSHAKE].probes > 0))
     let may = Leave { small: false, bulk: false }
-    let (little, much) = (c.has_little(w, main, now), main && c.can_write(APP) && c.streams.has_bulk())
+    let (little, much) = (c.has_little(w, main, now), c.can_write(APP) && c.streams.has_bulk(c.lane(w, main)))
     c.ways[w].pace_at = NEVER
     if little || much {
         let v = c.ways[w].net.may_send(size, .Bulk, now)
@@ -135,7 +146,7 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
         }
     } else if main && c.confirmed && !probing {
         if c.ways[w].net.packet_probe(now) is .Some(len) && c.ways[w].net.may_send(len, .Bulk, now) is .Now { return c.write_mtu_probe(w, len, mut out, now) }
-        if c.streams.held() { c.ways[w].net.held_back(now) } else { c.ways[w].net.idle(now) }
+        c.rest(w, now)
     }
 
     // First the frames of all levels, then the packets: only then is it known which one has to be padded.
@@ -318,11 +329,14 @@ priv fn Connection.gather_app(mut c: Connection, w: u64, main: bool, room: u64, 
         c.notes[APP].push(.Ping)
     }
     if main {
-        let tail = c.gather_shared(room, may, last && !c.wide, probe)
-        if tail is .Some(_) {
-            c.end_probe(w)
-            return tail
-        }
+        c.gather_shared(room)
+    }
+    let tail = c.gather_streams(c.lane(w, main), room, may, last && !c.wide, probe)
+    // A stream may just have come to a limit.
+    if main && tail is .None { c.put_stream_frames(room) }
+    if tail is .Some(_) {
+        c.end_probe(w)
+        return tail
     }
     if probe && c.scraps[APP].len() == acked {
         c.scraps[APP].push_byte(1)
@@ -332,8 +346,8 @@ priv fn Connection.gather_app(mut c: Connection, w: u64, main: bool, room: u64, 
     .None
 }
 
-/// The part of `gather_app` that belongs to no path.
-priv fn Connection.gather_shared(mut c: Connection, room: u64, may: Leave, last: bool, probe: bool) -> Option<(u64, Piece)> {
+/// The part of `gather_app` that belongs to no path, without streams' data.
+priv fn Connection.gather_shared(mut c: Connection, room: u64) {
     c.put_handshake(APP, room)
     if !c.owed.is_empty() {
         for item in std.mem.replace(mut c.owed, []) {
@@ -351,11 +365,15 @@ priv fn Connection.gather_shared(mut c: Connection, room: u64, may: Leave, last:
         let _ = c.datagrams_out.pop_front()
         c.notes[APP].push(.Ping)
     }
+}
+
+/// Streams' data for `lane`. Gives the last piece, whose head the frames end with, if there may be one.
+priv fn Connection.gather_streams(mut c: Connection, lane: Lane, room: u64, may: Leave, last: bool, probe: bool) -> Option<(u64, Piece)> {
     loop {
-        let left = room - c.scraps[APP].len()
+        let left = std.u64.saturating_sub(room, c.scraps[APP].len())
         if left < 24 { break }
         // With a length, whose two bytes have to fit, unless nothing comes behind it.
-        let .Some((i, p)) = c.streams.next(if last { left } else { left - 2 }, may.bulk || (probe && !c.streams.has_small())) else { break }
+        let .Some((i, p)) = c.streams.next(if last { left } else { left - 2 }, may.bulk || (probe && !c.streams.has_small(lane)), lane) else { break }
         let id = c.streams.slots[i].id
         c.streams.took(i, p)
         c.notes[APP].push(.Stream { id: id.raw(), at: p.at, len: p.len, fin: p.fin })
@@ -367,8 +385,6 @@ priv fn Connection.gather_shared(mut c: Connection, room: u64, may: Leave, last:
         c.scraps[APP].push_bytes(c.streams.slots[i].out.ring.first(p.at, p.len))
         c.scraps[APP].push_bytes(c.streams.slots[i].out.ring.rest(p.at, p.len))
     }
-    // A stream may just have come to a limit.
-    c.put_stream_frames(room)
     .None
 }
 

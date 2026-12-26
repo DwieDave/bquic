@@ -93,6 +93,17 @@ pub struct StreamRead {
     pub fin: bool,
 }
 
+/// Which path carries what a stream sends.
+@derive(Copy, Eq, Show)
+pub enum StreamAffinity {
+    /// The one that carries everything that belongs to no path.
+    Any,
+    /// Only this one, a backup too. While it is not open and proven, nothing goes.
+    Path { id: u32 },
+    /// None.
+    Blocked,
+}
+
 @derive(Eq, Show)
 pub struct StreamState {
     pub readable_bytes: u64,
@@ -106,6 +117,7 @@ pub struct StreamState {
     pub closed: bool,
     pub priority: i32,
     pub incremental: bool,
+    pub affinity: StreamAffinity,
 }
 
 @derive(Eq, Show)

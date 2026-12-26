@@ -343,6 +343,14 @@ test "our connection goes on over another path to iroh" {
                 while c.next_event() is .Some(e) { told.push(e) }
             }
             assert told.contains(.PathOpened { id: next })
+            // A stream that is bound to the new path goes there while the old one still carries the rest.
+            let (tied, back) = (c.open_bidi_stream()?, std.bytes.Bytes.new())
+            c.set_stream_affinity(tied, .Path { id: next })?
+            let (first, second) = (c.ways[c.at_path(c.paths()[0].id) ?? 0].went, c.ways[c.at_path(next) ?? 0].went)
+            let sent = c.stream_write(tied, std.bytes.Bytes.zeroed(20_000).view_of(), true)?
+            while !c.stream_read(tied, mut back, 100_000)?.fin && std.sys.Clock.now() < until { pump(mut c, fd, other, mut b)? }
+            assert sent == 20_000 && back.len() == 20_000 && c.paths()[0].in_use
+            assert c.ways[c.at_path(next) ?? 0].went - second > 20_000 && c.ways[c.at_path(c.paths()[0].id) ?? 0].went - first < 5_000
             let old = c.paths()[0].id
             c.close_path(old, PATH_NOT_WANTED, std.sys.Clock.now())?
             assert answers(mut c, fd, other, mut b, "on another", mut told)?
