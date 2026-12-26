@@ -51,6 +51,29 @@ test "the probe timeout doubles, and an answer ends that" {
     assert news.lost.len() == 1 && p.timer() == 75 * MS + p.pto()
 }
 
+/// The waits between twelve timeouts in a row, each answered by one packet more, in ms.
+priv fn waits(rtt: u64, patience: u64) -> Vec<u64> fails { Violation } {
+    let (p, news, now, all) = (ready(.Cubic, rtt)?, News {}, rtt, Vec.new<u64>())
+    p.idle_timeout(patience)
+    for pn in 0..12u64 {
+        p.on_sent(.App, data(pn), now)
+        all.push((p.timer() - now) / MS)
+        now = p.timer()
+        p.on_timer(now, mut news)
+        assert news.probe is .Some(.App)
+    }
+    all
+}
+
+test "whoever gets no answer asks again after two seconds at most" {
+    // 100 + 4 * 50 + 25
+    assert waits(100 * MS, NEVER)? == [325u64, 650, 1_300, 2_000, 2_000, 2_000, 2_000, 2_000, 2_000, 2_000, 2_000, 2_000]
+    // After one where silence soon ends the connection.
+    assert waits(100 * MS, 25_000 * MS)? == [325u64, 650, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000]
+    // One and a half round trips would be 3 s here, but the first wait is longer.
+    assert waits(2_000 * MS, 25_000 * MS)? == [6_025u64, 6_025, 6_025, 6_025, 6_025, 6_025, 6_025, 6_025, 6_025, 6_025, 6_025, 6_025]
+}
+
 test "a client whose packets are all answered still asks, until the server has its address" {
     let (p, news) = (Path.new(Config { client: true, seed: 1 }, 0), News {})
     p.on_sent(.Initial, data(0), 0)

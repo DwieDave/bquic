@@ -218,6 +218,27 @@ test "a line that dies under traffic is left after three timeouts, and taken aga
     }
 }
 
+test "after half a minute's gap in the line the connection goes on within two seconds" {
+    provide { bquic.native.Native } {
+        // Without keep_alive_ms: its pings would find out too that the line is back.
+        let p = web(TransportConfig { max_idle_timeout_ms: 120_000 })?
+        defer p.part()
+        while !p.ends[0].confirmed { p.run(1)? }
+        // The gap ends at any point between two timeouts.
+        for more in 0..8u64 {
+            p.cut.push(end_at(0))
+            let id = p.ends[0].open_bidi_stream()?
+            let _ = p.ends[0].stream_write(id, "word", true)?
+            let until = p.now + (30_000 + 250 * more) * 1_000_000
+            while p.now < until { p.run(1)? }
+            p.cut.clear()
+            let back = std.bytes.Bytes.new()
+            while !p.ends[0].stream_read(id, mut back, 100)?.fin { p.run(1)? }
+            assert back.view_of() == b"word" && p.now - until < 2_100_000_000
+        }
+    }
+}
+
 test "the server follows a client whose router gives it another address" {
     provide { bquic.native.Native } {
         for config in [several(), TransportConfig { keep_alive_ms: 1_000 }] {
