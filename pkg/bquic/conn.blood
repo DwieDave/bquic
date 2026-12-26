@@ -204,6 +204,9 @@ pub linear struct Connection {
     alone_until: u64,
     probes: Vec<Probe>,
     strays: std.VecDeque<Stray>,
+    /// How many bytes may still go back to where the datagram came from that is being read, if nobody has proven that address: three
+    /// times its length, once, whatever is in it.
+    back: u64,
     nat: Nat,
     /// How often we told the peer where we see it.
     observed: u64,
@@ -340,7 +343,7 @@ priv fn begin(
         initial: Guard { read: .Some(bquic.wire.Keys.initial(first_dcid, !client)), write: .Some(bquic.wire.Keys.initial(first_dcid, client)) }
         handshake: Guard.new(), app: Guard.new(), zero: Guard.new(), zero_until: NEVER, tickets: std.VecDeque.new(), recalled: .None, taken: .None, after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
         crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: []
-        ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], strays: std.VecDeque.new(), nat: Nat.new(), observed: 0
+        ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], strays: std.VecDeque.new(), back: 0, nat: Nat.new(), observed: 0
         here: local, there: remote, sent_from: local, sent_to: remote, mark: .NotEct, sent_mark: .NotEct, path_wish: .None, first_dcid, met: !client, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
         streams: Streams { fair: config.send_fairness, held_most: if config.send_window == 0 { std.u64.MAX } else { config.send_window }, ..Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window, config.max_connection_window, now) }, owed: []
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false, datagrams_out_cost: 0, datagrams_in_cost: 0, datagrams_full: false

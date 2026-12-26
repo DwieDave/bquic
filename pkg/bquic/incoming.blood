@@ -37,6 +37,8 @@ priv fn Connection.way_of(c: Connection, dcid: bquic.wire.ConnectionId, long: bo
 /// `fresh`: it has not waited for keys.
 priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now: u64) needs { bquic.native.Native } fails { Error } {
     let at: u64 = 0
+    // Where one came from that has waited is not known any more.
+    c.back = if fresh { 3 * pkt.len() } else { 0 }
     // A goodbye ends the datagram too.
     while at < pkt.len() && c.life != .Draining && c.life != .Closed {
         let .Ok(h) = try bquic.wire.parse_packet_header(pkt[at..pkt.len()], CID_LEN) else { return }
@@ -278,7 +280,7 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
         let .Some(f) = next else { break }
         if !f.allowed_in(kind) { fail Violation { code: 0x0a, why: "a frame that does not belong in this packet" } }
         if f is .Crypto { .. } { crypto = true }
-        c.take_frame(l, w, f, plain, h.dcid, whole, now)?
+        c.take_frame(l, w, f, plain, h.dcid, now)?
         if c.life == .Draining { return }
     }
     // Only the client moves (RFC 9000, section 9).
@@ -301,7 +303,7 @@ priv fn Connection.shake(mut c: Connection, now: u64) needs { bquic.native.Nativ
     }
 }
 
-priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.Frame, plain: [u8], dcid: bquic.wire.ConnectionId, whole: u64, now: u64) needs { bquic.native.Native } fails { Violation } {
+priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.Frame, plain: [u8], dcid: bquic.wire.ConnectionId, now: u64) needs { bquic.native.Native } fails { Violation } {
     match f {
         .Padding { .. } | .Ping | .DataBlocked { .. } | .StreamDataBlocked { .. } | .StreamsBlocked { .. } => {},
         .Ack(ack) => c.take_ack(l, ack, plain, now)?,
@@ -322,7 +324,7 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.F
         .NewConnectionId { path, seq, retire_prior_to, cid, reset_token } => if c.named(path)? is .Some(i) { c.take_new_id(i, Theirs { seq, cid, token: .Some(reset_token) }, retire_prior_to)? },
         .RetireConnectionId { path, seq } => if c.named(path)? is .Some(i) { c.take_retired(i, seq, dcid)? },
         // Answered from where it came to, or whoever asks cannot tell what was reached.
-        .PathChallenge { data } => if c.there == c.ways[w].remote && c.here == c.ways[w].local { c.ways[w].answer = .Some(data) } else { c.on_stray(w, data, whole) },
+        .PathChallenge { data } => if c.there == c.ways[w].remote && c.here == c.ways[w].local { c.ways[w].answer = .Some(data) } else { c.on_stray(w, data) },
         .PathResponse { data } => c.on_answer(data, now),
         .PathAbandon { path, code } => c.on_abandon(path, code, now)?,
         .PathStatusBackup { path, seq } => c.on_status(path, true, seq)?,
