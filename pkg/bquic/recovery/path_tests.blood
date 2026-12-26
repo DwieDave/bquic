@@ -193,6 +193,59 @@ test "timeouts of short packets do not make long ones shorter" {
     assert p.packet_size() == LEAST_PACKET
 }
 
+/// What ends the waiting for the pacer.
+@derive(Copy)
+priv enum Between { Nothing, NoData, NoCredit, FullWindow }
+
+/// How many packets go at once `late` after the time that the pacer named, if `between` happened before.
+priv fn made_up(late: u64, rate: f64, between: Between) -> u64 fails { Violation } {
+    let (p, pn) = (ready(.Cubic, 40 * MS)?, 0u64)
+    let orders = Orders { window: 10_000_000, rate, quantum: 2_400 }
+    p.orders = orders
+    while p.may_send(1_200, .Bulk, 40 * MS) is .Now {
+        p.on_sent(.App, data(pn), 40 * MS)
+        pn += 1
+    }
+    let .At { time } = p.may_send(1_200, .Bulk, 40 * MS) else { return 0 }
+    match between {
+        .Nothing => {},
+        .NoData => p.idle(time),
+        .NoCredit => {
+            // With a queue, which is where it is not the same as `idle`.
+            p.rtt.smoothed = 2 * p.rtt.least
+            p.held_back(time)
+        },
+        .FullWindow => {
+            p.orders.window = 1_200
+            assert p.may_send(1_200, .Bulk, time) is .Full
+            p.orders = orders
+        },
+    }
+    let before = pn
+    while p.may_send(1_200, .Bulk, time + late) is .Now {
+        p.on_sent(.App, data(pn), time + late)
+        pn += 1
+    }
+    pn - before
+}
+
+test "a sender that is woken late makes up for it, with ten packets at most" {
+    let on_time = made_up(0, 2_500_000.0, .Nothing)?
+    // A packet takes 0.48 ms there. With the credit gone after the first packet it was one more at any lateness.
+    for (late, more) in [(1u64, 3u64), (2, 5), (4, 9), (5, 10), (50, 10)] {
+        assert made_up(late * MS, 2_500_000.0, .Nothing)? == on_time + more
+    }
+    // 2 ms on a fast line, 10 ms on a slow one.
+    assert made_up(50 * MS, 12_500_000.0, .Nothing)? == made_up(0, 12_500_000.0, .Nothing)? + 21
+    assert made_up(50 * MS, 600_000.0, .Nothing)? == made_up(0, 600_000.0, .Nothing)? + 5
+}
+
+test "time in which the pacer held nothing back is not made up" {
+    for between in [Between.NoData, Between.NoCredit, Between.FullWindow] {
+        assert made_up(50 * MS, 2_500_000.0, between)? == made_up(0, 2_500_000.0, .Nothing)?
+    }
+}
+
 test "no packet is longer than the peer takes, after a move neither" {
     let p = Path.new(Config { client: true, packet: 1_400, seed: 1 }, 0)
     p.peer_max_payload(1_300)

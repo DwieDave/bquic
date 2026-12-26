@@ -95,8 +95,11 @@ pub struct Stats {
 /// After this many round-trip timeouts in a row nothing longer than every path carries is sent.
 const PTOS_TO_SHRINK: u64 = 3
 const PERSISTENT_PTOS: u64 = 3
-/// How far behind its time the pacer may be woken and still make up for it.
-const CATCH_UP: u64 = 1_000_000
+/// What the pacer may send at once when it was woken late, to make up for it: so many packets, as many as a first window has
+/// (RFC 9002, section 7.7). On a fast line more, and on a slow one less, by time.
+const CATCH_UP: u64 = 10
+const CATCH_UP_LEAST: u64 = 2_000_000
+const CATCH_UP_MOST: u64 = 10_000_000
 
 @derive(Copy, Eq)
 enum Marking { Testing, Capable, Failed }
@@ -180,6 +183,7 @@ pub fn Path.may_send(mut p: Path, bytes: u64, how: How, now: u64) -> Verdict {
     if p.in_flight + bytes > room {
         // Until all that is now under way was answered, the window counts as what holds us back.
         if how is .Bulk { p.limited = p.delivered + p.in_flight }
+        p.held = false
         return .Full
     }
     if p.pace_at >= std.u64.saturating_add(now, p.time_for(ahead)) {
@@ -205,9 +209,8 @@ pub fn Path.on_sent(mut p: Path, space: Space, packet: Packet, now: u64) {
             p.delivered_at = now
         }
         p.in_flight += packet.bytes
-        let from = if p.held { std.u64.saturating_sub(now, CATCH_UP) } else { now }
+        let from = if p.held { std.u64.saturating_sub(now, std.num.clamp(p.time_for(CATCH_UP * p.mtu.size), CATCH_UP_LEAST, CATCH_UP_MOST)) } else { now }
         p.pace_at = std.u64.saturating_add(std.num.max(p.pace_at, from), p.time_for(packet.bytes))
-        p.held = false
     }
     let marked = !(p.marking is .Failed)
     if packet.mtu_probe { p.mtu.on_sent(packet.bytes, now) }
@@ -526,12 +529,14 @@ pub fn Path.on_timer(mut p: Path, now: u64, mut news: News) {
 /// There was room to send and no data. For data that the peer's flow control holds back there is `held_back`.
 pub fn Path.idle(mut p: Path, now: u64) {
     let _ = now
+    p.held = false
     if p.in_flight < p.orders.window { p.app_limited = std.num.max(p.delivered + p.in_flight, 1) }
 }
 
 /// There was room to send, and data that only the peer's flow control holds back. Its limit may be more than the line holds, or
 /// less, when the app there reads slowly. A queue tells: without one the line is not full, and what we send is not its rate.
 pub fn Path.held_back(mut p: Path, now: u64) {
+    p.held = false
     if !p.rtt.known() || p.rtt.smoothed <= p.rtt.least + p.rtt.least / 16 { p.idle(now) }
 }
 
