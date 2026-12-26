@@ -8,7 +8,7 @@ There is no release yet, and little is known about its speed: see [Not verified]
 
 ## What it is
 
-A `Connection` has no socket and no clock. The program gives it the packets that came and the time, and takes from it the packets that are to go. `Burst` sends and receives them, many with one call to the system.
+A `Connection` has no socket and no clock. The program gives it the packets that came and the time, and takes from it the packets that are to go. `Burst` sends and receives them, many with one call to the system. Whoever wants none of that takes `Client` or `Server` from `bquic.live`; that server sends no Retry, so a flood of made-up addresses can take all its places until their handshakes time out.
 
 | Package | Folder | What it does | C |
 |---|---|---|---|
@@ -16,6 +16,7 @@ A `Connection` has no socket and no clock. The program gives it the packets that
 | `bquic.wire` | `pkg/bquic/wire` | headers, frames, transport parameters, sealing and opening of packets | none |
 | `bquic.recovery` | `pkg/bquic/recovery` | what arrived, what is lost, how much may leave and when. BBR or CUBIC | none |
 | `bquic.native` | `pkg/bquic/native` | OpenSSL's TLS 1.3, for the handshake and over byte streams, one AES block for header protection, UDP in bursts | all of it: three files, and OpenSSL 3.5.10 |
+| `bquic.live` | `pkg/bquic/live` | a client and a server with a socket, a poller and a clock, for programs that have none of their own | none |
 | `bquic.speed` | `pkg/bquic/speed` | a program that times key presses beside a stream | none |
 
 [`CONTRACT.md`](pkg/bquic/CONTRACT.md) says how they fit together. It also lists what is not there yet.
@@ -58,6 +59,7 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 | Address discovery and NAT traversal | two connections in one test program again, behind simulated routers, with no loss and with 20 %. Both with iroh too, see the next row |
 | It speaks with iroh 1.7.0 | `interop_tests.blood`, over UDP on 127.0.0.1: a handshake and an echo, with either side calling, and a connection that goes on over twelve more paths, one after another, while keys change. Five runs of five passed at commit `9e84760`. NAT traversal, ten runs of ten: we start behind a socket that passes packets on, find the way to iroh without it and go on there; and iroh, which was told one address of ours, opens a path to the other. 0-RTT with a ticket of its server, five of five, and from iroh to us, taken and refused. iroh tells us the address it sees us at, and confirms our ECN marks |
 | It speaks with ngtcp2 1.27.0 | `tools/interop/run.sh`, with blood-iroh's package `quic` around ngtcp2, both ends in one program, on macOS and not in the CI. Either side calls: handshakes with and without Retry, streams over a bad line, long packets, datagrams, key updates, closing. Six tests of six. No 0-RTT |
+| It can stand in for the package `quic` around ngtcp2 that blood-iroh has | that package's own tests, from blood-iroh v0.2.1, in `pkg/bquic/from_quic` and `pkg/bquic/live`. What still differs is in [`CONTRACT.md`](pkg/bquic/CONTRACT.md) |
 | It carries a stream and key presses together, with bquic at both ends and with iroh at either | `bquic.speed` through blood-iroh's `line.c`, which delays packets between two programs on one Mac. One run of each, so it says that it works and not how well |
 
 ## Not verified
@@ -68,7 +70,7 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 - **Real networks:** every packet so far stayed on one machine. No real router and no real relay was in between.
 - **Other peers:** it has met iroh 1.7.0, ngtcp2 (`tools/interop`) and itself, no other QUIC implementation.
 - **Congestion marks** (ECN): `bquic.recovery` has the rules, tested by themselves, between two sockets on one machine each packet kept its mark, and iroh counted ours rightly. No router has set one.
-- **The C** was run under the address and the undefined behaviour sanitizer with all these tests (`blood test --asan pkg/bquic`, `--ubsan`), on macOS and on Linux on arm64. The OpenSSL in it was not built for them, so only what bquic's own C does is watched in full. **The script** that builds OpenSSL has run in this repository's form on Linux on arm64 only. The libraries in the repository are blood-iroh's, to the byte.
+- **The C** was run under the address and the undefined behaviour sanitizer with all these tests (`blood test --asan`, `--ubsan`, as in the CI), on macOS and on Linux on arm64. The OpenSSL in it was not built for them, so only what bquic's own C does is watched in full. **The script** that builds OpenSSL has run in this repository's form on Linux on arm64 only. The libraries in the repository are blood-iroh's, to the byte.
 
 ## Licence
 

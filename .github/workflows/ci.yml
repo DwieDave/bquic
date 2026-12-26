@@ -160,7 +160,7 @@ jobs:
           IROH_INTEROP: ${{ runner.temp }}/peer/pkg/iroh/interop/target/release/iroh-interop
         run: |
           for s in asan ubsan; do
-            blood test --$s pkg/bquic 2>&1 | tee "$RUNNER_TEMP/$s.log" || true
+            blood test --$s pkg/bquic pkg/bquic/live pkg/bquic/from_quic 2>&1 | tee "$RUNNER_TEMP/$s.log" || true
             grep -q ' failed=0 skipped=0 refused=4' "$RUNNER_TEMP/$s.log"
           done
       - run: blood lint
