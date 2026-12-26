@@ -31,6 +31,14 @@ fn raw_addr_of(addr: std.sys.SocketAddr) -> bquic.native.Addr {
     }
 }
 
+/// The same port, at whichever of our addresses the system chooses.
+fn anywhere(a: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    match a {
+        .V4 { port, .. } => std.sys.SocketAddr.unspecified(port),
+        .V6 { port, .. } => std.sys.SocketAddr.unspecified_v6(port),
+    }
+}
+
 /// Whether `a` is 0.0.0.0 or [::], which stands for any address of ours.
 fn is_any(a: std.sys.SocketAddr) -> bool {
     match a {

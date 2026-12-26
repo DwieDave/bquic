@@ -22,11 +22,13 @@ linear struct Web {
     /// Between `end_at(2)` of the client and `end_at(40)` of the server there is a direct line, but what comes in there only
     /// passes once something went out to where it is from: these did.
     passed: Vec<(std.sys.SocketAddr, std.sys.SocketAddr)>,
+    /// Which address the client's system chooses when the client does not.
+    home: std.sys.SocketAddr,
 }
 
 fn web(config: TransportConfig) -> Web needs { bquic.native.Native } fails { Error } {
     let Pair { ends, ctx, config: same, .. } = pair_up(config, Line {}, 1, "echo", "echo")?
-    Web { ends: move ends, ctx: move ctx, config: move same, air: [], now: 1_000, cut: [], deaf: .None, shown: .None, told: [], loses: 0, dice: Dice { state: 7 }, passed: [] }
+    Web { ends: move ends, ctx: move ctx, config: move same, air: [], now: 1_000, cut: [], deaf: .None, shown: .None, told: [], loses: 0, dice: Dice { state: 7 }, passed: [], home: end_at(0) }
 }
 
 fn Web.part(move p: Web) needs { bquic.native.Native } {
@@ -38,6 +40,7 @@ fn Web.part(move p: Web) needs { bquic.native.Native } {
 /// The client's first line takes 20 ms, the others 5.
 fn Web.fly(mut p: Web, i: u64, bytes: std.bytes.Bytes) {
     let (from, to) = p.ends[i].addressed()
+    if is_any(from) { from = if i == 0 { p.home } else { end_at(1) } }
     if to == end_at(40) || (i == 1 && to == end_at(2) && p.config.max_peer_addresses > 0) {
         from = if i == 0 { end_at(2) } else { end_at(40) }
         let open = p.passed.contains((to, from))

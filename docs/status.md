@@ -32,7 +32,6 @@ Measured at 0.1.0 on a busy Mac, over UDP on loopback through `line.c`: a stream
 Found by reading noq's tests and its functions.
 
 - The extension by which one end tells the other how often to acknowledge (draft-ietf-quic-ack-frequency).
-- A call that says that the network has changed.
 - A call that sends many datagrams at once, and the rate of delivery in the statistics.
 - A server with certificates cannot ask its client for one. With raw keys it does.
 - Ids of our own that are of no length, or that are replaced after some time.
