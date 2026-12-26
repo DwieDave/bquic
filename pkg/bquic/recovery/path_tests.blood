@@ -216,10 +216,11 @@ test "a peer's limit counts as the line's only where a queue stands" {
 test "ProbeRTT is counted, and is left out where the round trip stays the shortest" {
     for (rtt, some) in [(10 * MS, false), (20 * MS, true)] {
         let (p, news, now) = (ready(.Bbr, 10 * MS)?, News {}, 10 * MS)
-        for pn in 0..1_200u64 {
-            p.on_sent(.App, data(pn), now)
+        for round in 0..1_200u64 {
+            // So many that a few of them waiting are not yet a round trip.
+            for i in 0..20u64 { p.on_sent(.App, data(round * 20 + i), now) }
             now += rtt
-            p.on_ack(.App, [Range { first: pn, last: pn }], 0, .None, now, mut news)?
+            p.on_ack(.App, [Range { first: 0, last: round * 20 + 19 }], 0, .None, now, mut news)?
         }
         assert (p.stats().probe_rtts > 0) == some
     }

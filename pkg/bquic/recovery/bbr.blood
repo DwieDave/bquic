@@ -94,6 +94,10 @@ struct Bbr {
     priv last_cycle_bw: f64 = 0.0
     priv bw_short: f64 = std.f64.INFINITY
     priv least_rtt: u64 = NEVER
+    /// The shortest round trip of all. The one above may have been measured while another connection's queue stood; against that
+    /// our own queue would look like an empty line, and ProbeRTT, which could show the error, would be left out for good.
+    /// note: on a path that has become longer nothing is empty any more, and ProbeRTT comes every 10 s as in the draft.
+    priv shortest: u64 = NEVER
     priv least_at: u64
     priv least_expired: bool = false
     /// The latest round trip was as short as the shortest, but for a 64th or a few packets: no queue stands on the line.
@@ -122,8 +126,6 @@ struct Bbr {
     priv extra_delivered: u64 = 0
     priv extra_peak: Peak = Peak {}
     priv extra: u64 = 0
-    priv longer: u64 = 0
-    priv looked_at: u64 = 0
     // Probing for more.
     priv stopping: bool = false
     priv check_loss: bool = false
@@ -456,28 +458,16 @@ priv fn Bbr.adapt_long(mut b: Bbr, a: Ack, o: Orders) -> bool {
     false
 }
 
-/// Not in the draft: whether the path has become longer. What we have under way explains a queue of so much and no more; a
-/// round trip a quarter above that, three times in a row, is not ours. Then ProbeRTT comes at once, not after up to 10 s in
-/// which the window is that of the short path. Once in 10 s at most, since another connection's queue looks the same.
-priv fn Bbr.looks_longer(mut b: Bbr, a: Ack) -> bool {
-    if !b.round_start || !b.probing_bw() || b.most_bw <= 0.0 { return false }
-    let ours = std.f64.max(b.least_rtt.to_f64(), a.flight_then.to_f64() * 1.0e9 / b.most_bw)
-    b.longer = if a.rtt.to_f64() > 1.25 * ours { b.longer + 1 } else { 0 }
-    if b.longer < 3 || (b.looked_at > 0 && a.now < b.looked_at + LEAST_RTT_FOR) { return false }
-    b.longer = 0
-    b.looked_at = a.now
-    true
-}
-
 /// [UpdateMinRTT]
 priv fn Bbr.update_least_rtt(mut b: Bbr, a: Ack) {
-    b.least_expired = a.now > b.least_at + LEAST_RTT_FOR || b.looks_longer(a)
+    b.least_expired = a.now > b.least_at + LEAST_RTT_FOR
     if b.least_expired { b.probe_window = b.pipe(b.bw, PROBE_RTT_GAIN) }
     if a.has {
         // On a full line up to three packets of ours always wait, and at 20 Mbit/s one of them takes a 64th of 40 ms. The fourth
         // is for clocks and threads that are late.
         let few = if b.most_bw > 0.0 { (FEW_PACKETS * a.packet.to_f64() * 1.0e9 / b.most_bw).to_u64() } else { 0 }
-        b.empty = a.rtt <= std.u64.saturating_add(b.least_rtt, std.num.max(b.least_rtt / 64, few))
+        b.shortest = std.num.min(b.shortest, a.rtt)
+        b.empty = a.rtt <= std.u64.saturating_add(b.shortest, std.num.max(b.shortest / 64, few))
         if b.round_start {
             b.empty_rounds = if b.was_empty { b.empty_rounds + 1 } else { 0 }
             b.was_empty = false
@@ -486,7 +476,8 @@ priv fn Bbr.update_least_rtt(mut b: Bbr, a: Ack) {
     }
     if a.has && (a.rtt < b.least_rtt || b.least_expired) {
         b.least_rtt = a.rtt
-        b.least_at = a.now
+        // Lower than before, but not as low as it was once: then a queue still stands, and the next look at the line stays due.
+        if b.least_expired || b.empty { b.least_at = a.now }
     } else if b.empty_rounds >= EMPTY_ROUNDS {
         // Not in the draft: ProbeRTT would empty the line, for a fifth of a second and more, to learn what every packet says.
         // One short round trip is not enough: with that, BBR left a CUBIC that came later nothing at all in 5 of 24 simulated

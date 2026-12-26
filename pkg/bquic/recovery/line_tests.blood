@@ -14,9 +14,10 @@ priv enum Load { Chunk { n: u64 }, Key, Nothing }
 priv struct Parcel { due: u64, pn: u64, load: Load, ranges: Vec<Range> = [], delay: u64 = 0, credit: u64 = 0, echo: u64 = 0 }
 
 /// One direction. `rate`: bytes a second, 0 for any number. What finds more than `queue` bytes waiting is dropped.
-priv struct Way { delay: u64, rate: u64 = 0, queue: u64 = NEVER, lose: u64 = 0, seed: u64 = 88_172_645_463_325_252, free: u64 = 0, on: Vec<Parcel> = [], came: u64 = 0, dropped: u64 = 0, longest: u64 = 0 }
+priv struct Way { delay: u64, rate: u64 = 0, queue: u64 = NEVER, lose: u64 = 0, seed: u64 = 88_172_645_463_325_252, free: u64 = 0, on: Vec<Parcel> = [], came: u64 = 0, dropped: u64 = 0, longest: u64 = 0, given: u64 = 0 }
 
 priv fn Way.put(mut w: Way, move p: Parcel, bytes: u64, now: u64) {
+    w.given += bytes
     w.free = std.num.max(w.free, now)
     let waits = w.free - now
     let waiting = if w.rate > 0 { waits * w.rate / 1_000_000_000 } else { 0 }
@@ -244,26 +245,39 @@ test "one packet in a hundred lost: BBR keeps the line in use" {
 }
 
 /// One of several that share a line: an endless stream without a limit of its own. Nothing is sent again, only counted.
-priv struct Flow { p: Path, r: Received, back: Way, pn: u64 = 0, got: u64 = 0, start: u64 = 0, wake: u64 = 0 }
+/// `hello`: when its first packet is answered, `start`: from when on it sends.
+priv struct Flow { p: Path, r: Received, back: Way, pn: u64 = 0, got: u64 = 0, hello: u64 = NEVER, start: u64 = NEVER, wake: u64 = 0 }
 
 priv fn Flow.new(congestion: Congestion, delay: u64, start: u64, seed: u64) -> Flow fails { Violation } {
-    let (p, news) = (Path.new(Config { client: true, congestion, packet: LONG, packet_most: LONG, seed }, start), News {})
+    let p = Path.new(Config { client: true, congestion, packet: LONG, packet_most: LONG, seed }, start)
     p.on_sent(.Initial, Packet { pn: 0, bytes: 1_200, eliciting: true, in_flight: true }, start)
-    p.on_ack(.Initial, [Range { first: 0, last: 0 }], 0, .None, start + 2 * delay, mut news)?
-    p.discard(.Initial, start + 2 * delay)
-    p.confirmed()
-    let r = Received.new(25 * MS)
-    r.round_trip(2 * delay)
-    Flow { p: move p, r: move r, back: Way { delay }, start: start + 2 * delay }
+    Flow { p: move p, r: Received.new(25 * MS), back: Way { delay } }
 }
 
-/// Mbit/s of each from second 20 on, then the queue there in ms: its mean over the packets of that time.
+/// The first packet waits in the line's queue like any other: whoever joins does not know how short the way is without it.
+priv fn Flow.shake_hands(mut f: Flow, mut line: Way, at: u64, now: u64) fails { Violation } {
+    if f.hello == NEVER && now >= at {
+        line.given += 1_200
+        line.free = std.num.max(line.free, now) + 1_200 * 1_000_000_000 / line.rate
+        f.hello = line.free + 2 * line.delay
+    }
+    if f.start != NEVER || now < f.hello { return }
+    let news = News {}
+    f.p.on_ack(.Initial, [Range { first: 0, last: 0 }], 0, .None, now, mut news)?
+    f.p.discard(.Initial, now)
+    f.p.confirmed()
+    f.r.round_trip(now - at)
+    f.start = now
+}
+
+/// Mbit/s of each from second 20 on, or 15 s after the last one came, then the queue there in ms: its mean over the packets of
+/// that time.
 priv fn share(kinds: [Congestion], delay: u64, rate: u64, queue: u64, apart: u64, seconds: u64) -> Vec<u64> fails { Violation } {
     let line = Way { delay, rate, queue }
     let flows: Vec<Flow> = []
     // Apart, so that the later ones find the line taken.
     for i in 0..kinds.len() { flows.push(Flow.new(kinds[i], delay, i * apart, 11 + i + apart)?) }
-    let (now, end, from, news) = (0u64, seconds * 1_000 * MS, 20_000 * MS, News {})
+    let (now, end, from, news) = (0u64, seconds * 1_000 * MS, std.num.max(20_000 * MS, (kinds.len() - 1) * apart + 15_000 * MS), News {})
     let (waited, packets) = (0u64, 0u64)
     while now < end {
         while line.due() <= now {
@@ -275,6 +289,11 @@ priv fn share(kinds: [Congestion], delay: u64, rate: u64, queue: u64, apart: u64
         }
         let next = line.due()
         for i in 0..flows.len() {
+            if flows[i].start == NEVER {
+                flows[i].shake_hands(mut line, i * apart, now)?
+                next = std.num.min(next, if flows[i].hello == NEVER { i * apart } else { flows[i].hello })
+                if flows[i].start == NEVER { continue }
+            }
             if flows[i].r.ack_at() <= now {
                 flows[i].back.put(Parcel { due: 0, pn: 0, load: .Nothing, ranges: [x for x in flows[i].r.ranges()], delay: flows[i].r.delay(now) }, 60, now)
                 flows[i].r.on_ack_sent(now)
@@ -316,7 +335,14 @@ priv fn share(kinds: [Congestion], delay: u64, rate: u64, queue: u64, apart: u64
         }
         now = std.num.max(now + 1, std.num.min(next, line.due()))
     }
-    let out = [f.got * 8 / (seconds - 20) / 1_000_000 for f in flows]
+    // Nothing gets past the line: what the senders have sent is what it was given.
+    let sent: u64 = 0
+    for f in flows {
+        let s = f.p.stats()
+        sent += s.delivered_bytes + s.lost_bytes + s.in_flight
+    }
+    assert sent == line.given
+    let out = [f.got * 8_000 / ((end - from) / MS) / 1_000_000 for f in flows]
     out.push(waited / std.num.max(packets, 1) / 1_000)
     move out
 }
@@ -348,13 +374,23 @@ test "a CUBIC that comes to a line with a BBR on it is not starved" {
     assert slow[1] >= 6
 }
 
+test "a CUBIC that comes late to a line with a BBR on it is not starved" {
+    // In each of these a ProbeRTT of the BBR met the CUBIC's full queue and took that for the shortest round trip. The draft's rule
+    // left the CUBIC 1.5 to 3 of 100 Mbit/s at the first four, and leaving ProbeRTT out by that wrong value 1.8 at the last.
+    for start in [8_558u64, 9_527, 38_364, 39_078, 181_530, 39_614] {
+        let one = share([.Bbr, .Cubic], 20 * MS, 12_500_000, 2_500_000, start * MS, start / 1_000 + 60)?
+        assert one[1] >= 25
+    }
+}
+
 test "a line shared by two BBRs: the later one gets its part, and the queue stays a part of the round trip" {
     let deep = shares(.Bbr, .Bbr, 2_500_000)?
     assert deep[1] >= 37 && deep[0] + deep[1] >= 95 && deep[2] <= 50
 }
 
-test "a path that becomes longer is noticed within seconds, not after ten" {
-    // From 20 to 100 ms at 100 Mbit/s, as when a VPN comes up. The draft alone carries 2 to 5 MB/s here for 14 seconds.
-    let t = Trial { delay: 10 * MS, rate: 12_500_000, queue: 250_000, window: 10_000_000, seconds: 14, from: 8, change_at: 4_000 * MS, then_delay: FAR }
+test "a path that becomes longer is noticed by the next ProbeRTT" {
+    // From 20 to 100 ms at 100 Mbit/s, as when a VPN comes up. note: until then BBR carries only a part of what the line does. A rule
+    // that looked at once took the queue of another connection for a longer path, and two BBRs kept up to 400 ms of queue.
+    let t = Trial { delay: 10 * MS, rate: 12_500_000, queue: 250_000, window: 10_000_000, seconds: 34, from: 16, change_at: 4_000 * MS, then_delay: FAR }
     assert run(t)?.late_bytes > 9_000_000
 }
