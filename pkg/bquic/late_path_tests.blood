@@ -1,0 +1,44 @@
+/// Two faults with a second path that is only just being opened.
+namespace bquic
+
+fn two_paths(links: Links) -> Wild needs { bquic.native.Native } fails { Error } {
+    let w = wild(Start { config: TransportConfig { max_paths: 8, path_idle_ms: 15_000, path_keep_alive_ms: 5_000 }, links, early: false, seed: 1 })?
+    errdefer w.part()
+    for e in 0..2u64 { for k in 0..3u64 { w.lines[e][k] = Line { delay: 20 * MS } } }
+    w.rest(1_000)?
+    w.act(.Do { step: .Open { to: 1, backup: false } })?
+    w
+}
+
+test "a server that was stopped just as a second path opens notices within seconds that the client has given up" {
+    provide { bquic.native.Native } {
+        let w = two_paths(.Pairs)?
+        defer w.part()
+        w.act(.Halt { by: 1, ms: 33_000, clock_first: false })?
+        assert w.m.ends[0].is_closed()
+        w.rest(5_200)?
+        assert w.m.ends[1].is_closed()
+    }
+}
+
+test "when all paths were silent, the one that is given up is not the only one that ever worked both ways" {
+    provide { bquic.native.Native } {
+        for stop in [false, true] {
+            // What the server sends on the second path comes from another address, and the client does not take it.
+            let w = two_paths(.First)?
+            defer w.part()
+            w.rest(2_000)?
+            if stop { w.act(.Halt { by: 0, ms: 20_000, clock_first: false })? } else {
+                for e in 0..2u64 { for k in 0..3u64 { w.lines[e][k].loses = 100 } }
+                w.rest(20_000)?
+                for e in 0..2u64 { for k in 0..3u64 { w.lines[e][k].loses = 0 } }
+            }
+            let id = w.m.ends[1].open_uni_stream()?
+            w.say(1, id, 1, true)
+            w.rest(3_000)?
+            let bad = w.read[1].lookup(id.raw()) != .Some(1)
+            if bad { let _ = dbg("the client stopped $stop: the server's word does not arrive") }
+            assert !bad
+        }
+    }
+}
