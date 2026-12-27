@@ -1,5 +1,11 @@
 # Changes
 
+## Not released yet
+
+### Faster
+
+- BBR finds back to the rate of the line after its sender was woken late, as happens on a busy machine. With a round trip of 100 ms a stream was 1.2 % faster, on three other lines level. The default is still CUBIC.
+
 ## 0.2.0, 27 December 2026
 
 Most of what noq 1.7.0 gives its applications and bquic did not. What is still missing is in [`status.md`](status.md). All that 0.1.2 mended is in it.
