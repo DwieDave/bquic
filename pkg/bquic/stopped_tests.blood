@@ -203,3 +203,93 @@ test "stopped again while the peer's answer waits: it had five seconds to come, 
         }
     }
 }
+
+/// Both know each other, and what the server says from then on is lost. After 2 s and `ms` the client is woken; what it says is lost too.
+priv fn Pair.sleep_through(mut p: Pair, quiet: u64, ms: u64) needs { bquic.native.Native } fails { Error } {
+    let lost = std.bytes.Bytes.new()
+    p.now += quiet * MS
+    p.ends[0].handle_expiry(p.now)?
+    while p.ends[0].write_packet(mut lost, p.now)? > 0 {}
+    p.now += ms * MS
+}
+
+test "a connection that is over is not revived by what we say ourselves" {
+    provide { bquic.native.Native } {
+        for paths in [0u64, 8] {
+            for moved in [false, true] {
+                let p = calm(paths)?
+                defer p.part()
+                let (id, out, waits) = (p.ends[0].open_bidi_stream()?, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+                p.ends[1].owe(.Ping)
+                assert p.ends[1].write_packet(mut waits, p.now)? > 0
+                p.now = (p.ends[0].next_expiry_ns() ?? p.now) + 40_000 * MS
+                if moved { p.ends[0].network_changed([], p.now)? }
+                let _ = p.ends[0].stream_write(id, b"k", false)?
+                assert p.ends[0].write_packet(mut out, p.now)? == 0
+                p.ends[0].read_packet(waits.view_of(), end_at(0), end_at(1), p.now)?
+                assert p.ends[0].write_packet(mut out, p.now)? == 0
+                assert (try p.ends[0].handle_expiry(p.now)).is_err() && p.ends[0].is_closed()
+            }
+        }
+    }
+}
+
+test "stopped twice in one silence, a peer that is gone is known within five seconds" {
+    provide { bquic.native.Native } {
+        for paths in [0u64, 8] {
+            for (first, second) in [(20_000u64, 15_000u64), (25_000, 25_000), (28_000, 5_000)] {
+                let p = calm(paths)?
+                defer p.part()
+                p.sleep_through(2_000, first)?
+                p.sleep_through(100, second)?
+                if (try p.ends[0].handle_expiry(p.now)).is_err() { continue }
+                assert (p.dawdle(0, 60_000, true)? ?? 99_999) <= 5_100
+            }
+        }
+    }
+}
+
+test "a new path is no answer: the five seconds go on, and once there was one they are over for good" {
+    provide { bquic.native.Native } {
+        for gone in [true, false] {
+            let p = calm(8)?
+            defer p.part()
+            let (until, lost) = (p.now + 32_000 * MS, std.bytes.Bytes.new())
+            p.ends[0].handle_expiry(p.now)?
+            while (p.ends[1].next_expiry_ns() ?? until) < until {
+                p.now = std.num.max(p.now + 1, p.ends[1].next_expiry_ns() ?? until)
+                p.ends[1].handle_expiry(p.now)?
+                while p.ends[1].write_packet(mut lost, p.now)? > 0 {}
+            }
+            p.now = until - 28_000 * MS
+            p.ends[0].handle_expiry(p.now)?
+            p.now = until
+            p.ends[0].network_changed([0], p.now)?
+            assert p.ends[0].doubt_until != NEVER && p.ends[0].ways.len() > 1
+            if gone {
+                assert (p.dawdle(0, 60_000, true)? ?? 99_999) <= 5_100
+            } else {
+                assert p.dawdle(0, 4_000, false)? == .None
+                assert p.ends[0].doubt_until == NEVER
+                assert p.dawdle(0, 60_000, false)? == .None
+            }
+        }
+    }
+}
+
+/// So that nobody can keep half a handshake at a server longer because that is busy.
+test "a server that is always late gives a caller no longer for the handshake" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { handshake_timeout_ms: 10_000 }, Line { loses: 100, ..Line {} }, 1, "echo", "echo")?
+        defer p.part()
+        let (start, out) = (p.now, std.bytes.Bytes.new())
+        loop {
+            out.clear()
+            while p.ends[0].write_packet(mut out, p.now)? > 0 {}
+            p.now = (p.ends[0].next_expiry_ns() ?? p.now) + 1_500 * MS
+            if (try p.ends[0].handle_expiry(p.now)).is_err() { break }
+            assert p.now < start + 60_000 * MS
+        }
+        assert p.now <= start + 11_500 * MS
+    }
+}

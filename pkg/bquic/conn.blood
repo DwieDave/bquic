@@ -707,8 +707,9 @@ fn Connection.forget_level(mut c: Connection, l: u64, now: u64) needs { bquic.na
 
 /// Whoever is called so much later than it asked for was stopped: by the system, or with a virtual machine. A busy one is not that late.
 priv const STOPPED: u64 = 1_000 * MS
-/// How long a peer has for an answer that may have given us up meanwhile: we ask at least every two seconds.
 priv const DOUBT: u64 = 5_000 * MS
+/// How long a peer has for an answer that may have given us up meanwhile: we ask at least every two seconds.
+priv fn Connection.patience(c: Connection) -> u64 { std.num.max(DOUBT, c.three_pto()) }
 
 /// What the caller's time is on the connection's own clock, which stands still while the program is stopped. The path did not become slower
 /// by that, and nobody was silent. Not if it took as long as a silence may, all in all: then the peer has given us up, and whoever always
@@ -723,10 +724,10 @@ fn Connection.tell_time(mut c: Connection, now_ns: u64) -> u64 {
                 c.stopped += gap
                 c.unheard += gap
                 now -= gap
-                c.doubt_until = if std.u64.saturating_sub(now, c.heard_at) + c.unheard >= c.idle_after() { now + DOUBT } else { NEVER }
-            } else if c.doubt_until != NEVER {
-                // The answer may be here already, and is read next.
-                c.doubt_until = now + DOUBT
+                if c.doubt_until == NEVER && std.u64.saturating_sub(now, c.heard_at) + c.unheard >= c.idle_after() { c.doubt_until = now + c.patience() }
+            } else {
+                // Anew, for time went by: an answer to what we asked between two stops may be here already, and is read next.
+                c.doubt_until = now + c.patience()
             }
             // Also when the time counts as silence: a round trip it is not.
             for w in 0..c.ways.len() {
@@ -788,11 +789,13 @@ priv fn Connection.idle_after(c: Connection) -> u64 { std.num.max(shortest([c.co
 fn Connection.idle_at(c: Connection) -> u64 {
     let from = if c.asked_at == NEVER { c.heard_at } else { std.num.max(c.heard_at, c.asked_at) }
     let at = std.u64.saturating_add(from, c.idle_after())
-    if c.doubt_until == NEVER || c.ways.any({ w => w.stage == .Open && w.net.has_answer() }) { at } else { std.num.min(at, c.doubt_until) }
+    std.num.min(at, c.doubt_until)
 }
 
 priv fn Connection.handshake_until(c: Connection) -> u64 {
-    if c.tls_done || c.config.handshake_timeout_ms == 0 { NEVER } else { std.u64.saturating_add(c.began, std.u64.saturating_mul(c.config.handshake_timeout_ms, MS)) }
+    if c.tls_done || c.config.handshake_timeout_ms == 0 { return NEVER }
+    // The time of a stop counts here: nobody keeps half a handshake longer with us because we are busy.
+    std.u64.saturating_sub(std.u64.saturating_add(c.began, std.u64.saturating_mul(c.config.handshake_timeout_ms, MS)), c.stopped)
 }
 
 priv fn Connection.keep_alive_at(c: Connection) -> u64 {

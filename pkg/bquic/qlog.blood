@@ -12,7 +12,7 @@ namespace bquic
 pub struct Qlog {
     pub title: str = "",
     pub description: str = "",
-    /// From when the times in it count, on the clock of `now_ns`. None: from the beginning of the connection.
+    /// From when the times in it count, on the clock of `now_ns`, less the time the program was stopped. None: from the beginning of the connection.
     pub start_ns: Option<u64> = .None,
 }
 

@@ -13,7 +13,8 @@ pub fn Connection.write_packet(mut c: Connection, mut out: std.bytes.Bytes, now_
         c.bye_owed = false
         return c.write_bye(mut out, now)
     }
-    if c.life != .Open { return 0 }
+    // Whoever is over says nothing more: a question now would be answered by nobody, or look like new life.
+    if c.life != .Open || now >= c.idle_at() { return 0 }
     if !c.nat.found.is_empty() { c.open_found(now) }
     let aside = c.write_aside(mut out, now)
     if aside > 0 { return aside }
