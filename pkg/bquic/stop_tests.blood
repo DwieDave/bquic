@@ -1,0 +1,112 @@
+/// What follows when a process stood still while time went on: a phone that freezes an app, a virtual machine that was stopped. The other end
+/// was awake all along.
+namespace bquic
+
+/// Two connections that have talked, with 20 kB under way in both directions, 20 ms each way. The client then stands still for `ms`, with
+/// `both` the server too, and with it what waits in its socket.
+priv fn stopped(move config: TransportConfig, second: bool, busy: bool, both: bool, ms: u64) -> Wild needs { bquic.native.Native } fails { Error } {
+    let w = wild(Start { config, links: .Pairs, early: false, seed: 1 })?
+    errdefer w.part()
+    for e in 0..2u64 { for k in 0..3u64 { w.lines[e][k] = Line { delay: 20 * MS } } }
+    if second { w.act(.Do { step: .Open { to: 1, backup: true } })? }
+    for round in 0..3u64 {
+        if round == 2 && !busy { break }
+        for e in 0..2u64 { let _ = w.starts(e, 20_000)? }
+        w.rest(if round == 2 { 30 } else { 1_000 })?
+    }
+    if both {
+        w.m.now += ms * MS
+    } else {
+        w.wakes[0] = std.u64.MAX
+        w.rest(ms)?
+        w.wakes[0] = w.m.now
+    }
+    w
+}
+
+/// End `by` writes `len` bytes on a stream of their own.
+fn Wild.starts(mut w: Wild, by: u64, len: u64) -> bquic.wire.StreamId fails { Error } {
+    let id = w.m.ends[by].open_uni_stream()?
+    w.say(by, id, len, true)
+    id
+}
+
+/// How long until the other end has read all of it, in ms, and `most` if that is not enough.
+fn Wild.until_read(mut w: Wild, by: u64, id: bquic.wire.StreamId, most: u64) -> u64 needs { bquic.native.Native } fails { Error } {
+    for ms in 0..most {
+        if w.read[by].lookup(id.raw()) == w.wrote[by].lookup(id.raw()) && !w.rest[by].contains(id.raw()) { return ms }
+        w.rest(1)?
+    }
+    most
+}
+
+/// The timeouts of an application between a phone and a computer.
+fn for_a_phone() -> TransportConfig {
+    TransportConfig { max_idle_timeout_ms: 30_000, keep_alive_ms: 12_000, max_paths: 8, path_keep_alive_ms: 5_000, path_idle_ms: 15_000 }
+}
+
+test "after an end stood still, 1 mb goes as fast as ever, and nobody waits longer for an answer than before" {
+    provide { bquic.native.Native } {
+        for (both, ms) in [(false, 0u64), (false, 5_000), (false, 12_000), (false, 20_000), (false, 28_000), (true, 3_600_000)] {
+            for by in 0..2u64 {
+                let w = stopped(TransportConfig { max_idle_timeout_ms: if both { 0 } else { 30_000 } }, false, true, both, ms)?
+                defer w.part()
+                let id = w.starts(by, 1_000_000)?
+                let took = w.until_read(by, id, 5_000)?
+                w.rest(1_000)?
+                let ptos = [w.m.ends[0].ways[0].net.pto() / MS, w.m.ends[1].ways[0].net.pto() / MS]
+                let bad = took >= 1_000 || ptos[by] >= 500
+                if bad { let _ = dbg("stood still $ms ms, both $both: 1 MB of end $by takes $took ms, then its timeout is ${ptos[by]} ms") }
+                assert !bad
+            }
+        }
+    }
+}
+
+test "after an end stood still, a key press that gets lost goes again within a second" {
+    provide { bquic.native.Native } {
+        for ms in [0u64, 5_000, 12_000, 20_000, 28_000] {
+            let w = stopped(for_a_phone(), false, true, false, ms)?
+            defer w.part()
+            w.turn(0)?
+            w.lines[1][0].loses = 100
+            let id = w.starts(0, 1)?
+            w.rest(1)?
+            w.lines[1][0].loses = 0
+            let took = w.until_read(0, id, 12_000)?
+            let bad = took >= 1_000
+            if bad { let _ = dbg("stood still $ms ms: the key arrives after $took ms") }
+            assert !bad
+        }
+    }
+}
+
+test "whoever stood still for longer than the idle timeout ends the connection at once, whatever waited in the socket" {
+    provide { bquic.native.Native } {
+        for ms in [40_000u64, 120_000, 600_000] { for busy in [false, true] { for second in [false, true] { for clock_first in [false, true] {
+            let w = stopped(for_a_phone(), second, busy, false, ms)?
+            defer w.part()
+            assert w.m.ends[1].is_closed()
+            if clock_first { let _ = try w.m.ends[0].handle_expiry(w.m.now) }
+            w.rest(99)?
+            let bad = !w.m.ends[0].is_closed()
+            if bad { let _ = dbg("stood still $ms ms, second path $second, busy $busy, clock first $clock_first: still takes the connection for open") }
+            assert !bad
+        } } } }
+    }
+}
+
+test "whoever stood still for less keeps the connection, also when it looks at its clock before its socket" {
+    provide { bquic.native.Native } {
+        for ms in [5_000u64, 12_000, 20_000, 28_000] { for busy in [false, true] { for second in [false, true] { for clock_first in [false, true] {
+            let w = stopped(for_a_phone(), second, busy, false, ms)?
+            defer w.part()
+            assert !w.m.ends[1].is_closed()
+            if clock_first { let _ = try w.m.ends[0].handle_expiry(w.m.now) }
+            let took = if (try w.starts(0, 1)) is .Ok(id) { w.until_read(0, id, 1_000)? } else { 1_000 }
+            let bad = took >= 1_000 || w.m.ends[0].is_closed() || w.m.ends[1].is_closed()
+            if bad { let _ = dbg("stood still $ms ms, second path $second, busy $busy, clock first $clock_first: a key press does not arrive") }
+            assert !bad
+        } } } }
+    }
+}
