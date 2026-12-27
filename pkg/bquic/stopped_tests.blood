@@ -147,3 +147,59 @@ test "when the silence was longer than the peer waits, though the stop was not, 
         }
     }
 }
+
+test "stopped twice, for as long as a silence may last together: what waited since between the stops is no round trip either" {
+    provide { bquic.native.Native } {
+        for read_first in [false, true] {
+            for (first, second) in [(5u64, 5u64), (10, 25), (20, 15), (28, 28)] {
+                let p = calm(0)?
+                defer p.part()
+                let (out, waits, before) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), p.ends[0].stats().smoothed_rtt_ns)
+                p.now = (p.ends[0].next_expiry_ns() ?? p.now) + first * 1_000 * MS
+                p.ends[0].handle_expiry(p.now)?
+                // Awake for a moment: it asks, and is stopped before it reads the answer.
+                assert p.ends[0].write_packet(mut out, p.now)? > 0
+                p.ends[1].handle_expiry(p.now)?
+                p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)?
+                p.now += 30 * MS
+                p.ends[1].handle_expiry(p.now)?
+                assert p.ends[1].write_packet(mut waits, p.now)? > 0
+                p.now += second * 1_000 * MS
+                if !read_first && (try p.ends[0].handle_expiry(p.now)).is_err() { continue }
+                p.ends[0].read_packet(waits.view_of(), end_at(0), end_at(1), p.now)?
+                assert p.ends[0].stats().smoothed_rtt_ns <= 2 * before
+            }
+        }
+    }
+}
+
+test "stopped again while the peer's answer waits: it had five seconds to come, not to be read" {
+    provide { bquic.native.Native } {
+        for read_first in [false, true] {
+            let p = calm(0)?
+            defer p.part()
+            let (out, waits, lost) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            p.now += 4_000 * MS
+            p.ends[0].handle_expiry(p.now)?
+            let until = p.now + 28_000 * MS
+            while (p.ends[1].next_expiry_ns() ?? until) < until {
+                p.now = std.num.max(p.now + 1, p.ends[1].next_expiry_ns() ?? until)
+                p.ends[1].handle_expiry(p.now)?
+                while p.ends[1].write_packet(mut lost, p.now)? > 0 {}
+            }
+            p.now = until
+            p.ends[0].handle_expiry(p.now)?
+            assert p.ends[0].doubt_until != NEVER
+            assert p.ends[0].write_packet(mut out, p.now)? > 0
+            p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)?
+            p.now += 30 * MS
+            p.ends[1].handle_expiry(p.now)?
+            assert p.ends[1].write_packet(mut waits, p.now)? > 0
+            p.now += 15_000 * MS
+            if !read_first { p.ends[0].handle_expiry(p.now)? }
+            p.ends[0].read_packet(waits.view_of(), end_at(0), end_at(1), p.now)?
+            p.ends[0].handle_expiry(p.now)?
+            assert p.dawdle(0, 60_000, false)? == .None
+        }
+    }
+}

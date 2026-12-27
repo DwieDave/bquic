@@ -718,11 +718,17 @@ fn Connection.tell_time(mut c: Connection, now_ns: u64) -> u64 {
     if now > std.u64.saturating_add(c.clock, STOPPED) && c.life == .Open && c.next_due() is .Some(due) {
         // It wakes a moment after all that was sent before.
         let gap = std.u64.saturating_sub(now, std.num.max(due, c.clock) + 1)
-        if gap > STOPPED && c.unheard + gap < c.idle_after() {
-            c.stopped += gap
-            c.unheard += gap
-            now -= gap
-            c.doubt_until = if std.u64.saturating_sub(now, c.heard_at) + c.unheard >= c.idle_after() { now + DOUBT } else { NEVER }
+        if gap > STOPPED {
+            if c.unheard + gap < c.idle_after() {
+                c.stopped += gap
+                c.unheard += gap
+                now -= gap
+                c.doubt_until = if std.u64.saturating_sub(now, c.heard_at) + c.unheard >= c.idle_after() { now + DOUBT } else { NEVER }
+            } else if c.doubt_until != NEVER {
+                // The answer may be here already, and is read next.
+                c.doubt_until = now + DOUBT
+            }
+            // Also when the time counts as silence: a round trip it is not.
             for w in 0..c.ways.len() {
                 if c.ways[w].stage != .Open { continue }
                 c.ways[w].net.stood_still(now)
