@@ -42,10 +42,10 @@ priv fn Way.put(mut w: Way, move p: Parcel, bytes: u64, now: u64) {
 priv fn Way.due(w: Way) -> u64 { if w.came < w.on.len() { w.on[w.came].due } else { NEVER } }
 
 /// What is measured, and how. `from`: the second from which `late_bytes` counts. At `change_at` the way becomes `then_delay`,
-/// and loses `then_lose` of 1,000.
+/// carries `then_rate` unless that is 0, and loses `then_lose` of 1,000.
 /// `late`: both ends wake late, half of the time by less than twice so much, one time in a hundred by a hundred times and more, as
 /// on a busy machine. `luck`: which such times.
-priv struct Trial { congestion: Congestion = .Bbr, delay: u64 = FAR, rate: u64 = 0, queue: u64 = NEVER, lose: u64 = 0, window: u64 = 1_250_000, seconds: u64 = 12, press: u64 = 5_000_000, from: u64 = 2, change_at: u64 = NEVER, then_delay: u64 = 0, then_lose: u64 = 0, waver: u64 = 0, late: u64 = 0, luck: u64 = 1 }
+priv struct Trial { congestion: Congestion = .Bbr, delay: u64 = FAR, rate: u64 = 0, queue: u64 = NEVER, lose: u64 = 0, window: u64 = 1_250_000, seconds: u64 = 12, press: u64 = 5_000_000, from: u64 = 2, change_at: u64 = NEVER, then_delay: u64 = 0, then_rate: u64 = 0, then_lose: u64 = 0, waver: u64 = 0, late: u64 = 0, luck: u64 = 1 }
 
 @derive(Show)
 priv struct Outcome { keys: u64, slowest_us: u64, median_us: u64, bytes: u64, late_bytes: u64, first_second: u64, dropped: u64, queued_us: u64, lost: u64, empty_us: u64 }
@@ -102,6 +102,7 @@ priv fn run(t: Trial) -> Outcome fails { Violation } {
         if t.change_at != NEVER && now >= start + t.change_at {
             up.delay = t.then_delay
             up.lose = t.then_lose
+            if t.then_rate > 0 { up.rate = t.then_rate }
             down.delay = t.then_delay
         }
         if there_at == NEVER && std.num.min(up.due(), r.ack_at()) <= now { there_at = now + lateness(mut dice, t.late) }
@@ -269,6 +270,29 @@ test "on a busy machine, where both ends wake late, the line does not stand empt
         assert o.lost == 0 && o.median_us < 75_000
     }
     assert bytes > 1_900_000 && empty < 2_500_000
+}
+
+test "100 ms and a sender that is woken late: no start of BBR stays slow" {
+    // At exactly the rate it had measured, the 38th of these carried 2.5 MB/s, a quarter of what the others did.
+    let (least, sum) = (NEVER, 0u64)
+    for luck in 1..61u64 {
+        let o = run(Trial { late: MS / 5, luck })?
+        least = std.num.min(least, o.late_bytes)
+        sum += o.late_bytes / 60
+    }
+    assert least > 5_000_000 && sum > 9_000_000
+}
+
+test "a sender that is woken late does not make BBR lose more where the queue is short" {
+    // 100 Mbit/s with 43 packets of queue. When it also caught up after a loss, 564 instead of 496 packets were lost in 12 s.
+    let lost = 0u64
+    for luck in 1..61u64 { lost += run(Trial { delay: 20 * MS, rate: 12_500_000, queue: 62_500, late: MS / 20, luck })?.lost }
+    assert lost / 60 < 530
+}
+
+test "a line that becomes half as fast: BBR's queue is short again" {
+    let o = run(Trial { delay: 20 * MS, rate: 12_500_000, queue: 2_500_000, window: 10_000_000, change_at: 4_000 * MS, then_delay: 20 * MS, then_rate: 6_250_000, seconds: 24, from: 5 })?
+    assert o.median_us < 45_000 && o.slowest_us < 200_000 && o.late_bytes > 5_900_000 && o.lost == 0
 }
 
 test "20 Mbit/s and 40 ms: CUBIC fills the queue and the line" {
