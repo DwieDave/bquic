@@ -161,8 +161,12 @@ enum Life {
 pub linear struct Connection {
     role: bquic.wire.Role,
     config: TransportConfig,
-    /// The latest time the caller named.
+    /// The latest time the caller named, without `stopped`: how long the program did not run, all in all.
     clock: u64,
+    stopped: u64,
+    /// As much of that as fell to the present silence of the peer, and when it is over unless the peer answers what we ask now.
+    unheard: u64,
+    doubt_until: u64,
     began: u64,
     life: Life,
     /// When `Closing` and `Draining` are over.
@@ -390,7 +394,7 @@ priv fn begin(
         notes.push([])
     }
     Connection {
-        role, config: config.clone(), clock: now, began: now, life: .Open, until: NEVER, bye: .None, bye_owed: false, knocks: 0, ended: .None
+        role, config: config.clone(), clock: now, stopped: 0, unheard: 0, doubt_until: NEVER, began: now, life: .Open, until: NEVER, bye: .None, bye_owed: false, knocks: 0, ended: .None
         tls: move tls, tls_done: false, confirmed: false, alpn: move alpn
         initial: Guard { read: .Some(bquic.wire.Keys.initial(first_dcid, !client)), write: .Some(bquic.wire.Keys.initial(first_dcid, client)) }
         handshake: Guard.new(), app: Guard.new(), zero: Guard.new(), zero_until: NEVER, tickets: std.VecDeque.new(), tokens: [], tokens_told: 0, given: [], recalled: .None, taken: .None, after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
@@ -701,6 +705,36 @@ fn Connection.forget_level(mut c: Connection, l: u64, now: u64) needs { bquic.na
     c.crypto[l] = Crypto { out: Sending.new(NEVER), into: Receiving.new(c.config.handshake_buffer, c.config.handshake_buffer, now) }
 }
 
+/// Whoever is called so much later than it asked for was stopped: by the system, or with a virtual machine. A busy one is not that late.
+priv const STOPPED: u64 = 1_000 * MS
+/// How long a peer has for an answer that may have given us up meanwhile: we ask at least every two seconds.
+priv const DOUBT: u64 = 5_000 * MS
+
+/// What the caller's time is on the connection's own clock, which stands still while the program is stopped. The path did not become slower
+/// by that, and nobody was silent. Not if it took as long as a silence may, all in all: then the peer has given us up, and whoever always
+/// comes late would never learn that.
+fn Connection.tell_time(mut c: Connection, now_ns: u64) -> u64 {
+    let now = std.num.max(c.clock, std.u64.saturating_sub(now_ns, c.stopped))
+    if now > std.u64.saturating_add(c.clock, STOPPED) && c.life == .Open && c.next_due() is .Some(due) {
+        // It wakes a moment after all that was sent before.
+        let gap = std.u64.saturating_sub(now, std.num.max(due, c.clock) + 1)
+        if gap > STOPPED && c.unheard + gap < c.idle_after() {
+            c.stopped += gap
+            c.unheard += gap
+            now -= gap
+            c.doubt_until = if std.u64.saturating_sub(now, c.heard_at) + c.unheard >= c.idle_after() { now + DOUBT } else { NEVER }
+            for w in 0..c.ways.len() {
+                if c.ways[w].stage != .Open { continue }
+                c.ways[w].net.stood_still(now)
+                // The peer may have given it up meanwhile.
+                if c.confirmed { c.ways[w].ping = true }
+            }
+        }
+    }
+    c.clock = now
+    now
+}
+
 fn Connection.owe(mut c: Connection, item: Item) { if !c.owed.contains(item) { c.owed.push(item) } }
 
 // The end.
@@ -718,7 +752,7 @@ fn Connection.fault(mut c: Connection, v: Violation, frame: u64, now: u64) {
 /// Ends the connection and appends the packet that says so to `out`. Gives its length, 0 when there is none to send.
 pub fn Connection.close(mut c: Connection, app_error_code: u64, reason: str, mut out: std.bytes.Bytes, now_ns: u64) -> u64 needs { bquic.native.Native } fails { Error } {
     if app_error_code > bquic.wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
-    c.clock = std.num.max(c.clock, now_ns)
+    let _ = c.tell_time(now_ns)
     if c.life == .Open {
         c.life = .Closing
         c.until = c.clock + c.three_pto()
@@ -745,9 +779,10 @@ fn Connection.silence(c: Connection) -> u64 { shortest([c.config.max_idle_timeou
 /// How long nothing may come before the connection is over; never when neither side set a limit.
 priv fn Connection.idle_after(c: Connection) -> u64 { std.num.max(shortest([c.config.max_idle_timeout_ms, c.peer.max_idle_timeout]), c.three_pto()) }
 
-priv fn Connection.idle_at(c: Connection) -> u64 {
+fn Connection.idle_at(c: Connection) -> u64 {
     let from = if c.asked_at == NEVER { c.heard_at } else { std.num.max(c.heard_at, c.asked_at) }
-    std.u64.saturating_add(from, c.idle_after())
+    let at = std.u64.saturating_add(from, c.idle_after())
+    if c.doubt_until == NEVER || c.ways.any({ w => w.stage == .Open && w.net.has_answer() }) { at } else { std.num.min(at, c.doubt_until) }
 }
 
 priv fn Connection.handshake_until(c: Connection) -> u64 {
@@ -760,7 +795,10 @@ priv fn Connection.keep_alive_at(c: Connection) -> u64 {
 }
 
 /// When `handle_expiry` wants to be called.
-pub fn Connection.next_expiry_ns(c: Connection) -> Option<u64> {
+pub fn Connection.next_expiry_ns(c: Connection) -> Option<u64> { if c.next_due() is .Some(at) { .Some(std.u64.saturating_add(at, c.stopped)) } else { .None } }
+
+/// The same on the connection's own clock.
+priv fn Connection.next_due(c: Connection) -> Option<u64> {
     if c.life == .Closed { return .None }
     if c.life != .Open { return .Some(c.until) }
     let at = std.num.min(std.num.min(c.idle_at(), c.handshake_until()), std.num.min(c.keep_alive_at(), std.num.min(c.before_until, c.zero_until)))
@@ -774,8 +812,7 @@ pub fn Connection.next_expiry_ns(c: Connection) -> Option<u64> {
 /// Does what is due. Packets may have to be written after it. Fails with `Timeout` when the connection is over for lack
 /// of an answer, or of a path.
 pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { bquic.native.Native } fails { Error } {
-    let now = std.num.max(c.clock, now_ns)
-    c.clock = now
+    let now = c.tell_time(now_ns)
     if c.life == .Closed { return }
     if c.life != .Open {
         if now >= c.until { c.life = .Closed }

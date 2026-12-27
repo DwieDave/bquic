@@ -636,7 +636,7 @@ pub fn Connection.open_path(mut c: Connection, local: std.sys.SocketAddr, remote
     c.usable()?
     if !c.multi || c.role is .Server { fail .InvalidState { detail: "only the client opens paths, once multipath is agreed on" } }
     if !c.confirmed { fail .WouldBlock }
-    c.clock = std.num.max(c.clock, now_ns)
+    let _ = c.tell_time(now_ns)
     for w in 0..c.ways.len() {
         if c.ways[w].stage != .Spare || c.ways[w].id > c.paths_theirs || c.ways[w].theirs.is_empty() { continue }
         c.open_way(w, local, remote, c.clock)
@@ -663,7 +663,7 @@ pub fn Connection.close_path(mut c: Connection, id: u32, code: u64, now_ns: u64)
     if code > bquic.wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
     let .Some(w) = c.at_path(id) else { fail .InvalidArgument { detail: "no such path" } }
     if c.ways[w].stage != .Open || !c.has_other(w) { fail .InvalidState { detail: "not a path that can be closed" } }
-    c.clock = std.num.max(c.clock, now_ns)
+    let _ = c.tell_time(now_ns)
     c.leave(w, code, c.clock)
 }
 
@@ -676,7 +676,7 @@ pub fn Connection.close_path(mut c: Connection, id: u32, code: u64, now_ns: u64)
 /// until the next packet comes in on that path.
 pub fn Connection.network_changed(mut c: Connection, lost: [u32], now_ns: u64) needs { bquic.native.Native } fails { Error } {
     c.usable()?
-    c.clock = std.num.max(c.clock, now_ns)
+    let _ = c.tell_time(now_ns)
     let (open, over): (u64, Vec<u32>) = (0, [])
     for w in 0..c.ways.len() {
         if c.ways[w].stage != .Open { continue }
@@ -716,7 +716,7 @@ pub fn Connection.set_max_paths(mut c: Connection, n: u64, now_ns: u64) needs { 
     c.usable()?
     if !c.multi { fail .InvalidState { detail: "the peer has no multipath" } }
     if n < c.config.max_paths || n > 256 { fail .InvalidArgument { detail: "not fewer than before, and at most 256" } }
-    c.clock = std.num.max(c.clock, now_ns)
+    let _ = c.tell_time(now_ns)
     if n == c.config.max_paths { return }
     for _ in c.config.max_paths..n {
         c.paths_ours += 1
@@ -759,7 +759,7 @@ pub fn Connection.migrate(mut c: Connection, local: std.sys.SocketAddr, remote: 
     if c.role is .Server || !c.confirmed || !free { fail .InvalidState { detail: "no moving now, or not with this server" } }
     let .Some(w) = c.main() else { fail .InvalidState { detail: "no path is left" } }
     if c.ways[w].theirs.len() < 2 { fail .WouldBlock }
-    c.clock = std.num.max(c.clock, now_ns)
+    let _ = c.tell_time(now_ns)
     c.probes = [Probe { path: c.ways[w].id, local, remote, asked: [], at: c.clock, tries: 0, room: NEVER }]
 }
 

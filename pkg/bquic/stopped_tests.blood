@@ -1,0 +1,149 @@
+/// A program that is stopped while its clock goes on, as a virtual machine or an app in the background is.
+namespace bquic
+
+/// Two ends that know each other, with the timeouts that a program for people has.
+priv fn calm(paths: u64) -> Pair needs { bquic.native.Native } fails { Error } {
+    at_rest(TransportConfig { max_paths: paths, keep_alive_ms: 12_000, path_keep_alive_ms: if paths > 0 { 5_000 } else { 0 }, path_idle_ms: if paths > 0 { 15_000 } else { 0 } })?
+}
+
+/// Client `0` is called `late` after each time that it named itself, for `ms`. The peer is there, or gone.
+priv fn Pair.dawdle(mut p: Pair, late: u64, ms: u64, gone: bool) -> Option<u64> needs { bquic.native.Native } fails { Error } {
+    let (start, out) = (p.now, std.bytes.Bytes.new())
+    while p.now < start + ms * MS {
+        for i in 0..2u64 {
+            if gone && i == 1 { continue }
+            loop {
+                out.clear()
+                if p.ends[i].write_packet(mut out, p.now)? == 0 { break }
+                if !gone { p.ends[1 - i].read_packet(out.view_of(), end_at(1 - i), end_at(i), p.now)? }
+            }
+        }
+        let at = std.u64.saturating_add(p.ends[0].next_expiry_ns() ?? std.u64.MAX, late)
+        if !gone { at = std.num.min(at, p.ends[1].next_expiry_ns() ?? std.u64.MAX) }
+        p.now = std.num.max(p.now + 1, std.num.min(at, start + ms * MS))
+        if !gone { p.ends[1].handle_expiry(p.now)? }
+        if at <= p.now && (try p.ends[0].handle_expiry(p.now)).is_err() { return .Some((p.now - start) / MS) }
+    }
+    .None
+}
+
+test "a quiet connection and a caller that is up to a second late were not stopped, and no timeout becomes longer" {
+    provide { bquic.native.Native } {
+        for paths in [0u64, 8] {
+            for late in [0u64, 300, 990] {
+                let p = calm(paths)?
+                defer p.part()
+                assert p.dawdle(late * MS, 120_000, false)? == .None && p.ends[0].stopped == 0
+                let over = p.dawdle(late * MS, 120_000, true)?
+                // From when it was asked, after 12 s of silence or 5.
+                assert p.ends[0].stopped == 0 && (over ?? 99_999) <= 43_000
+            }
+        }
+    }
+}
+
+test "whoever always comes late still learns that the peer is gone" {
+    provide { bquic.native.Native } {
+        for late in [1_100u64, 2_000, 10_000, 29_000] {
+            let p = calm(0)?
+            defer p.part()
+            assert (p.dawdle(late * MS, 300_000, true)? ?? 999_999) <= 12_000 + 2 * 30_000 + late
+        }
+    }
+}
+
+/// Whatever comes and however often: only the program's own time says that it was stopped.
+test "a peer cannot make us believe that we were stopped" {
+    provide { bquic.native.Native } {
+        let p = calm(8)?
+        defer p.part()
+        let out = std.bytes.Bytes.new()
+        for n in 0..2_000u64 {
+            out.clear()
+            p.ends[1].owe(.Ping)
+            if p.ends[1].write_packet(mut out, p.now)? > 0 {
+                p.ends[0].read_packet(out.view_of(), end_at(0), end_at(1), p.now)?
+                p.ends[0].read_packet(out.view_of()[0..out.len() - n % 20], end_at(0), end_at(1 + n % 7), p.now)?
+            }
+            // It is called when it asked for that, and at most 900 ms after.
+            p.now = std.num.max(p.now, p.ends[0].next_expiry_ns() ?? p.now) + n % 10 * 100 * MS
+            p.ends[0].handle_expiry(p.now)?
+            out.clear()
+            while p.ends[0].write_packet(mut out, p.now)? > 0 {
+                p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)?
+                out.clear()
+            }
+            assert p.ends[0].stopped == 0
+        }
+    }
+}
+
+test "stopped for as long as a silence may last, a connection is over at once, whether what waited is read first or not" {
+    provide { bquic.native.Native } {
+        for read_first in [false, true] {
+            for ms in [30_001u64, 40_000, 600_000] {
+                let p = calm(8)?
+                defer p.part()
+                p.ends[1].owe(.Ping)
+                let waits = std.bytes.Bytes.new()
+                assert p.ends[1].write_packet(mut waits, p.now)? > 0
+                p.now = (p.ends[0].next_expiry_ns() ?? p.now) + ms * MS
+                if read_first { p.ends[0].read_packet(waits.view_of(), end_at(0), end_at(1), p.now)? }
+                assert (try p.ends[0].handle_expiry(p.now)).is_err() && p.ends[0].is_closed()
+            }
+        }
+    }
+}
+
+test "stopped for less, a connection lives and its round trip is what it was" {
+    provide { bquic.native.Native } {
+        for read_first in [false, true] {
+            for ms in [5_000u64, 20_000, 28_000] {
+                for gone in [false, true] {
+                    let p = calm(0)?
+                    defer p.part()
+                    let (out, before) = (std.bytes.Bytes.new(), p.ends[0].stats().smoothed_rtt_ns)
+                    p.ends[0].owe(.Ping)
+                    assert p.ends[0].write_packet(mut out, p.now)? > 0
+                    p.ends[1].read_packet(out.view_of(), end_at(1), end_at(0), p.now)?
+                    p.now = p.ends[1].next_expiry_ns() ?? p.now
+                    p.ends[1].handle_expiry(p.now)?
+                    let waits = std.bytes.Bytes.new()
+                    assert p.ends[1].write_packet(mut waits, p.now)? > 0
+                    p.now += ms * MS
+                    if read_first { p.ends[0].read_packet(waits.view_of(), end_at(0), end_at(1), p.now)? }
+                    p.ends[0].handle_expiry(p.now)?
+                    if !read_first { p.ends[0].read_packet(waits.view_of(), end_at(0), end_at(1), p.now)? }
+                    assert p.ends[0].stopped > (ms - 1_000) * MS && p.ends[0].stats().smoothed_rtt_ns <= 2 * before
+                    let over = p.dawdle(0, 60_000, gone)?
+                    if gone { assert (over ?? 99_999) <= 30_100 } else { assert over == .None }
+                }
+            }
+        }
+    }
+}
+
+test "when the silence was longer than the peer waits, though the stop was not, a peer that is gone is known within five seconds" {
+    provide { bquic.native.Native } {
+        for paths in [0u64, 8] {
+            for gone in [false, true] {
+                let p = calm(paths)?
+                defer p.part()
+                p.now += 4_000 * MS
+                for i in 0..2u64 { p.ends[i].handle_expiry(p.now)? }
+                // The peer goes on, and what it says is lost.
+                let (until, lost) = (p.now + 28_000 * MS, std.bytes.Bytes.new())
+                while (p.ends[1].next_expiry_ns() ?? until) < until {
+                    p.now = std.num.max(p.now + 1, p.ends[1].next_expiry_ns() ?? until)
+                    p.ends[1].handle_expiry(p.now)?
+                    while p.ends[1].write_packet(mut lost, p.now)? > 0 {}
+                }
+                p.now = until
+                p.ends[0].handle_expiry(p.now)?
+                assert p.ends[0].stopped > 0 && p.ends[1].stopped == 0
+                let over = p.dawdle(0, 60_000, gone)?
+                if gone { assert (over ?? 99_999) <= 5_100 } else { assert over == .None }
+            }
+        }
+    }
+}

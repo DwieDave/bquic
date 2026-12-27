@@ -9,9 +9,10 @@ pub fn Connection.read_packet(mut c: Connection, pkt: [u8], local_addr: std.sys.
 /// Takes one UDP datagram and the ECN mark it came with, as `Burst.ecn` gives it. Packets that are not for this connection, or
 /// that somebody else made, change nothing. Fails when the peer broke the protocol: then the next packet we write tells it so.
 pub fn Connection.read_marked(mut c: Connection, pkt: [u8], ecn: bquic.recovery.Ecn, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64) needs { bquic.native.Native } fails { Error } {
-    let now = std.num.max(c.clock, now_ns)
-    c.clock = now
+    let now = c.tell_time(now_ns)
     if c.life == .Closed || c.life == .Draining { return }
+    // Too late (RFC 9000, section 10.1). What has waited in the socket is no sign of life.
+    if c.life == .Open && now >= c.idle_at() { return }
     // note: a packet that waits for its keys gets the mark of the one that brings them. A sender marks all or none.
     c.mark = ecn
     c.here = local_addr
@@ -310,6 +311,7 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
     c.ways[w].pkt_recv += 1
     c.ways[w].bytes_recv += h.end
     c.heard_at = now
+    c.unheard = 0
     c.asked_at = NEVER
     c.ways[w].heard_at = now
     if c.ways[w].stage == .Spare {

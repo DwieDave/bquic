@@ -203,7 +203,7 @@ pub fn Connection.reach_out(mut c: Connection, now_ns: u64) fails { Error } {
     c.usable()?
     if !c.nat.on || c.role is .Server { fail .InvalidState { detail: "only the client looks for paths, once both want it" } }
     if c.nat.own.is_empty() { fail .InvalidState { detail: "no address of ours is known" } }
-    c.clock = std.num.max(c.clock, now_ns)
+    let _ = c.tell_time(now_ns)
     c.nat.begin(c.nat.round + 1)
     for x in mut c.nat.candidates { x.left = QUESTIONS }
     c.nat.tick(c.clock)

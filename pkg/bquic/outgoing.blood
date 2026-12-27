@@ -8,8 +8,7 @@ priv const COPIED: u64 = 300
 /// It counts as sent with an ECN mark, which std's `send_to` does not give it: that path then stops marking, and nothing else
 /// changes. `write_burst` with `Burst.send` keeps the marks.
 pub fn Connection.write_packet(mut c: Connection, mut out: std.bytes.Bytes, now_ns: u64) -> u64 needs { bquic.native.Native } fails { Error } {
-    let now = std.num.max(c.clock, now_ns)
-    c.clock = now
+    let now = c.tell_time(now_ns)
     if (c.life == .Closing || c.life == .Draining) && c.bye_owed {
         c.bye_owed = false
         return c.write_bye(mut out, now)

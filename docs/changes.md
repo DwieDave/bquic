@@ -2,6 +2,10 @@
 
 ## Not released yet
 
+### Mended
+
+- When a program was stopped for a few seconds while its clock went on, as a virtual machine or an app in the background may be, the connection took that time for a round trip. A lost key press then came back after 5 to 9 s, and a megabyte from there took up to 9. Now it goes on as if there had been no stop. If the stop was as long as the idle timeout, the connection ends at once; before, that took up to 65 s when an old packet was read first. Since 0.1.0. A Mac or a Linux machine that sleeps was never hit: the clock stands still there too.
+
 ### Faster
 
 - BBR finds back to the rate of the line after its sender was woken late, as happens on a busy machine. With a round trip of 100 ms a stream was 1.2 % faster, on three other lines level. The default is still CUBIC.
