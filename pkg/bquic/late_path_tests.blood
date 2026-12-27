@@ -42,3 +42,29 @@ test "when all paths were silent, the one that is given up is not the only one t
         }
     }
 }
+
+test "a first path that was asked in vain is not given up for a second that never worked" {
+    provide { bquic.native.Native } {
+        let config = TransportConfig { max_paths: 8, path_idle_ms: 15_000, path_keep_alive_ms: 5_000, max_peer_addresses: 32 }
+        let w = wild(Start { config, links: .First, early: false, seed: 1 })?
+        defer w.part()
+        w.rest(1_000)?
+        for by in 0..2u64 { w.act(.Do { step: .Name { by, at: 0 } })? }
+        w.rest(1_000)?
+        assert w.m.ends[0].peer_addresses().contains(w.m.ends[0].ways[0].remote)
+        // The line is down just as the client looks for paths, which asks the first too, and opens one.
+        for e in 0..2u64 { for k in 0..3u64 { w.lines[e][k].loses = 100 } }
+        w.act(.Do { step: .Reach })?
+        w.act(.Do { step: .Open { to: 1, backup: false } })?
+        assert w.m.ends[0].ways[0].ask_at != NEVER && !w.m.ends[0].ways[0].told
+        w.rest(22_000)?
+        assert w.m.ends[0].ways[0].asks >= 12 && w.m.ends[0].ways[0].ask_at == NEVER
+        for e in 0..2u64 { for k in 0..3u64 { w.lines[e][k].loses = 0 } }
+        w.rest(5_000)?
+        assert w.m.ends[0].paths().any({ x => x.id == 0 })
+        let id = w.m.ends[1].open_uni_stream()?
+        w.say(1, id, 1, true)
+        w.rest(3_000)?
+        assert w.read[1].lookup(id.raw()) == .Some(1)
+    }
+}

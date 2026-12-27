@@ -394,7 +394,7 @@ fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic.native.Native
         if now >= c.ways[w].ask_at && c.ways[w].asks >= TRIES {
             c.ways[w].ask_at = NEVER
             // One that never opened too, though we know the address: whoever opens a path hears that it failed.
-            if (!c.ways[w].proven || !c.ways[w].told) && c.multi && c.has_other(w) { c.leave(w, POOR, now) }
+            if c.multi && (!c.ways[w].proven && c.has_other(w) || !c.ways[w].told && c.has_as_good(w)) { c.leave(w, POOR, now) }
         }
     }
     if now >= c.nat.at { c.nat.tick(now) }
