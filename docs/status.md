@@ -11,7 +11,7 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 | Packets are those of the standard | the examples of RFC 9001, appendix A, to the byte, and those of RFC 9000 for its numbers |
 | Bytes from the network fail and never trap | generated input for headers, frames, transport parameters and acknowledgements. `blood test` runs eight cases of each. Also whole connections that get nonsense, on several paths and in 0-RTT; and damaged handshakes, tickets, certificates and TLS streams, which OpenSSL reads |
 | Streams, datagrams, Retry, key updates and several paths work, over lines that lose, repeat and mix up packets | two connections in one test program, on a line and a clock that are made up |
-| Loss detection, BBR and CUBIC | a simulated line with a delay, a speed, a queue and losses. Also two connections on one line, and a path that becomes longer |
+| Loss detection, BBR and CUBIC | a simulated line with a delay, a speed, a queue and losses. Also two connections on one line, and a path that becomes longer or slower |
 | What noq 1.7.0 asks of itself | its 225 tests, read one by one: each is shown by one of ours, or what it asks for is listed under "Missing beside noq". Also up to 60 steps by chance on several paths (open, close, lose, move, change keys, say goodbye), 300 runs each time and 5,000 once |
 | Address discovery and NAT traversal | two connections in one test program again, behind simulated routers, with no loss and with 20 %. Both with iroh too, see the next row |
 | It speaks with iroh 1.7.0 | `interop_tests.blood`, over UDP on 127.0.0.1: a handshake and an echo, with either side calling, and a connection that goes on over twelve more paths, one after another, while keys change. Five runs of five passed at commit `9e84760`. NAT traversal, ten runs of ten: we start behind a socket that passes packets on, find the way to iroh without it and go on there; and iroh, which was told one address of ours, opens a path to the other. 0-RTT with a ticket of its server, five of five, and from iroh to us, taken and refused. iroh tells us the address it sees us at, and confirms our ECN marks. It takes packets of the length that we choose, and sends as much as a changing window allows, to the byte. Asked for an ACK after 100 packets, it sends 8 to 10 where it sent 80 to 127, four runs of four; that it asks us was not tried |
@@ -21,7 +21,7 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 
 ## BBR
 
-BBR differs from its draft in seven places. Six are marked "Not in the draft" in [`bbr.blood`](../pkg/bquic/recovery/bbr.blood). The seventh is what a mark of congestion (ECN CE) does, which the draft leaves open: here it counts as a loss.
+BBR differs from its draft in eight places. Seven are marked "Not in the draft" in [`bbr.blood`](../pkg/bquic/recovery/bbr.blood). The eighth is what a mark of congestion (ECN CE) does, which the draft leaves open: here it counts as a loss.
 
 BBR does not share a line evenly with CUBIC. In our simulation it takes most of it where the queue is short, and about half where the queue is deep. When a path becomes longer, BBR notices it after up to ten seconds, as in the draft, and is slow until then.
 
