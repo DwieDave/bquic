@@ -52,7 +52,7 @@ To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and
 | `ClientConfig.alpn`, `ServerConfig.alpn` | `["h3"]` unless set | has to be named | bquic knows no application |
 | Text in `TlsError` for a wrong raw key | `TLS 1.3 handshake or verification failed` | `the peer holds another key` | It says what is wrong. Compare the kind, not the text |
 | Congestion control unless set | `.Cubic` | `.Cubic` | No difference. biroh sets `Config.congestion` itself |
-| BBR's measuring of the line, every ten seconds | halves its window each time | not while the round trip stays the shortest it has seen | Nothing new would be learned. A key pressed beside a stream does not wait for it |
+| BBR's measuring of the line, every ten seconds | halves its window each time | not while the round trip stays the shortest it has seen, and it ends as soon as a round trip is that short again | Nothing new would be learned. A key pressed beside a stream does not wait for it |
 | `ConnStats` | | also `probe_rtts`, `udp_recv`, `udp_bytes_recv`, `frames_sent`, `frames_recv` | The frames by kind (`FrameStats`), as noq counts them; `PathStats` has them for one path. What was lost is of all paths, those that are over too |
 | Keys for Wireshark (`SSLKEYLOGFILE`) | none | none, on purpose | It would write every connection's keys to a file, in programs whose users did not ask for it. Should debugging need it, then as a switch when building tests, never as an environment variable of a shipped program |
 | Many datagrams in one call, which noq has | none | none: call `send_datagram` and `recv_datagram` in a loop | noq saves a lock for each datagram that way, and bquic has none. What goes out in one `write_burst` is the same |
