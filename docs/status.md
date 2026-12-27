@@ -21,7 +21,7 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 
 ## BBR
 
-BBR differs from its draft in eight places. Seven are marked "Not in the draft" in [`bbr.blood`](../pkg/bquic/recovery/bbr.blood). The eighth is what a mark of congestion (ECN CE) does, which the draft leaves open: here it counts as a loss.
+BBR differs from its draft in ten places. Nine are marked "Not in the draft" in [`bbr.blood`](../pkg/bquic/recovery/bbr.blood). The tenth is what a mark of congestion (ECN CE) does, which the draft leaves open: here it counts as a loss.
 
 BBR does not share a line evenly with CUBIC. In our simulation it takes most of it where the queue is short, and about half where the queue is deep. When a path becomes longer, BBR notices it after up to ten seconds, as in the draft, and is slow until then.
 

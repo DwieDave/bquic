@@ -268,9 +268,10 @@ test "on a busy machine, where both ends wake late, the line does not stand empt
         let o = run(Trial { delay: 20 * MS, rate: 2_500_000, queue: 1_250_000, late: MS / 5, luck })?
         bytes += o.late_bytes / 5
         empty += o.empty_us / 5
-        assert o.lost == 0 && o.median_us < 75_000
+        assert o.lost == 0 && o.median_us < 85_000
     }
-    assert bytes > 1_900_000 && empty < 2_500_000
+    // 2.13 MB/s and 1.49 s at 1.25 times its own rate.
+    assert bytes > 2_200_000 && empty < 1_200_000
 }
 
 @timeout(ms: 180_000)
@@ -484,19 +485,19 @@ test "a line shared with CUBIC: BBR takes more where the queue is short, begun l
 
 @timeout(ms: 180_000)
 test "a line shared with CUBIC: BBR takes about half where the queue is deep" {
-    let deep = shares(.Cubic, .Bbr, 2_500_000, [1_000, 2_600], 80)?
+    let deep = shares(.Cubic, .Bbr, 2_500_000, [1_000, 5_800], 80)?
     assert deep[0] >= 40 && deep[1] >= 35 && deep[0] + deep[1] >= 95
 }
 
 @timeout(ms: 180_000)
 test "a line shared with CUBIC: BBR takes about half where the queue is deep, begun later" {
-    let deep = shares(.Cubic, .Bbr, 2_500_000, [4_200, 5_800], 80)?
+    let deep = shares(.Cubic, .Bbr, 2_500_000, [2_600, 7_400], 80)?
     assert deep[0] >= 40 && deep[1] >= 35 && deep[0] + deep[1] >= 95
 }
 
 @timeout(ms: 180_000)
 test "a line shared with CUBIC: BBR takes about half where the queue is deep, begun late" {
-    let deep = shares(.Cubic, .Bbr, 2_500_000, [7_400, 9_000], 80)?
+    let deep = shares(.Cubic, .Bbr, 2_500_000, [4_200, 9_000], 80)?
     assert deep[0] >= 40 && deep[1] >= 35 && deep[0] + deep[1] >= 95
 }
 
@@ -562,6 +563,41 @@ test "a line shared by two BBRs: the later one gets its part, and the queue stay
 test "a line shared by two BBRs: the later one gets its part, and the queue stays a part of the round trip, begun later" {
     let deep = shares(.Bbr, .Bbr, 2_500_000, [5_800, 7_400, 9_000], 50)?
     assert deep[1] >= 37 && deep[0] + deep[1] >= 95 && deep[2] <= 50
+}
+
+/// The mean of four runs on a machine that wakes both ends late: the stream, and the median key in ms.
+priv fn busy(t: Trial) -> (u64, u64) fails { Violation } {
+    let (bytes, key): (u64, u64) = (0, 0)
+    for luck in 1..5u64 {
+        let one = run(Trial { late: MS / 10, luck, ..t })?
+        bytes += one.late_bytes / 4
+        key += one.median_us / 4_000
+    }
+    (bytes, key)
+}
+
+test "on a busy machine BBR catches up fast where the queue has room, and the key stays far from CUBIC's" {
+    // At 1.25 times its own rate 2.25 MB/s, CUBIC 2.41 with a key of 440 ms.
+    let (bytes, key) = busy(Trial { delay: 20 * MS, rate: 2_500_000, queue: 1_250_000, seconds: 40 })?
+    assert bytes > 2_290_000 && key < 90
+}
+
+test "on a busy machine BBR uses the peer's window again soon after a late wake" {
+    // 100 ms and no rate. At 1.25 times its own rate 9.92 MB/s, CUBIC 10.59.
+    let (bytes, _) = busy(Trial { seconds: 40 })?
+    assert bytes > 10_300_000
+}
+
+test "on a busy machine BBR does not fill a queue of 20 packets faster" {
+    // With 2.77 there too: 1.15 MB/s.
+    let (bytes, _) = busy(Trial { delay: 50 * MS, rate: 2_500_000, queue: 30_000 })?
+    assert bytes > 1_450_000
+}
+
+test "a ProbeRTT ends when the line is seen empty" {
+    // It takes 200 ms at half of the rate otherwise, and the line stands empty for 419 ms in all.
+    let one = run(Trial { delay: 20 * MS, rate: 2_500_000, queue: 1_250_000, seconds: 40 })?
+    assert one.empty_us < 300_000
 }
 
 test "a path that becomes longer is noticed by the next ProbeRTT" {
