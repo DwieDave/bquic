@@ -11,6 +11,8 @@ enum Act {
     Pass { ms: u64 }
     /// This end gets no turn for so long. What comes for it waits.
     Nap { by: u64, ms: u64 }
+    /// This end's program is stopped for so long while the other goes on. `clock_first`: on waking it looks at its clock before its socket.
+    Halt { by: u64, ms: u64, clock_first: bool }
     /// Nobody gets a turn, as when a computer sleeps.
     Skip { ms: u64 }
     /// This end's clock jumps ahead.
@@ -326,6 +328,12 @@ fn Wild.act(mut w: Wild, a: Act) needs { bquic.native.Native } fails { Error } {
         .Both { step } => { for by in 0..2u64 { w.step(by, step.of(by))? } },
         .Pass { ms } => w.rest(ms)?,
         .Nap { by, ms } => w.wakes[by] = std.num.max(w.wakes[by], w.m.now + ms * MS),
+        .Halt { by, ms, clock_first } => {
+            w.wakes[by] = std.u64.MAX
+            w.rest(ms)?
+            w.wakes[by] = w.m.now
+            if clock_first && by < w.m.ends.len_linear() { let _ = try w.m.ends[by].handle_expiry(w.m.now + w.fast[by]) }
+        },
         .Skip { ms } => w.m.now += ms * MS,
         .Fast { by, ms } => w.fast[by] += ms * MS,
         .Line { by, at, sky } => w.lines[by][at] = sky.line(),
@@ -433,7 +441,7 @@ fn may_part(s: Start, acts: [Act]) -> bool {
                 if step is .Shut { by, .. } { shut[by] = true }
             },
             .Both { step } => { if step is .Bye { .. } | .Shut { .. } | .Move { .. } { return true } },
-            .Nap { ms, .. } | .Skip { ms } | .Fast { ms, .. } => still += ms,
+            .Nap { ms, .. } | .Skip { ms } | .Fast { ms, .. } | .Halt { ms, .. } => still += ms,
             .Line { sky, .. } => { if sky == .Dark || sky == .LosesMore || sky == .Slower { return true } },
             .Net { by, lost, .. } => { if lost > 0 { shut[by] = true } },
             _ => {},
@@ -553,7 +561,7 @@ fn Act.lasts(a: Act) -> bool {
     match a {
         .Do { step } => !(step is .Bye { .. } | .Shut { .. } | .Move { by: 1, .. } | .Name { .. }),
         .Both { step } => !(step is .Bye { .. } | .Shut { .. }),
-        .Nap { ms, .. } | .Skip { ms } | .Fast { ms, .. } | .Pass { ms } => ms <= 10_000,
+        .Nap { ms, .. } | .Skip { ms } | .Fast { ms, .. } | .Halt { ms, .. } | .Pass { ms } => ms <= 10_000,
         .Line { sky, .. } => !(sky is .Dark | .LosesMore | .Slower),
         _ => true,
     }
@@ -666,6 +674,80 @@ test "a client that only listens gets every line within a second, however often 
             }
             assert moved > 10
         }
+    }
+}
+
+/// The same with programs that are stopped in between, the last time at the end.
+fn with_stops(seed: u64) -> (Start, Vec<Act>) {
+    let ((s, acts), d, all) = (by_luck(seed), Dice { state: seed * 6_011 + 5 }, Vec.new<Act>())
+    for a in acts {
+        all.push(a)
+        if d.below(8) == 0 { all.push(d.halt()) }
+    }
+    all.push(d.halt())
+    (s, move all)
+}
+
+priv fn Dice.halt(mut d: Dice) -> Act { .Halt { by: d.below(2), ms: d.of([300, 900, 1_100, 3_000, 12_000, 20_000, 28_000, 40_000]), clock_first: d.below(2) == 0 } }
+
+/// Nothing but streams and stops on a good line. After each the connection goes on if the other end still has it, and else is soon over.
+/// Gives how often each happened.
+fn only_stops(seed: u64) -> (u64, u64) needs { bquic.native.Native } fails { Error } {
+    let ((s, _), d) = (by_luck(seed), Dice { state: seed * 7_013 + 9 })
+    s.early = false
+    let (w, lived) = (wild(s)?, 0u64)
+    defer w.part()
+    for _ in 0..1 + d.below(8) {
+        for e in 0..2u64 {
+            if d.below(2) == 0 && (try w.m.ends[e].open_uni_stream()) is .Ok(id) { w.say(e, id, d.of([1, 3_000, 60_000]), true) }
+        }
+        w.rest(d.of([0, 1, 15, 150, 1_000]))?
+        let (by, ms) = (d.below(2), 300 + d.below(d.of([1_000, 5_000, 20_000, 39_700])))
+        w.act(.Halt { by, ms, clock_first: d.below(2) == 0 })?
+        if w.m.ends[1 - by].is_closed() {
+            // Up to a few seconds more than the idle timeout count as a short stop, since a timer was due only later.
+            w.rest(if ms >= 36_000 { 100 } else { 5_200 })?
+            if !w.m.ends[by].is_closed() { fail wrong("${ms} ms stopped, the other end is gone, and end $by does not notice") }
+            return (lived, 1)
+        }
+        // Or the other gives up before it can hear anything.
+        if ms >= 29_000 || w.m.ends[1 - by].idle_at() < w.m.now + 100 * MS { return (lived, 0) }
+        for e in 0..2u64 {
+            let id = w.m.ends[e].open_uni_stream()?
+            w.say(e, id, 1, true)
+            w.rest(1_500)?
+            if w.read[e].lookup(id.raw()) != .Some(1) { fail wrong("end $by was stopped for ${ms} ms, and a word of end $e does not arrive") }
+        }
+        lived += 1
+    }
+    (lived, 0)
+}
+
+test "programs that are stopped in between, at either end, spin nothing and lose nothing" {
+    provide { bquic.native.Native } {
+        for seed in 0..40u64 {
+            let (s, acts) = with_stops(seed)
+            let goes_on = survive(s, acts) catch { e => {
+                dbg("seed $seed")
+                fail e
+            } }
+            assert goes_on || may_part(s, acts)
+        }
+    }
+}
+
+test "a connection outlives every stop that the other end outlives, and is soon over when that is gone" {
+    provide { bquic.native.Native } {
+        let (lived, ended): (u64, u64) = (0, 0)
+        for seed in 0..120u64 {
+            let (a, b) = only_stops(seed) catch { e => {
+                dbg("seed $seed")
+                fail e
+            } }
+            lived += a
+            ended += b
+        }
+        assert lived > 100 && ended > 10
     }
 }
 
