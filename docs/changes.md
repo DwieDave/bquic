@@ -1,6 +1,8 @@
 # Changes
 
-## Not released yet
+## 0.2.1, 27 December 2026
+
+No program has to change for it.
 
 ### Mended
 
@@ -8,7 +10,7 @@
 
 ### Faster
 
-- BBR finds back to the rate of the line after its sender was woken late, as happens on a busy machine. With a round trip of 100 ms a stream was 1.2 % faster, on three other lines level. The default is still CUBIC.
+- BBR finds back to the rate of the line after its sender was woken late, as happens on a busy machine, and spends less time on an empty line when it looks for the shortest round trip. Measured on such a machine over 40 s: with a round trip of 100 ms a stream was 14 % faster and is now level with iroh 1.7.0, where the queue is short 1.4 % faster and 2 % behind it, and where the queue is deep level with before and 7 % behind it. A key pressed beside the stream comes back sooner than with iroh on all three. The default is still CUBIC.
 
 ## 0.2.0, 27 December 2026
 
