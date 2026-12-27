@@ -234,6 +234,7 @@ priv fn run(t: Trial) -> Outcome fails { Violation } {
     }
 }
 
+@timeout(ms: 180_000)
 test "100 ms there and back: no key beside a stream takes longer than the way itself, whenever it is pressed" {
     // Without the reserve for small packets CUBIC here takes 170 ms, and BBR 187 if its first rate also is the draft's guess.
     for congestion in [Congestion.Bbr, Congestion.Cubic] {
@@ -272,6 +273,7 @@ test "on a busy machine, where both ends wake late, the line does not stand empt
     assert bytes > 1_900_000 && empty < 2_500_000
 }
 
+@timeout(ms: 180_000)
 test "100 ms and a sender that is woken late: no start of BBR stays slow" {
     // At exactly the rate it had measured, the 38th of these carried 2.5 MB/s, a quarter of what the others did.
     let (least, sum) = (NEVER, 0u64)
@@ -283,6 +285,7 @@ test "100 ms and a sender that is woken late: no start of BBR stays slow" {
     assert least > 5_000_000 && sum > 9_000_000
 }
 
+@timeout(ms: 180_000)
 test "a sender that is woken late does not make BBR lose more where the queue is short" {
     // 100 Mbit/s with 43 packets of queue. When it also caught up after a loss, 564 instead of 496 packets were lost in 12 s.
     let lost = 0u64
@@ -325,6 +328,7 @@ test "one packet in a hundred lost: BBR keeps the line in use" {
     assert bbr.late_bytes > 5_000_000 && bbr.late_bytes > 5 * cubic.late_bytes
 }
 
+@timeout(ms: 180_000)
 test "packets lost at random on a long line without a queue cost BBR little" {
     // 100 Mbit/s and 40 ms: 1 and 0.1 of 100 lost. Held to what it may lose while a queue stands, it carried 1.8 and 8.4 MB/s.
     let t = Trial { delay: 20 * MS, rate: 12_500_000, queue: 2_500_000, window: 10_000_000, seconds: 42 }
@@ -332,6 +336,7 @@ test "packets lost at random on a long line without a queue cost BBR little" {
     assert run(Trial { lose: 1, ..t })?.late_bytes > 10_800_000
 }
 
+@timeout(ms: 180_000)
 test "a path that loses by itself is not taken for a full queue because its round trip wavers or has become longer" {
     // Judged by a round trip an eighth above the shortest, these were 2.0 and 4.2 to 5.1 MB/s. The first is 9 in the median of
     // sixteen starts, and most of them give 7.5 to 9.5.
@@ -341,6 +346,7 @@ test "a path that loses by itself is not taken for a full queue because its roun
     assert longer.late_bytes > 10_000_000
 }
 
+@timeout(ms: 180_000)
 test "a BBR that has become slow on a path that loses becomes fast again" {
     // While each lost packet was too much for the little under way, this was 0.3 to 4 MB/s.
     for press in [5u64, 11, 17] {
@@ -452,8 +458,8 @@ priv fn share(kinds: [Congestion], delay: u64, rate: u64, queue: u64, apart: u64
     move out
 }
 
-/// The mean of runs in which the second begins so many ms after the first. note: a simulated minute of this line takes two seconds and more
-/// of a busy machine, and a test may take 30, so each has less than three minutes, but for one that cannot be cut.
+/// The mean of runs in which the second begins so many ms after the first. note: a simulated minute of this line takes two seconds, and
+/// on a busy machine ten, so the long tests of this file have a limit of their own.
 priv fn shares(a: Congestion, b: Congestion, queue: u64, starts: [u64], seconds: u64) -> Vec<u64> fails { Violation } {
     let sum: Vec<u64> = [0, 0, 0]
     for start in starts {
@@ -464,31 +470,37 @@ priv fn shares(a: Congestion, b: Congestion, queue: u64, starts: [u64], seconds:
     [s / starts.len() for s in sum]
 }
 
+@timeout(ms: 180_000)
 test "a line shared with CUBIC: BBR takes more where the queue is short" {
     let short = shares(.Cubic, .Bbr, 100_000, [1_000, 2_600, 4_200], 40)?
     assert short[0] >= 25 && short[0] + short[1] >= 92 && short[2] <= 5
 }
 
+@timeout(ms: 180_000)
 test "a line shared with CUBIC: BBR takes more where the queue is short, begun later" {
     let short = shares(.Cubic, .Bbr, 100_000, [5_800, 7_400, 9_000], 40)?
     assert short[0] >= 25 && short[0] + short[1] >= 92 && short[2] <= 5
 }
 
+@timeout(ms: 180_000)
 test "a line shared with CUBIC: BBR takes about half where the queue is deep" {
     let deep = shares(.Cubic, .Bbr, 2_500_000, [1_000, 2_600], 80)?
     assert deep[0] >= 40 && deep[1] >= 35 && deep[0] + deep[1] >= 95
 }
 
+@timeout(ms: 180_000)
 test "a line shared with CUBIC: BBR takes about half where the queue is deep, begun later" {
     let deep = shares(.Cubic, .Bbr, 2_500_000, [4_200, 5_800], 80)?
     assert deep[0] >= 40 && deep[1] >= 35 && deep[0] + deep[1] >= 95
 }
 
+@timeout(ms: 180_000)
 test "a line shared with CUBIC: BBR takes about half where the queue is deep, begun late" {
     let deep = shares(.Cubic, .Bbr, 2_500_000, [7_400, 9_000], 80)?
     assert deep[0] >= 40 && deep[1] >= 35 && deep[0] + deep[1] >= 95
 }
 
+@timeout(ms: 180_000)
 test "a CUBIC that comes to a line with a BBR on it is not starved" {
     // The start at which it was, 98 to 1, while one short round trip was enough to leave out ProbeRTT.
     let one = share([.Bbr, .Cubic], 20 * MS, 12_500_000, 2_500_000, 937 * MS, 80)?
@@ -498,21 +510,25 @@ test "a CUBIC that comes to a line with a BBR on it is not starved" {
     assert slow[1] >= 30
 }
 
+@timeout(ms: 180_000)
 test "a CUBIC that comes late to a line with a BBR on it is not starved" {
     // Where a rule of ours or the draft's left the CUBIC little of 100 Mbit/s: 1 at the first two, with a rule that took its queue
     // for a longer path; 2 to 3 at the third and in the two tests of minutes, with the draft's.
     for start in [5_480u64, 7_454, 8_112] { assert late_cubic(start)? >= 33 }
 }
 
+@timeout(ms: 180_000)
 test "a CUBIC that comes late to a line with a BBR on it is not starved, two more starts" {
     // 30 once, without the one or the other half of what `shortest` does. note: with the BBR of today they pass without them too.
     for start in [4_493u64, 8_535] { assert late_cubic(start)? >= 33 }
 }
 
+@timeout(ms: 180_000)
 test "a CUBIC that comes minutes late to a line with a BBR on it is not starved" {
     assert late_cubic(38_856)? >= 33
 }
 
+@timeout(ms: 180_000)
 test "a CUBIC that comes three minutes late to a line with a BBR on it is not starved" {
     assert late_cubic(201_360)? >= 33
 }
@@ -520,6 +536,7 @@ test "a CUBIC that comes three minutes late to a line with a BBR on it is not st
 /// What a CUBIC gets of 100 Mbit/s that comes `start` ms after a BBR.
 priv fn late_cubic(start: u64) -> u64 fails { Violation } { share([.Bbr, .Cubic], 20 * MS, 12_500_000, 2_500_000, start * MS, start / 1_000 + 40)?[1] }
 
+@timeout(ms: 180_000)
 test "a CUBIC that comes to a BBR where the queue is short keeps a fifth" {
     // The draft leaves it 11 to 17 of 100 Mbit/s, two CUBICs leave each other at least 35. note: more than a fifth costs BBR rate.
     for start in [733u64, 4_247, 20_011] {
@@ -535,11 +552,13 @@ test "on a slow line with a queue of seven packets a CUBIC keeps its part beside
     }
 }
 
+@timeout(ms: 180_000)
 test "a line shared by two BBRs: the later one gets its part, and the queue stays a part of the round trip" {
     let deep = shares(.Bbr, .Bbr, 2_500_000, [1_000, 2_600, 4_200], 50)?
     assert deep[1] >= 37 && deep[0] + deep[1] >= 95 && deep[2] <= 50
 }
 
+@timeout(ms: 180_000)
 test "a line shared by two BBRs: the later one gets its part, and the queue stays a part of the round trip, begun later" {
     let deep = shares(.Bbr, .Bbr, 2_500_000, [5_800, 7_400, 9_000], 50)?
     assert deep[1] >= 37 && deep[0] + deep[1] >= 95 && deep[2] <= 50
