@@ -1,5 +1,16 @@
 # Changes
 
+## Not released yet
+
+### Look at your code
+
+- A `match` over events has a new case: `PeerToCheck`, from a connection and from `Server`. It comes only with `check_peer`.
+
+### New
+
+- **Certificates that were taken back:** `ClientConfig.revoked_pem` and `ServerConfig.client_revoked_pem` take lists (CRLs) in PEM. Whoever is on one is refused in the handshake. Everybody on the way to the root is looked up, and whoever there is no list for is refused too, as with noq. Unlike noq, a list that has run out counts as none unless you give a newer one; noq takes it unless told otherwise. noq can also be told to look up only the peer's own certificate, or to let pass whom no list covers; bquic cannot.
+- **The application's own check:** with `TransportConfig.check_peer` the handshake stops at `Event.PeerToCheck` until the application calls `accept_peer` or `refuse_peer`. The peer that is refused hears a TLS alert, `access_denied` unless you name another. noq calls a function of the application instead, and the handshake waits inside it. With bquic the connection goes on meanwhile, so the answer may come from a disk or another server, as long as `handshake_timeout_ms` allows. Three more differences: bquic asks again after a ticket, noq does not. A server can only check certificates that lead to its `client_ca_pem`, or raw keys. A client that wants to decide alone sets `InsecureSkipVerify` and reads `Connection.shown_certs`, also new.
+
 ## 0.2.1, 27 December 2026
 
 No program has to change for it.

@@ -26,9 +26,13 @@ pub fn Connection.read_marked(mut c: Connection, pkt: [u8], ecn: bquic.recovery.
     c.udp_bytes_recv += pkt.len()
     c.take_datagram(pkt, true, now)?
     // The handshake may have brought keys for what waits.
-    if (c.tls_done || c.zero.read is .Some(_)) && !c.held.is_empty() {
-        for p in std.mem.replace(mut c.held, []) { c.take_datagram(p.view_of(), false, now)? }
-    }
+    if c.tls_done || c.zero.read is .Some(_) { c.take_held(now)? }
+}
+
+/// Reads what came too early.
+fn Connection.take_held(mut c: Connection, now: u64) needs { bquic.native.Native } fails { Error } {
+    if c.held.is_empty() { return }
+    for p in std.mem.replace(mut c.held, []) { c.take_datagram(p.view_of(), false, now)? }
 }
 
 /// The way whose ids `dcid` belongs to.

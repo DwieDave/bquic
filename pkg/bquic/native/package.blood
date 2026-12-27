@@ -13,6 +13,7 @@ Package {
             "bquic_tls_pin",
             "bquic_tls_show",
             "bquic_tls_ask",
+            "bquic_tls_revoked",
             "bquic_tls_peer_certs",
             "bquic_tls_ctx_free",
             "bquic_tls_new",

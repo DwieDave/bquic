@@ -9,6 +9,9 @@ fn Connection.poke(mut c: Connection, now: u64) -> u64 needs { bquic.native.Nati
     let _ = try c.export_keying_material("label", b"", 32)
     let _ = try c.stream_state(id)
     let _ = c.next_ticket()
+    let _ = (c.awaits_word(), c.peer_certs(), c.shown_certs())
+    let _ = try c.accept_peer(now)
+    let _ = try c.refuse_peer(now)
     c.set_send_window(1_000_000)
     c.remove_address(end_at(5))
     if (try c.open_uni_stream()).is_ok() { n += 1 }

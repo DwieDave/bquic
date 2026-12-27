@@ -1,0 +1,118 @@
+/// The application has the last word on who the peer is.
+namespace bquic
+
+fn asked(line: Line, seed: u64) -> Pair needs { bquic.native.Native } fails { Error } { pair_up(TransportConfig { check_peer: true, early_data: true }, line, seed, "echo", "echo")? }
+
+/// Goes on until end `i` waits for a word.
+fn Pair.await_word(mut p: Pair, i: u64) needs { bquic.native.Native } fails { Error } {
+    while i >= p.ends.len_linear() || !p.ends[i].awaits_word() { if !p.step()? || p.ends[0].is_closed() { fail .Timeout } }
+}
+
+fn Pair.accept_both(mut p: Pair) needs { bquic.native.Native } fails { Error } {
+    for i in 0..2u64 {
+        p.await_word(i)?
+        p.ends[i].accept_peer(p.now)?
+    }
+}
+
+test "the handshake waits for the application's word at each end, and nothing is lost meanwhile" {
+    provide { bquic.native.Native } {
+        let p = asked(Line {}, 1)?
+        defer p.part()
+        assert (try p.ends[0].accept_peer(p.now)).is_err() && p.ends[0].peer_raw_key() == .None
+        p.await_word(0)?
+        assert p.ends[0].peer_raw_key() == .Some(std.crypto.ed25519_public([2; 32])) && p.ends[0].negotiated_alpn() == .Some("echo")
+        assert p.wait(1_000) is .None
+        // The server knows of nothing yet: it has not even heard that the client takes it.
+        assert p.news(0) == [.PeerToCheck] && !p.ends[0].is_handshake_completed()
+        assert !p.ends[1].awaits_word() && !p.ends[1].is_handshake_completed() && p.ends[1].peer_raw_key() == .None
+        p.ends[0].accept_peer(p.now)?
+        assert p.ends[0].is_handshake_completed() && (try p.ends[0].accept_peer(p.now)).is_err() && (try p.ends[0].refuse_peer(p.now)).is_err()
+        let id = p.ends[0].open_bidi_stream()?
+        assert p.ends[0].stream_write(id, b"early word", true)? == 10
+        p.await_word(1)?
+        assert p.ends[1].peer_raw_key() == .Some(std.crypto.ed25519_public([1; 32]))
+        assert p.wait(1_000) is .None
+        assert p.news(1) == [.PeerToCheck] && !p.ends[0].confirmed
+        // What waited is read at once, without another packet.
+        p.ends[1].accept_peer(p.now)?
+        let (told, got) = (p.news(1), std.bytes.Bytes.new())
+        assert told.contains(.HandshakeCompleted) && told.contains(.StreamOpened { id })
+        assert p.ends[1].stream_read(id, mut got, 100)?.fin && got.view_of() == b"early word"
+        assert p.wait(200) is .None && p.ends[0].confirmed
+    }
+}
+
+test "whoever the application does not take hears it as a TLS alert, and never was connected to a server" {
+    provide { bquic.native.Native } {
+        for who in 0..2u64 {
+            for (alert, code) in [(49u8, 0x131u64), (44, 0x12c)] {
+                let p = asked(Line {}, 1)?
+                defer p.part()
+                for i in 0..who {
+                    p.await_word(i)?
+                    p.ends[i].accept_peer(p.now)?
+                }
+                p.await_word(who)?
+                if alert == 49 { p.ends[who].refuse_peer(p.now)? } else { p.ends[who].refuse_peer(p.now, alert)? }
+                assert !p.ends[who].awaits_word() && (try p.ends[who].accept_peer(p.now)).is_err()
+                let _ = p.wait(300)
+                assert (p.ends[1 - who].close_info() ?? CloseInfo { is_application: true, code: 0, frame_type: 0, reason: "" }).code == code
+                assert !p.ends[1].is_handshake_completed()
+            }
+        }
+    }
+}
+
+test "without a word the handshake ends when its time is over" {
+    provide { bquic.native.Native } {
+        for who in 0..2u64 {
+            let p = pair_up(TransportConfig { check_peer: true, handshake_timeout_ms: 3_000 }, Line {}, 1, "echo", "echo")?
+            defer p.part()
+            for i in 0..who {
+                p.await_word(i)?
+                p.ends[i].accept_peer(p.now)?
+            }
+            p.await_word(who)?
+            assert p.wait(4_000) is .Some(_) && p.now <= 3_100 * MS && !p.ends[1].is_handshake_completed()
+        }
+    }
+}
+
+test "a word that takes its time does no harm, on a bad line either" {
+    provide { bquic.native.Native } {
+        for seed in 0..20u64 {
+            let p = asked(Line { loses: 15, doubles: 10, shuffles: 20, ..Line {} }, seed)?
+            defer p.part()
+            for i in 0..2u64 {
+                p.await_word(i)?
+                assert p.wait(seed * 100) is .None
+                p.ends[i].accept_peer(p.now)?
+            }
+            p.echo()?
+        }
+    }
+}
+
+test "after a ticket the application is asked again" {
+    provide { bquic.native.Native } {
+        let p = asked(Line {}, 1)?
+        defer p.part()
+        p.accept_both()?
+        assert p.wait(500) is .None
+        let ticket = p.ends[0].next_ticket() ?? std.bytes.Bytes.new()
+        let client = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
+        defer client.close()
+        let c = Connection.client_with_ticket(client, "", p.config, end_at(0), end_at(1), p.now, ticket.view_of())?
+        std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+        p.ends.push_linear(move c)
+        p.ways = [[], []]
+        assert p.ends[0].can_send_early()
+        for i in 0..2u64 {
+            p.await_word(i)?
+            assert p.ends[i].peer_raw_key() == .Some(std.crypto.ed25519_public([(2 - i).to_u8(); 32]))
+            p.ends[i].accept_peer(p.now)?
+        }
+        assert p.ends[0].early_taken() == .Some(true)
+    }
+}

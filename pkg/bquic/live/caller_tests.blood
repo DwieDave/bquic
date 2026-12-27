@@ -282,3 +282,28 @@ test "a server reads the certificate of its client" {
         assert (try next_of(mut s, mut d)) is .Err(.Closed { is_application: false, code: 0x174, .. })
     }
 }
+
+test "each end's application may look at the other's certificates first" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        for takes in [true, false] {
+            let config = test_server_cfg(bquic.TransportConfig { check_peer: true }, ["h3"])
+            let s = Server.bind(std.sys.SocketAddr.localhost(0), config)?
+            defer s.close()
+            let c = begin(s.local_addr(), test_client_cfg(bquic.TransportConfig { check_peer: true }, ["h3"]))?
+            defer c.destroy()
+            while !c.conn.awaits_word() {
+                c.drive_once(0)?
+                s.drive_once(1)?
+            }
+            c.accept_peer()?
+            let .PeerToCheck { conn_id } = next_of(mut s, mut c)? else { assert false; return }
+            if takes {
+                s.accept_peer(conn_id)?
+                assert next_of(mut s, mut c)? is .PeerConnected { conn_id: id, .. } && id == conn_id
+            } else {
+                s.refuse_peer(conn_id)?
+                assert (try next_of(mut s, mut c)) is .Err(.Closed { is_application: false, code: 0x131, .. })
+            }
+        }
+    }
+}

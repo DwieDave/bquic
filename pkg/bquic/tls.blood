@@ -133,12 +133,12 @@ fn Tls.peer_key(t: Tls) -> Option<[u8; 32]> needs { bquic.native.Native } {
     if bquic.native.Native.tls_peer_key(t.ptr, mut key) == 0 { .Some(key) } else { .None }
 }
 
-/// See `Connection.peer_certs`.
-fn Tls.peer_certs(t: Tls) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } {
+/// See `Connection.peer_certs`, and `shown_certs` for `shown`.
+fn Tls.peer_certs(t: Tls, shown: u32) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } {
     let none: [u8; 0] = []
-    let len = bquic.native.Native.tls_peer_certs(t.ptr, mut none).to_u64()
+    let len = bquic.native.Native.tls_peer_certs(t.ptr, shown, mut none).to_u64()
     let (raw, all, at): (std.bytes.Bytes, Vec<std.bytes.Bytes>, u64) = (std.bytes.Bytes.zeroed(len), [], 0)
-    if len == 0 || bquic.native.Native.tls_peer_certs(t.ptr, mut raw.slice_mut(0, len)).to_u64() != len { return all }
+    if len == 0 || bquic.native.Native.tls_peer_certs(t.ptr, shown, mut raw.slice_mut(0, len)).to_u64() != len { return all }
     while at < len {
         // tls.c wrote this, so its lengths are right.
         let (n, one) = (std.bytes.load_u32_le(raw.view_of(), at).to_u64(), std.bytes.Bytes.new())
@@ -172,6 +172,10 @@ pub struct ClientConfig {
     /// The only roots to trust, in PEM. None: the system's.
     pub ca_pem: Option<std.bytes.Bytes> = .None,
     pub verify: VerifyMode = .VerifyPeer,
+    /// Certificates that were taken back: lists (CRLs) in PEM, one from everybody who signs on the way to a root. Whoever is on one
+    /// is refused, and so is whoever there is no list for, or only one that has run out. They are only read here: for newer ones
+    /// make a new context. None: nobody asks.
+    pub revoked_pem: Option<std.bytes.Bytes> = .None,
     /// Whose certificate it has to be. This and the next only for `bquic.live.Client`: a `Connection` gets them itself.
     pub server_name: str = "",
     pub transport: TransportConfig = TransportConfig {},
@@ -207,6 +211,9 @@ pub struct ServerConfig {
     pub client_ca_pem: Option<std.bytes.Bytes> = .None,
     /// Whoever shows none may come too. Then only `peer_certs` says who has proven anything.
     pub client_cert_optional: bool = false,
+    /// Certificates of clients that were taken back, as `ClientConfig.revoked_pem`. A ticket counts only at the context that gave
+    /// it, so nobody comes in with one past newer lists.
+    pub client_revoked_pem: Option<std.bytes.Bytes> = .None,
 }
 
 /// Linear: release it with `close`. Connections made with it may live on.
@@ -285,8 +292,13 @@ pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { bquic.nati
     if config.ca_pem is .Some(pem) && pem.is_empty() { fail .InvalidConfig { detail: "no roots in ca_pem" } }
     let roots = if config.ca_pem is .Some(pem) { pem.clone() } else { move none }
     let mark = digest_of([if verify { b"roots" } else { b"anybody" }, roots.view_of(), alpn_wire(config.alpn)?.view_of(), config.cert_pem.view_of(), config.key_pem.view_of()])
+    // A ticket from before the lists would spare the server the check.
+    if config.revoked_pem is .Some(lists) { mark = digest_of([b"revoked", mark, lists.view_of()]) }
     let c = ClientTlsCtx { ptr: cert_ctx(0, if verify { 1 } else { 0 }, roots.view_of(), b"", config.alpn)?, verify, mark, alpn: config.alpn.clone() }
     errdefer c.close()
+    if config.revoked_pem is .Some(lists) && (!verify || bquic.native.Native.tls_revoked(c.ptr, lists.view_of()) != 0) {
+        fail .InvalidConfig { detail: "no usable list in revoked_pem, or nobody checks" }
+    }
     if !config.cert_pem.is_empty() || !config.key_pem.is_empty() {
         let why = std.bytes.Bytes.zeroed(WHY)
         if bquic.native.Native.tls_show(c.ptr, config.cert_pem.view_of(), config.key_pem.view_of(), mut why.slice_mut(0, WHY)) != 0 { fail .InvalidConfig { detail: words(why) } }
@@ -300,6 +312,9 @@ pub fn ServerTlsCtx.new(config: ServerConfig) -> ServerTlsCtx needs { bquic.nati
     errdefer c.close()
     if config.client_ca_pem is .Some(roots) && bquic.native.Native.tls_ask(c.ptr, roots.view_of(), if config.client_cert_optional { 1 } else { 0 }) != 0 {
         fail .InvalidConfig { detail: "no usable certificate in client_ca_pem" }
+    }
+    if config.client_revoked_pem is .Some(lists) && (config.client_ca_pem is .None || bquic.native.Native.tls_revoked(c.ptr, lists.view_of()) != 0) {
+        fail .InvalidConfig { detail: "no usable list in client_revoked_pem, or nobody is asked" }
     }
     c
 }

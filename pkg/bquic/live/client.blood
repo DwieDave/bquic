@@ -65,11 +65,12 @@ pub linear struct Client {
     priv to: std.sys.SocketAddr,
 }
 
-/// Connects to `remote` and waits for the end of the handshake, as long as `handshake_timeout_ms` allows.
+/// Connects to `remote` and waits for the end of the handshake, as long as `handshake_timeout_ms` allows. With `check_peer` it comes
+/// back earlier: once `peer_certs` says who the server is, and `accept_peer` or `refuse_peer` is due.
 pub fn Client.connect(remote: std.sys.SocketAddr, config: bquic.ClientConfig) -> Client needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     let c = begin(remote, config)?
     errdefer c.destroy()
-    while !c.conn.is_handshake_completed() { c.drive_once(50)? }
+    while !c.conn.is_handshake_completed() && !c.conn.awaits_word() { c.drive_once(50)? }
     c
 }
 
@@ -108,6 +109,18 @@ pub fn Client.recv_datagram(mut c: Client, mut out: std.bytes.Bytes) -> Option<u
 pub fn Client.initiate_key_update(mut c: Client) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } { c.conn.initiate_key_update(std.sys.Clock.now())? }
 
 // These send at once.
+
+/// See `bquic.Connection.accept_peer`.
+pub fn Client.accept_peer(mut c: Client) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+    c.conn.accept_peer(std.sys.Clock.now())?
+    c.flush()?
+}
+
+/// See `bquic.Connection.refuse_peer`.
+pub fn Client.refuse_peer(mut c: Client, alert: u8 = 49) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+    c.conn.refuse_peer(std.sys.Clock.now(), alert)?
+    c.flush()?
+}
 
 pub fn Client.stream_finish(mut c: Client, id: bquic.wire.StreamId) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     c.conn.stream_finish(id)?

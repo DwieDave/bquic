@@ -31,7 +31,8 @@ Measured at 0.1.0 on a busy Mac, over UDP on loopback through `line.c`: a stream
 
 Found by reading noq's tests and its functions.
 
-- Lists of certificates that were taken back, and a check of the application's own while the handshake runs. It can read `peer_certs` once a client is connected, and close.
+- A server cannot take certificates from clients without a root to check them against and leave the check to the application alone.
+- With lists of certificates that were taken back, there is no way to look up only the peer's own, or to let pass whom no list covers.
 - A congestion control of the application's own, and a log of the keys, for Wireshark.
 
 ## Where it leaves the RFCs

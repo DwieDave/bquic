@@ -19,6 +19,8 @@ pub enum ServerEvent {
     /// `accept`, `refuse`, `retry` or `ignore`, but no longer than a handshake may take. With `accept` its number becomes the
     /// connection's.
     Called { caller_id: u64, peer_addr: std.sys.SocketAddr },
+    /// Only with `TransportConfig.check_peer`: `Server.peer_certs` says who it is, and `accept_peer` or `refuse_peer` is due.
+    PeerToCheck { conn_id: u64 },
     PeerConnected { conn_id: u64, peer_addr: std.sys.SocketAddr },
     StreamOpened { conn_id: u64, stream_id: bquic.wire.StreamId },
     StreamReadable { conn_id: u64, stream_id: bquic.wire.StreamId, fin: bool },
@@ -296,6 +298,7 @@ priv fn Server.hear(mut s: Server, i: u64) needs { bquic.native.Native, std.sys.
                     s.give_tokens(i, peer_addr) ?? ()
                 }
             },
+            .PeerToCheck => s.tell(.PeerToCheck { conn_id }),
             .ScidsChanged => stale = true,
             .StreamOpened { id } => s.tell(.StreamOpened { conn_id, stream_id: id }),
             .StreamReadable { id, fin } => s.tell(.StreamReadable { conn_id, stream_id: id, fin }),
@@ -355,6 +358,11 @@ pub fn Server.negotiated_alpn(s: Server, conn_id: u64) -> Option<str> needs { bq
 /// See `bquic.Connection.peer_certs`.
 pub fn Server.peer_certs(s: Server, conn_id: u64) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } fails { bquic.Error } { s.peers[s.find(conn_id)?].conn.peer_certs() }
 pub fn Server.conn_stats(s: Server, conn_id: u64) -> bquic.ConnStats fails { bquic.Error } { s.peers[s.find(conn_id)?].conn.stats() }
+
+/// See `bquic.Connection.accept_peer`.
+pub fn Server.accept_peer(mut s: Server, conn_id: u64) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.accept_peer(std.sys.Clock.now())? }
+/// See `bquic.Connection.refuse_peer`.
+pub fn Server.refuse_peer(mut s: Server, conn_id: u64, alert: u8 = 49) needs { std.sys.Clock } fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.refuse_peer(std.sys.Clock.now(), alert)? }
 
 /// Says goodbye to one client and forgets it.
 pub fn Server.close_conn(mut s: Server, conn_id: u64, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {

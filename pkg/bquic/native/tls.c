@@ -270,6 +270,25 @@ static int shorten_ticket(SSL *ssl, void *arg) {
     return 1;
 }
 
+/* Certificates that were taken back: lists (CRLs) in PEM. From then on everybody on the way from a certificate to the root has
+ * to be on a list of whoever signed for it, as one that is still good: without such a list, or with one that has run out, the
+ * peer is refused. Before the first connection. 0 when it worked. */
+int32_t bquic_tls_revoked(void *ctx, const uint8_t *lists, size_t len) {
+    ERR_clear_error();
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    BIO *pem = pem_of(lists, len);
+    int ok = pem != NULL, count = 0;
+    for (X509_CRL *list; ok && (list = PEM_read_bio_X509_CRL(pem, NULL, NULL, NULL)); count++) {
+        ok = X509_STORE_add_crl(store, list) == 1;
+        X509_CRL_free(list);
+    }
+    /* A damaged one among good ones is a mistake, not the end. */
+    ok = ok && count > 0 && ERR_GET_REASON(ERR_peek_last_error()) == PEM_R_NO_START_LINE;
+    BIO_free(pem);
+    ERR_clear_error();
+    return ok && X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL) == 1 ? 0 : -1;
+}
+
 /* Has a server ask clients for a certificate that leads to one of `roots`, PEM. `optional`: whoever has none may come too.
  * Before its first connection. 0 when it worked. */
 int32_t bquic_tls_ask(void *ctx, const uint8_t *roots, size_t len, uint32_t optional) {
@@ -625,11 +644,13 @@ int32_t bquic_tls_peer_key(void *tls, uint8_t *out, size_t cap) {
 
 /* The certificates that prove the peer, once the handshake is complete: its own, then those up to the root that we trust, or
  * after a ticket only its own. DER, each with its length before it, 4 bytes, the lowest first. Gives the length of all and
- * writes them if there is room. 0: there are none, or nobody checked. */
-size_t bquic_tls_peer_certs(void *tls, uint8_t *out, size_t cap) {
+ * writes them if there is room. 0: there are none, or nobody checked. With `shown`, at a client: those that the server sent, checked or
+ * not. It has the key of the first; nothing else is proven. */
+size_t bquic_tls_peer_certs(void *tls, uint32_t shown, uint8_t *out, size_t cap) {
     struct tls *t = tls;
-    X509 *own = t->done && SSL_get_verify_mode(t->ssl) != SSL_VERIFY_NONE && SSL_get_verify_result(t->ssl) == X509_V_OK ? SSL_get0_peer_certificate(t->ssl) : NULL;
-    STACK_OF(X509) *chain = own ? SSL_get0_verified_chain(t->ssl) : NULL;
+    int fine = shown ? !SSL_is_server(t->ssl) : SSL_get_verify_mode(t->ssl) != SSL_VERIFY_NONE && SSL_get_verify_result(t->ssl) == X509_V_OK;
+    X509 *own = t->done && fine ? SSL_get0_peer_certificate(t->ssl) : NULL;
+    STACK_OF(X509) *chain = !own ? NULL : shown ? SSL_get_peer_cert_chain(t->ssl) : SSL_get0_verified_chain(t->ssl);
     size_t need = 0;
     for (int i = 0; own && i < (chain ? sk_X509_num(chain) : 1); i++) {
         X509 *cert = chain ? sk_X509_value(chain, i) : own;

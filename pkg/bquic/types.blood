@@ -111,6 +111,10 @@ pub struct TransportConfig {
     /// `ServerTlsCtx` for all connections. Somebody on the way can send such data a second time to another server with the
     /// same key: until `is_handshake_completed` do nothing with it that must not happen twice (RFC 9001, section 9.2).
     pub early_data: bool = false,
+    /// The application has the last word on who the peer is: after TLS has checked it, `Event.PeerToCheck` comes, and the handshake
+    /// goes on only with `accept_peer`, or ends with `refuse_peer`. Until then nothing that the peer sends can be read, except 0-RTT,
+    /// and `handshake_timeout_ms` runs on. It also comes after a ticket, and for a client that showed no certificate.
+    pub check_peer: bool = false,
     /// Lets whoever sees the packets pass measure the round trip (the spin bit: RFC 9000, section 17.4). One connection in eight
     /// does not, whatever this says, so that not doing it tells nothing. Nobody gains by it but the network.
     pub allow_spin: bool = false,
@@ -220,6 +224,9 @@ pub struct RemoteParams {
 /// What `Connection.next_event` tells.
 @derive(Copy, Eq, Show)
 pub enum Event {
+    /// Only with `check_peer`: `Connection.peer_certs` or `peer_raw_key` says who it is, and `accept_peer` or `refuse_peer` what is
+    /// to happen.
+    PeerToCheck,
     HandshakeCompleted,
     /// The peer knows that it is completed, too. A server learns both at once.
     HandshakeConfirmed,

@@ -148,6 +148,9 @@ struct Way {
 }
 
 @derive(Copy, Eq, Show)
+enum Word { Unasked, Awaited, Given }
+
+@derive(Copy, Eq, Show)
 enum Life {
     Open,
     /// We ended it and tell whoever still sends.
@@ -181,6 +184,9 @@ pub linear struct Connection {
 
     tls: Tls,
     tls_done: bool,
+    word: Word,
+    /// What the client says last in the handshake, until the application has given its word.
+    unsaid: std.bytes.Bytes,
     /// The handshake is confirmed (RFC 9001, section 4.1.2).
     confirmed: bool,
     alpn: Vec<str>,
@@ -395,7 +401,7 @@ priv fn begin(
     }
     Connection {
         role, config: config.clone(), clock: now, stopped: 0, unheard: 0, doubt_until: NEVER, began: now, life: .Open, until: NEVER, bye: .None, bye_owed: false, knocks: 0, ended: .None
-        tls: move tls, tls_done: false, confirmed: false, alpn: move alpn
+        tls: move tls, tls_done: false, word: if config.check_peer { .Unasked } else { .Given }, unsaid: std.bytes.Bytes.new(), confirmed: false, alpn: move alpn
         initial: Guard { read: .Some(bquic.wire.Keys.initial(first_dcid, !client)), write: .Some(bquic.wire.Keys.initial(first_dcid, client)) }
         handshake: Guard.new(), app: Guard.new(), zero: Guard.new(), zero_until: NEVER, tickets: std.VecDeque.new(), tokens: [], tokens_told: 0, given: [], recalled: .None, taken: .None, after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
         crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: []
@@ -556,7 +562,8 @@ fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic.n
         match news {
             .Message { level, at, len } => {
                 let l: u64 = match level { .Initial => INITIAL, .Handshake => HANDSHAKE, .App | .Early => APP }
-                let _ = c.crypto[l].out.write(c.tls.data(at, len), NEVER)
+                // With its last message a client says that it takes the server.
+                if l == HANDSHAKE && c.role is .Client && c.word != .Given { c.unsaid.push_bytes(c.tls.data(at, len)) } else { let _ = c.crypto[l].out.write(c.tls.data(at, len), NEVER) }
             },
             .Secret { level, reads, suite, at, len } => {
                 let made = bquic.wire.Keys.from_secret(suite_of(suite)?, c.tls.data(at, len)) catch { _ => fail Violation { code: 0x01, why: "a secret of the wrong length" } }
@@ -600,8 +607,42 @@ fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic.n
         let code = if alert is .Some(a) { 0x100 + a.to_u64() } else { 0x01 }
         fail Violation { code, why }
     }
-    if state is .Done && !c.tls_done { c.complete(now)? }
+    if !(state is .Done) || c.tls_done { return }
+    if c.word is .Given { c.complete(now)? } else if c.word is .Unasked {
+        c.word = .Awaited
+        c.streams.events.push_back(.PeerToCheck)
+    }
 }
+
+/// Only after `Event.PeerToCheck`: the peer is who it should be, and the handshake goes on.
+pub fn Connection.accept_peer(mut c: Connection, now_ns: u64) needs { bquic.native.Native } fails { Error } {
+    if !c.awaits_word() { fail .InvalidState { detail: "nobody waits for a word" } }
+    let now = c.tell_time(now_ns)
+    c.word = .Given
+    let _ = c.crypto[HANDSHAKE].out.write(c.unsaid.view_of(), NEVER)
+    c.unsaid.clear()
+    c.complete(now) catch { v => {
+        c.fault(v, 0, now)
+        return
+    } }
+    // Whoever sent the last datagram may be somebody else.
+    c.here = c.ways[0].local
+    c.there = c.ways[0].remote
+    c.take_held(now)?
+}
+
+/// Only after `Event.PeerToCheck`: ends the connection. The peer hears a TLS alert, `access_denied` if you name no other.
+pub fn Connection.refuse_peer(mut c: Connection, now_ns: u64, alert: u8 = 49) fails { Error } {
+    if !c.awaits_word() { fail .InvalidState { detail: "nobody waits for a word" } }
+    let now = c.tell_time(now_ns)
+    c.fault(Violation { code: 0x100 + alert.to_u64(), why: "the application does not take this peer" }, 0, now)
+}
+
+/// Whether `accept_peer` or `refuse_peer` is due.
+pub fn Connection.awaits_word(c: Connection) -> bool { c.life == .Open && c.word is .Awaited }
+
+/// Whether TLS has checked who the peer is.
+priv fn Connection.knows_peer(c: Connection) -> bool { c.tls_done || c.word is .Awaited }
 
 priv fn limits_in(p: bquic.wire.Params) -> Limits {
     Limits {
@@ -894,7 +935,7 @@ pub fn Connection.close_info(c: Connection) -> Option<CloseInfo> { c.ended.clone
 
 /// The application protocol. A server knows it once it has read the client's first message, so before its first word to the client
 /// and for 0-RTT; until the handshake is complete anybody may have written that message.
-pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done || c.role is .Server { c.tls.alpn() } else { .None } }
+pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.knows_peer() || c.role is .Server { c.tls.alpn() } else { .None } }
 
 /// The TLS name of the key exchange both agreed on, such as `X25519MLKEM768`.
 pub fn Connection.negotiated_group(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done { c.tls.group() } else { .None } }
@@ -910,12 +951,17 @@ pub fn Connection.export_keying_material(c: Connection, label: str, context: [u8
 }
 
 /// The Ed25519 key that the peer has proven to hold.
-pub fn Connection.peer_raw_key(c: Connection) -> Option<[u8; 32]> needs { bquic.native.Native } { if c.tls_done { c.tls.peer_key() } else { .None } }
+pub fn Connection.peer_raw_key(c: Connection) -> Option<[u8; 32]> needs { bquic.native.Native } { if c.knows_peer() { c.tls.peer_key() } else { .None } }
 
 /// The certificates by which the peer has proven who it is, in DER: its own first, then those up to the root that we trust. Empty
-/// until the handshake is completed, and also where nobody has proven who this is: with raw keys, with `InsecureSkipVerify`,
-/// and for a client that showed none with `client_cert_optional`. After a ticket there may be only the peer's own.
-pub fn Connection.peer_certs(c: Connection) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } { if c.tls_done { c.tls.peer_certs() } else { [] } }
+/// until the handshake is completed or `Event.PeerToCheck` came, and also where nobody has proven who this is: with raw keys, with
+/// `InsecureSkipVerify`, and for a client that showed none with `client_cert_optional`. After a ticket there may be only the peer's own.
+pub fn Connection.peer_certs(c: Connection) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } { if c.knows_peer() { c.tls.peer_certs(0) } else { [] } }
+
+/// Client: the certificates as the server sent them, checked or not. For `check_peer` with `InsecureSkipVerify`, where the application
+/// alone decides: the server has the key of the first, and nothing else about them is proven, neither its name nor who signed.
+/// After a ticket there may be only the first. Empty at a server.
+pub fn Connection.shown_certs(c: Connection) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } { if c.knows_peer() { c.tls.peer_certs(1) } else { [] } }
 
 pub fn Connection.remote_addr(c: Connection) -> Option<std.sys.SocketAddr> { .Some(c.ways[c.chief()].remote) }
 
