@@ -200,7 +200,11 @@ test "packets keep their ECN marks, and those with different marks go apart" {
         for (any, at) in [(four, four), (six, six), (four, std.sys.SocketAddr.unspecified_v6(0))] {
             let from = std.sys.bind_udp(any)?
             defer close(move from)
-            let to = std.sys.bind_udp(at)?
+            // A port that is free for `any` too: macOS gives a socket for both one that somebody else has at 127.0.0.1, unless we name it.
+            let free = std.sys.bind_udp(any)?
+            let port = std.sys.Net.local_port(free) ?? 0
+            close(move free)
+            let to = std.sys.bind_udp(at.with_port(port))?
             defer close(move to)
             std.sys.Net.set_nonblocking(to, true)?
             tune(from)
