@@ -11,7 +11,7 @@ No program has to change for it.
 
 ### Faster
 
-- BBR finds back to the rate of the line after its sender was woken late, as happens on a busy machine, and spends less time on an empty line when it looks for the shortest round trip. Measured on such a machine over 40 s, 20 pairs of runs: with a round trip of 100 ms a stream was 10 % faster than with 0.2.0 and is now 2 % ahead of iroh 1.7.0. Where the queue is deep it was 1 % faster, and is 2.5 % behind iroh; where the queue is short it was level, and is 2 % behind. A key pressed beside the stream comes back sooner than with iroh on all three, but 7 ms later than with 0.2.0 where the queue is deep, and perhaps 4 ms where it is short. The default is still CUBIC.
+- BBR finds back to the rate of the line after its sender was woken late, as happens on a busy machine, and spends less time on an empty line when it looks for the shortest round trip. Measured with the released version on such a machine, 27 December, over 40 s, 20 pairs of runs (`pairs-bquic-0.2.1.json`): with a round trip of 100 ms a stream was 10 % faster than with 0.2.0 and is now 2 % ahead of iroh 1.7.0. Where the queue is deep it was 1 % faster, and is 2.5 % behind iroh; where the queue is short it was level, and is 2 % behind. A key pressed beside the stream comes back sooner than with iroh on all three, but 7 ms later than with 0.2.0 where the queue is deep, and perhaps 4 ms where it is short. The default is still CUBIC. (This page at the tag v0.2.1 quotes an earlier run, of the same BBR before the release: 14 % at 100 ms and level with iroh, 7 % behind iroh where the queue is deep.)
 
 ## 0.2.0, 27 December 2026
 
