@@ -7,6 +7,7 @@ No program has to change for it.
 ### Mended
 
 - When a program was stopped for a few seconds while its clock went on, as a virtual machine or an app in the background may be, the connection took that time for a round trip. A lost key press then came back after 5 to 9 s, and a megabyte from there took up to 9. Now it goes on as if there had been no stop. If the stop was as long as the idle timeout, the connection ends at once; before, that took up to 65 s when an old packet was read first. Since 0.1.0. A Mac or a Linux machine that sleeps was never hit: the clock stands still there too.
+- When nothing came on any path for `path_idle_ms`, the oldest was given up first, even if the newer one had never worked in both directions. The connection was then left with a path that leads nowhere, and ended. Now a path that has worked goes only when another one has worked too. Since 0.1.0.
 
 ### Faster
 

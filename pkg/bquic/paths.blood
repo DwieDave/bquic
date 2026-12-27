@@ -324,8 +324,18 @@ fn Connection.follow(mut c: Connection, w: u64, here: std.sys.SocketAddr, there:
 
 // Time.
 
+/// Whether packets went over way `w` in both directions.
+priv fn Connection.has_worked(c: Connection, w: u64) -> bool { c.ways[w].nums.acked is .Some(_) && c.ways[w].pkt_recv > 0 }
+
+/// Whether another way is there that is no worse than `w`. One that never worked does not take the place of one that did: after a
+/// silence on all of them that one may be the only one that works again.
+priv fn Connection.has_as_good(c: Connection, w: u64) -> bool {
+    for i in 0..c.ways.len() { if i != w && c.ways[i].stage == .Open && (c.has_worked(i) || !c.has_worked(w)) { return true } }
+    false
+}
+
 priv fn Connection.way_idle_at(c: Connection, w: u64) -> u64 {
-    if !c.multi || c.config.path_idle_ms == 0 || !c.has_other(w) { return NEVER }
+    if !c.multi || c.config.path_idle_ms == 0 || !c.has_as_good(w) { return NEVER }
     std.u64.saturating_add(c.ways[w].heard_at, std.num.max(std.u64.saturating_mul(c.config.path_idle_ms, MS), std.num.min(3 * c.ways[w].net.pto(), THREE_PTO_MOST)))
 }
 
