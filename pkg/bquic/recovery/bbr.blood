@@ -27,6 +27,10 @@ const STARTUP_LOSSES: u64 = 6
 const LEAST_RTT_FOR: u64 = 10_000_000_000
 const PROBE_RTT_FOR: u64 = 200_000_000
 const EXTRA_ROUNDS: u64 = 10
+/// Not in the draft: when more than this part of what the line holds comes acknowledged at once, an end is woken late.
+const USUAL: f64 = 0.25
+/// A queue has room for much at once when so many times what the line holds has been under way without much loss.
+const ROOMY: f64 = 2.0
 /// After so many round trips without a queue the shortest one needs no probe.
 const EMPTY_ROUNDS: u64 = 10
 /// So many packets waiting are no queue, and so many lost without one are no sign of too much.
@@ -208,6 +212,9 @@ priv fn Bbr.with_headroom(b: Bbr, packet: u64) -> u64 {
     std.num.max(std.u64.saturating_sub(b.flight_long, room), 4 * packet)
 }
 
+/// Whether an end is woken late, and the line takes it if what was missed then leaves at once.
+priv fn Bbr.may_hurry(b: Bbr, packet: u64) -> bool { b.extra > b.pipe(b.bw, USUAL) && b.with_headroom(packet) >= b.pipe(b.bw, ROOMY) }
+
 priv fn Bbr.probe_rtt_window(b: Bbr, packet: u64) -> u64 {
     std.num.max(std.num.min(b.pipe(b.bw, PROBE_RTT_GAIN), b.probe_window), 4 * packet)
 }
@@ -330,11 +337,13 @@ fn Bbr.on_ack(mut b: Bbr, a: Ack, mut o: Orders) {
     }
     b.bw = std.f64.min(b.most_bw, b.bw_short)
     // Not in the draft: whoever is woken late leaves the line empty for a while, and what BBR then measures is less than the line
-    // carries. At exactly that rate it never finds back, so it goes faster until as much is under way again as the line holds. Not
-    // after a loss, until the next Refill: there it is to step back, and a short queue would overflow twice as often.
+    // carries. At exactly that rate it never finds back, so it goes faster until as much is under way again as the line holds. Much
+    // faster where that is known to happen: a peer's window that was used up late is otherwise not used again in time. Not where the
+    // queue is short, it would cost a fifth of the stream there. And not after a loss, until the next Refill: there it is to step back.
+    let hurry = b.may_hurry(a.packet)
     let calm = b.bw_short == std.f64.INFINITY && !a.recovering
-    let behind = b.phase is .Cruise && calm && a.in_flight < b.pipe(b.bw, 1.0)
-    b.set_rate(if behind { UP_GAIN } else { b.pace }, mut o)
+    let behind = calm && a.in_flight < b.pipe(b.bw, 1.0) && (b.phase is .Cruise || hurry && b.phase is .Refill | .Up)
+    b.set_rate(if !behind { b.pace } else if hurry { STARTUP_GAIN } else { UP_GAIN }, mut o)
     o.quantum = quantum(o.rate, a.packet)
     b.set_window(a, mut o)
 }
@@ -537,7 +546,10 @@ priv fn Bbr.check_probe_rtt(mut b: Bbr, a: Ack, mut o: Orders) {
             }
         } else {
             if b.round_start { b.probe_round_done = true }
-            if b.probe_round_done { b.check_probe_rtt_done(a, mut o) }
+            // Not in the draft: once a round trip is as short as the shortest, the line is empty and there is nothing more to learn.
+            let seen = a.has && b.empty
+            if seen { b.probe_done_at = std.num.min(b.probe_done_at, a.now - 1) }
+            if seen || b.probe_round_done { b.check_probe_rtt_done(a, mut o) }
         }
     }
     if a.has { b.idle_restart = false }
