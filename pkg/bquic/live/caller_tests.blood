@@ -201,6 +201,33 @@ test "a server at all addresses answers from the one that was called" {
     }
 }
 
+test "a server at one address answers from there, and a client that is free to leave from any goes on when its network changes" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        // On Linux not the one that the system would choose by itself.
+        let s = Server.bind(std.sys.SocketAddr.parse(if std.os.linux() { "127.0.0.2:0" } else { "127.0.0.1:0" })?, test_server_cfg(bquic.TransportConfig {}, ["h3"]))?
+        defer s.close()
+        let c = begin(s.local_addr(), test_client_cfg(bquic.TransportConfig {}, ["h3"]))?
+        defer c.destroy()
+        let .PeerConnected { conn_id, .. } = next_of(mut s, mut c)? else { fail bquic.Error.InvalidState { detail: "something else" } }
+        assert s.peers[0].conn.addressed().0 == s.local_addr() && c.conn.addressed().1 == s.local_addr()
+        for word in ["before", "after"] {
+            if word == "after" { c.conn.network_changed([], std.sys.Clock.now())? }
+            let id = s.open_uni_stream(conn_id)?
+            let _ = s.stream_write(conn_id, id, word, true)?
+            let (got, until, done) = (std.bytes.Bytes.new(), std.sys.Clock.now() + 5_000 * MS, false)
+            while !done && std.sys.Clock.now() < until {
+                s.drive_once(0)?
+                c.drive_once(1)?
+                if (try c.stream_read(id, mut got, 100)) is .Ok(r) { done = r.fin }
+            }
+            assert done && got.to_str()? == word
+        }
+        assert c.conn.addressed().0 == c.local_addr() && is_everywhere(c.local_addr())
+    }
+}
+
+priv fn is_everywhere(a: std.sys.SocketAddr) -> bool { a == std.sys.SocketAddr.unspecified(a.port()) }
+
 test "a client without connection ids of its own talks to a server" {
     provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let s = server_with(false, 1_000)?

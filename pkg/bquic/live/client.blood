@@ -20,12 +20,13 @@ linear struct Port {
     more: bool = false,
 }
 
-fn Port.open(at: std.sys.SocketAddr) -> Port needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { bquic.Error } {
+/// `tells_local`: as for `bquic.tune`.
+fn Port.open(at: std.sys.SocketAddr, tells_local: bool) -> Port needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { bquic.Error } {
     let fd = std.sys.bind_udp(at) catch { e => fail io(e) }
     errdefer std.sys.Net.close_quiet(move fd)
     if std.sys.Net.native_fd(fd) is .None { fail .IoError { detail: "this needs the system's own sockets" } }
     std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
-    bquic.tune(fd)
+    bquic.tune(fd, tells_local)
     let here = at.with_port(std.sys.Net.local_port(fd) catch { e => fail io(e) })
     let poller = std.sys.Poll.open() catch { e => fail io(e) }
     errdefer std.sys.Poll.close(mut poller) ?? ()
@@ -75,7 +76,7 @@ pub fn Client.connect(remote: std.sys.SocketAddr, config: bquic.ClientConfig) ->
 }
 
 priv fn begin(remote: std.sys.SocketAddr, config: bquic.ClientConfig) -> Client needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
-    let port = Port.open(if remote.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) })?
+    let port = Port.open(if remote.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }, false)?
     errdefer port.close()
     let tls = bquic.ClientTlsCtx.new(config)?
     errdefer tls.close()

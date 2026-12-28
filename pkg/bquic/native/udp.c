@@ -123,13 +123,25 @@ void bquic_whole_udp_fd(int32_t fd) {
 #endif
 }
 
-int32_t bquic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
+/* Whether packets may come to several addresses of ours at `fd`. One that is bound to an address has only that. */
+static int bq_is_everywhere(int32_t fd) {
+    struct sockaddr_storage at;
+    socklen_t len = sizeof(at);
+    if (getsockname(fd, (struct sockaddr *)&at, &len) != 0) return 1;
+    if (at.ss_family == AF_INET) return ((struct sockaddr_in *)&at)->sin_addr.s_addr == htonl(INADDR_ANY);
+    return at.ss_family != AF_INET6 || IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)&at)->sin6_addr);
+}
+
+int32_t bquic_tune_udp_fd(int32_t fd, uint32_t buf_bytes, int32_t tells) {
     if (fd < 0) return BQ_ERR_INVALID_ARG;
     int on = 1;
     (void)setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &on, sizeof(on));
     (void)setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &on, sizeof(on));
-    (void)setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on));
-    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on));
+    /* It costs something with every packet. */
+    if (tells && bq_is_everywhere(fd)) {
+        (void)setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on));
+        (void)setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on));
+    }
 #ifdef __linux__
     /* Packets that came one after the other and are alike are handed over as one piece, for bquic_udp_recv_batch to cut. */
     (void)setsockopt(fd, IPPROTO_UDP, UDP_GRO, &on, sizeof(on));

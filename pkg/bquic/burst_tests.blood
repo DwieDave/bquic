@@ -278,13 +278,13 @@ test "a packet says at which of our addresses it came, and the answer leaves fro
     }
 }
 
-test "packets from different addresses of ours go apart, and a socket with one address tells it too" {
+test "packets from different addresses of ours go apart, and only a socket that can have several is told at which one" {
     provide { std.sys.Host, bquic.native.Native } {
         let b = packets([300, 300, 300], std.sys.SocketAddr.localhost(1))
         b.locals[2] = raw_addr_of(std.sys.SocketAddr.localhost(9))
         assert b.alike(0) == 2
         assert raw_source_of(std.sys.SocketAddr.unspecified(5)).family == 0 && raw_source_of(std.sys.SocketAddr.unspecified_v6(5)).family == 0
-        // Bound to an address and told the same one.
+        // Bound to an address: that is it, and the system need not say so with each packet.
         let (from, to) = (udp()?, udp()?)
         defer close(move from)
         defer close(move to)
@@ -293,7 +293,24 @@ test "packets from different addresses of ours go apart, and a socket with one a
         assert one_at(to, place(to)?)? == (place(to)?, place(from)?)
         tune(to)
         send_one(from, "x", place(from)?, place(to)?)
-        assert one_at(to, std.sys.SocketAddr.unspecified(place(to)?.port()))? == (place(to)?, place(from)?)
+        assert one_at(to, place(to)?)? == (place(to)?, place(from)?)
+        send_one(from, "x", place(from)?, place(to)?)
+        let any = std.sys.SocketAddr.unspecified(place(to)?.port())
+        assert one_at(to, any)? == (any, place(from)?)
+        // Bound to all of them: it is told, unless its owner does not want to know.
+        for tells in [true, false] {
+            for here in [std.sys.SocketAddr.unspecified(0), std.sys.SocketAddr.unspecified_v6(0)] {
+                let shared = std.sys.bind_udp(here)?
+                defer close(move shared)
+                std.sys.Net.set_nonblocking(shared, true)?
+                tune(shared, tells)
+                let (all, one) = (here.with_port(std.sys.Net.local_port(shared)?), if here.is_v4() { std.sys.SocketAddr.localhost(0) } else { std.sys.SocketAddr.localhost_v6(0) })
+                let peer = std.sys.bind_udp(one)?
+                defer close(move peer)
+                let _ = std.sys.Net.send_to(peer, one.with_port(all.port()), "x")?
+                assert one_at(shared, all)?.0 == if tells { one.with_port(all.port()) } else { all }
+            }
+        }
     }
 }
 
@@ -325,10 +342,12 @@ priv fn send_64(fd: std.os.Fd, size: u64, ecn: u8, to: std.sys.SocketAddr) needs
 
 test "what comes in pieces is cut into the packets that were sent" {
     provide { std.sys.Host, bquic.native.Native } {
-        let (one, other, to) = (udp()?, udp()?, udp()?)
+        // At all addresses, so that the system says with each piece at which it came.
+        let (one, other, to) = (udp()?, udp()?, std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?)
         defer close(move one)
         defer close(move other)
         defer close(move to)
+        std.sys.Net.set_nonblocking(to, true)?
         tune(one)
         tune(other)
         tune(to)

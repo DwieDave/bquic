@@ -503,7 +503,7 @@ priv fn Connection.seal_early(mut c: Connection, w: u64, l: u64, mut out: std.by
         let _ = bquic.wire.put_long_header(mut out, .Handshake, dcid, scid, b"", pn, len)
         if c.handshake.write is .Some(k) { k.seal(0, pn, len, start, c.scraps[l].view_of(), b"", b"", mut out) }
     }
-    c.count_frames(w, l)
+    c.count_noted(w, l)
     if c.trace.on { c.log_sent(w, l, pn, dcid, out.len() - start, 0, false, now) }
     let eliciting = wants_answer(c.notes[l])
     c.early[l].log.open()
@@ -534,7 +534,7 @@ priv fn Connection.seal_app(mut c: Connection, w: u64, tail: Option<(u64, Piece)
     } else if c.app.write is .Some(k) {
         c.seal_with(k, w, pn, len, start, tail, mut out)
     }
-    c.count_frames(w, APP)
+    c.count_noted(w, APP)
     if c.trace.on { c.log_sent(w, APP, pn, c.ways[w].theirs[0].cid, out.len() - start, if tail is .Some((_, p)) { p.len } else { 0 }, false, now) }
     let eliciting = wants_answer(c.notes[APP])
     c.ways[w].nums.log.open()

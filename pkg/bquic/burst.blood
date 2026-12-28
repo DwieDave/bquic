@@ -161,9 +161,13 @@ pub fn Burst.piece(b: Burst, i: u64, n: u64) -> [u8] from { b } { b.bytes.view_o
 ///
 /// From then on read it with `Burst.receive` only: Linux hands packets that are alike over as one piece, which others would
 /// take for a single packet.
-pub fn tune(fd: std.os.Fd) needs { bquic.native.Native } {
+///
+/// `tells_local`: a socket at 0.0.0.0 or [::] is told with each packet at which of our addresses it came, for `Burst.local`. A
+/// server there needs that to answer from the address that was called. Whoever never asks `Burst.local` passes false, which
+/// makes every packet cheaper.
+pub fn tune(fd: std.os.Fd, tells_local: bool = true) needs { bquic.native.Native } {
     bquic.native.Native.whole_udp_fd(fd.borrow().raw_fd())
-    let _ = bquic.native.Native.tune_udp_fd(fd.borrow().raw_fd(), SOCKET_BYTES)
+    let _ = bquic.native.Native.tune_udp_fd(fd.borrow().raw_fd(), SOCKET_BYTES, if tells_local { 1 } else { 0 })
 }
 
 /// Who is at the other end of a TCP connection. `std.sys.Net` does not say.
@@ -214,7 +218,7 @@ pub fn beside(fd: std.os.Fd, to: std.sys.SocketAddr) -> Option<std.os.Fd> needs 
     let made = bquic.native.Native.udp_beside(fd.borrow().raw_fd(), mut raw)
     if made < 0 { return .None }
     let own = std.os.from_raw(made)
-    tune(own)
+    tune(own, false)
     .Some(move own)
 }
 

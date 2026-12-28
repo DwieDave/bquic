@@ -47,7 +47,8 @@ pub shareable extern service Native {
 
     // UDP. 0 when it worked; -1: what was asked for can't be, which says nothing about the socket.
     pub fn whole_udp_fd(fd: i32) = "bquic_whole_udp_fd"
-    pub fn tune_udp_fd(fd: i32, buf_bytes: u32) -> i32 = "bquic_tune_udp_fd"
+    /// `tells`: 1 where the system shall say with each packet at which address of ours it came.
+    pub fn tune_udp_fd(fd: i32, buf_bytes: u32, tells: i32) -> i32 = "bquic_tune_udp_fd"
     /// A socket on the port of `fd` for `remote` alone, or -1.
     pub fn udp_beside(fd: i32, mut remote: Addr) -> i32 = "bquic_udp_beside"
     pub fn peer_of_fd(fd: i32, mut out: Addr) -> i32 = "bquic_peer_of_fd"
