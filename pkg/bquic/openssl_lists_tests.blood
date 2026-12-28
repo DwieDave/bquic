@@ -122,6 +122,28 @@ nUlY7UK1gLv82VwAmQIgB/P5JseLISTR1yT8SksVE9meTr0pDBvdNflHlM5mTSc=
 -----END X509 CRL-----
 """
 
+// The same two, newer than the true list, and they name the client.
+priv const FORGED_CLIENT: str = """
+-----BEGIN X509 CRL-----
+MIIBBDCBqgIBATAKBggqhkjOPQQDAjAjMSEwHwYDVQQDDBhBIG1pZGRsZSBtYWRl
+IGJ5IG9wZW5zc2wXDTI2MDYwMTAwMDAwMFoYDzIxMjUxMjMxMjM1OTU5WjAjMCEC
+AiACFw0yNjEyMjgyMzA5MzRaMAwwCgYDVR0VBAMKAQGgLzAtMB8GA1UdIwQYMBaA
+FPOxToffmgOPOY5cL+/UDdFTfcJOMAoGA1UdFAQDAgECMAoGCCqGSM49BAMCA0kA
+MEYCIQDo/bwX0t6am2qOB2suQeCPnT1NepMGdq+ldVNSOWIf/AIhAOcsFwVUGzEk
+qafjawM9hmxnJVq7WPl+0wh8EbYL8GqJ
+-----END X509 CRL-----
+"""
+
+priv const FORGED_CLIENT_PLAIN: str = """
+-----BEGIN X509 CRL-----
+MIHjMIGJAgEBMAoGCCqGSM49BAMCMCMxITAfBgNVBAMMGEEgbWlkZGxlIG1hZGUg
+Ynkgb3BlbnNzbBcNMjYwNjAxMDAwMDAwWhgPMjEyNTEyMzEyMzU5NTlaMCMwIQIC
+IAIXDTI2MTIyODIzMDkzNFowDDAKBgNVHRUEAwoBAaAOMAwwCgYDVR0UBAMCAQIw
+CgYIKoZIzj0EAwIDSQAwRgIhAJ97UBG9vIdbY3cJvglqcMVevGn7S7hwlKUj532X
+FAORAiEA0NGI0N1MlBuFVbzaSP/aehg+a6GQOplWSwlr5H3nR9k=
+-----END X509 CRL-----
+"""
+
 priv fn all_of(a: str, b: str) -> std.bytes.Bytes {
     let out = text(a)
     out.push_str("\n")
@@ -160,4 +182,25 @@ test "lists made by openssl say the same to us as to openssl" {
         assert heard_with(all_of(CA_NOBODY, FORGED))? == 0x130
         assert heard_with(all_of(CA_NOBODY, FORGED_PLAIN))? == 0x133
     }
+}
+
+test "a list in somebody else's name takes back none of their certificates" {
+    provide { bquic.native.Native } {
+        for false_first in [true, false] {
+            // By the id of the key in it, it is not from there, so the true one counts.
+            let (one, other) = if false_first { (FORGED_CLIENT, MIDDLE_NOBODY) } else { (MIDDLE_NOBODY, FORGED_CLIENT) }
+            assert heard_with(both_and(one, other))? == 0
+            // Without that id only the signature tells: decrypt_error for all below that name, but nobody counts as taken back.
+            let (one, other) = if false_first { (FORGED_CLIENT_PLAIN, MIDDLE_NOBODY) } else { (MIDDLE_NOBODY, FORGED_CLIENT_PLAIN) }
+            assert heard_with(both_and(one, other))? == 0x133
+        }
+    }
+}
+
+/// The root's list and these two.
+priv fn both_and(a: str, b: str) -> std.bytes.Bytes {
+    let out = all_of(CA_NOBODY, a)
+    out.push_str("\n")
+    out.push_str(b)
+    out
 }

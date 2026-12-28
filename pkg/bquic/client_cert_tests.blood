@@ -748,3 +748,47 @@ test "nor is a certificate, in a chain or among the roots" {
         assert taken == [false, false]
     }
 }
+
+test "a list by somebody who is no root of ours touches only those whom that one signed for" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        // It names the client's number. Right signature or not, the one between is not here to compare.
+        for by in [MIDDLE, ROOT_B] {
+            let list = pem("X509 CRL", signed_by(by, body_of(unwrapped(list_of(MIDDLE, ME, 1, DAY))?.view_of()).view_of()).view_of())
+            // Below the root itself, below the one between.
+            for (above, code) in [(ROOT_A, 0u64), (MIDDLE, if by == MIDDLE { 0x12c } else { 0x133 })] {
+                let server = ServerConfig { client_revoked_pem: .Some(both(list_of(ROOT_A, NOBODY, 3, DAY), list)), ..server_that_asks(false) }
+                let client = shows(cert(ME, above, FOR_CLIENTS, DAY).view_of())
+                if above == MIDDLE { client.cert_pem = both(client.cert_pem, middle_pem(DAY)) }
+                let p = meet_with(server, client)?
+                defer p.part()
+                if code == 0 { p.shake_hands()? } else {
+                    let got = p.refusal()
+                    assert got == code
+                }
+            }
+            // With that one's certificate among the roots a false list does not even come in.
+            let known = both(root_pem(ROOT_A), middle_pem(DAY))
+            let made = try ServerTlsCtx.new(ServerConfig { client_ca_pem: .Some(known), client_revoked_pem: .Some(list), ..server_that_asks(false) })
+            let taken = made.is_ok()
+            if move made is .Ok(x) { x.close() }
+            assert taken == (by == MIDDLE)
+        }
+    }
+}
+
+test "a file that ends within the first line of its last list is not whole, and a comment does no harm" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (old, named) = (list_of(ROOT_A, NOBODY, 3, DAY), list_of(ROOT_A, ME, 1, DAY).to_str()?)
+        for n in 1..=named.find("\n")? {
+            let cut = both(old, std.bytes.Bytes.new())
+            cut.push_str(named[0..n])
+            let made = try ServerTlsCtx.new(ServerConfig { client_revoked_pem: .Some(cut), ..server_that_asks(false) })
+            let taken = made.is_ok()
+            if move made is .Ok(x) { x.close() }
+            assert !taken
+        }
+        let said = std.bytes.Bytes.new()
+        said.push_str("Of our root - a list\n# ------\n")
+        ServerTlsCtx.new(ServerConfig { client_revoked_pem: .Some(both(said, old)), ..server_that_asks(false) })?.close()
+    }
+}

@@ -160,11 +160,13 @@ static void explain(uint8_t *why, size_t cap, const char *what) {
 }
 
 /* How many blocks a file in PEM has, -1 when it is damaged. OpenSSL goes on without a word over a block whose first line is spoiled.
- * So each five dashes in a row have to belong to the first or last line of a block; all else between blocks is a comment. */
+ * So each five dashes in a row, and each line that begins with a dash, have to belong to the first or last line of a block; all else
+ * between blocks is a comment. note: a file that was cut exactly between two blocks looks whole. */
 static int blocks_of(const uint8_t *pem, size_t len) {
-    size_t edges = 0;
+    size_t edges = 0, lines = 0;
     for (size_t i = 0, run = 0; i <= len; i++) {
         if (i < len && pem[i] == '-') {
+            lines += i == 0 || pem[i - 1] == '\n' || pem[i - 1] == '\r';
             run++;
             continue;
         }
@@ -181,7 +183,7 @@ static int blocks_of(const uint8_t *pem, size_t len) {
         OPENSSL_free(head);
         OPENSSL_clear_free(data, (size_t)data_len); /* it may be a key */
     }
-    int whole = b && ERR_GET_REASON(ERR_peek_last_error()) == PEM_R_NO_START_LINE && edges == 4 * (size_t)blocks;
+    int whole = b && ERR_GET_REASON(ERR_peek_last_error()) == PEM_R_NO_START_LINE && edges == 4 * (size_t)blocks && lines == 2 * (size_t)blocks;
     BIO_free(b);
     ERR_clear_error();
     return whole ? blocks : -1;
