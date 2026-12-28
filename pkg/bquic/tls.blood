@@ -299,8 +299,9 @@ pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { bquic.nati
     if config.revoked_pem is .Some(lists) { mark = digest_of([b"revoked", mark, lists.view_of()]) }
     let c = ClientTlsCtx { ptr: cert_ctx(0, if verify { 1 } else { 0 }, roots.view_of(), b"", config.alpn)?, verify, mark, alpn: config.alpn.clone() }
     errdefer c.close()
-    if config.revoked_pem is .Some(lists) && (!verify || bquic.native.Native.tls_revoked(c.ptr, lists.view_of()) != 0) {
-        fail .InvalidConfig { detail: "no usable list in revoked_pem, or nobody checks" }
+    if config.revoked_pem is .Some(lists) {
+        if !verify { fail .InvalidConfig { detail: "revoked_pem, but nobody checks" } }
+        add_lists(c.ptr, lists.view_of())?
     }
     if !config.cert_pem.is_empty() || !config.key_pem.is_empty() {
         let why = std.bytes.Bytes.zeroed(WHY)
@@ -320,11 +321,22 @@ pub fn ServerTlsCtx.new(config: ServerConfig) -> ServerTlsCtx needs { bquic.nati
     c
 }
 
+priv fn add_lists(ctx: std.ffi.MutPtr<u8>, pem: [u8]) needs { bquic.native.Native } fails { Error } {
+    match bquic.native.Native.tls_revoked(ctx, pem) {
+        0 => {},
+        -2 => fail .InvalidConfig { detail: "a list of revoked certificates that was not signed by whom it names" },
+        _ => fail .InvalidConfig { detail: "no list of revoked certificates, a damaged one, or something else in the same file" },
+    }
+}
+
 /// More lists as in `ServerConfig.client_revoked_pem`, for all handshakes from now on, also at a server that had none. Of two lists by
-/// the same signer the newer one counts. Tickets from before do not count any more. Who is connected stays so.
+/// the same signer the newer one counts. Tickets from before do not count any more. Who is connected stays so. When it fails, nothing
+/// has changed. The signature of a list is checked here only if its signer is in `client_ca_pem`: one by somebody between a root and
+/// the clients is worth adding there too, for a false one shuts out all whom they signed for.
 pub fn ServerTlsCtx.add_revoked(mut c: ServerTlsCtx, pem: [u8]) needs { bquic.native.Native } fails { Error } {
     // note: OpenSSL keeps the old lists too, until the context goes.
-    if !c.asks || bquic.native.Native.tls_revoked(c.ptr, pem) != 0 { fail .InvalidConfig { detail: "no usable list of revoked certificates, or no client_ca_pem to ask clients for any" } }
+    if !c.asks { fail .InvalidConfig { detail: "lists of revoked certificates, but no client_ca_pem to ask clients for any" } }
+    add_lists(c.ptr, pem)?
     c.lists = digest_of([c.lists, pem])
 }
 

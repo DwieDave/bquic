@@ -5,10 +5,12 @@
 ### Look at your code
 
 - A `match` over events has a new case: `PeerToCheck`, from a connection and from `Server`. It comes only with `check_peer`.
+- A file in PEM with a damaged block is refused, also when others in it are whole: certificates, roots, keys. Before, a block whose first line was damaged was passed over without a word, so that a root or a certificate of the chain was missing. Comments between blocks may stay, unless they have exactly five dashes in a row.
+- `tune` makes the system name the address that a packet came to only at a socket on 0.0.0.0 or [::]. At any other, `Burst.local` gives the `here` that you pass, so pass what the socket is bound to.
 
 ### New
 
-- **Certificates that were taken back:** `ClientConfig.revoked_pem` and `ServerConfig.client_revoked_pem` take lists (CRLs) in PEM. Whoever is on one is refused in the handshake. Everybody on the way to the root is looked up, and whoever there is no list for is refused too, as with noq. Unlike noq, a list that has run out counts as none unless you give a newer one; noq takes it unless told otherwise. noq can also be told to look up only the peer's own certificate, or to let pass whom no list covers; bquic cannot. A server takes newer lists while it runs, with `add_revoked`; noq needs a new configuration for that.
+- **Certificates that were taken back:** `ClientConfig.revoked_pem` and `ServerConfig.client_revoked_pem` take lists (CRLs) in PEM. Whoever is on one is refused in the handshake. Everybody on the way to the root is looked up, and whoever there is no list for is refused too, as with noq. Unlike noq, a list that has run out counts as none unless you give a newer one; noq takes it unless told otherwise. noq can also be told to look up only the peer's own certificate, or to let pass whom no list covers; bquic cannot. A server takes newer lists while it runs, with `add_revoked`; noq needs a new configuration for that. A file with anything damaged in it is refused, and so is a list with a wrong signature if its signer is among the roots you gave; the server then goes on as before.
 - **The application's own check:** with `TransportConfig.check_peer` the handshake stops at `Event.PeerToCheck` until the application calls `accept_peer` or `refuse_peer`. The peer that is refused hears a TLS alert, `access_denied` unless you name another. noq calls a function of the application instead, and the handshake waits inside it. With bquic the connection goes on meanwhile, so the answer may come from a disk or another server, as long as `handshake_timeout_ms` and the idle timeout allow; after that both calls fail with `Timeout`. Three more differences: bquic asks again after a ticket, noq does not. A server can only check certificates that lead to its `client_ca_pem`, or raw keys. A client that wants to decide alone sets `InsecureSkipVerify` and reads `Connection.shown_certs`, also new.
 
 ### Mended
@@ -16,6 +18,10 @@
 - A client that had sent something and waited for the server to confirm the handshake asked again about every round trip, for as long as the server took. In our simulation, with a round trip of 10 ms, it sent 478 packets in 5 s. Now it waits twice as long each time, up to two seconds: 20 packets in 8 s. All versions before this one have the fault. Where packets are lost and the client's own application takes time over its check, a handshake can in turn end later than before, by up to 0.7 s in our simulation with four of ten packets lost.
 - A handshake could still end well after `handshake_timeout_ms`: when a program had been stopped for longer than that and then read what had come before it asked the clock. Keys and certificates were checked all the same. All versions before this one have the fault.
 - Packets that came before their keys were acknowledged as if they had just arrived. The time they waited then counted as part of the round trip at the sender. Since 0.1.0.
+
+### Faster
+
+- Packets cost a little less work: those that go out are not read a second time to count their frames, and `tune(fd, false)` spares a client on 0.0.0.0 or [::] the question at which address each packet came. For a key press alone we counted about 2 % fewer instructions at each end. 0.2.0 had brought about 5.5 % more than 0.1.2, so most of that is still there.
 
 ## 0.2.1, 27 December 2026
 

@@ -159,6 +159,37 @@ static void explain(uint8_t *why, size_t cap, const char *what) {
     ERR_clear_error();
 }
 
+/* How many blocks a file in PEM has, -1 when it is damaged. OpenSSL goes on without a word over a block whose first line is spoiled.
+ * So each five dashes in a row have to belong to the first or last line of a block; all else between blocks is a comment. */
+static int blocks_of(const uint8_t *pem, size_t len) {
+    size_t edges = 0;
+    for (size_t i = 0, run = 0; i <= len; i++) {
+        if (i < len && pem[i] == '-') {
+            run++;
+            continue;
+        }
+        edges += run == 5;
+        run = 0;
+    }
+    int blocks = 0;
+    char *name, *head;
+    unsigned char *data;
+    long data_len;
+    BIO *b = BIO_new_mem_buf(pem, (int)len);
+    for (; b && PEM_read_bio(b, &name, &head, &data, &data_len) == 1; blocks++) {
+        OPENSSL_free(name);
+        OPENSSL_free(head);
+        OPENSSL_clear_free(data, (size_t)data_len); /* it may be a key */
+    }
+    int whole = b && ERR_GET_REASON(ERR_peek_last_error()) == PEM_R_NO_START_LINE && edges == 4 * (size_t)blocks;
+    BIO_free(b);
+    ERR_clear_error();
+    return whole ? blocks : -1;
+}
+
+/* NULL also for a damaged one. */
+static BIO *pem_of(const uint8_t *pem, size_t len) { return len && len <= 1 << 24 && blocks_of(pem, len) > 0 ? BIO_new_mem_buf(pem, (int)len) : NULL; }
+
 /* The next certificate in `pem`. NULL: that was all, or, with `*bad` set, it is none. */
 static X509 *next_cert(BIO *pem, int *bad) {
     X509 *cert = PEM_read_bio_X509(pem, NULL, NULL, NULL);
@@ -220,10 +251,9 @@ void *bquic_tls_ctx_cert(uint32_t is_server, uint32_t verify, const uint8_t *cer
         return NULL;
     }
     SSL_CTX *ctx = new_ctx(is_server, alpn, alpn_len, &x);
-    BIO *a = BIO_new_mem_buf(certs_len ? certs : (const uint8_t *)"", (int)certs_len);
-    BIO *b = BIO_new_mem_buf(key_len ? key : (const uint8_t *)"", (int)key_len);
-    int ok = ctx && a && b && (is_server ? use_chain(ctx, a, b) : !verify || (certs_len ? use_roots(ctx, a) : use_system_roots(ctx)));
-    if (!ok) explain(why, why_cap, "no usable certificate");
+    BIO *a = pem_of(certs, certs_len), *b = pem_of(key, key_len);
+    int ok = ctx && (is_server ? a && b && use_chain(ctx, a, b) : !verify || (certs_len ? a && use_roots(ctx, a) : use_system_roots(ctx)));
+    if (!ok) explain(why, why_cap, "no usable certificate or key, or a damaged one among them");
     BIO_free(a);
     BIO_free(b);
     if (!ok) {
@@ -236,15 +266,13 @@ void *bquic_tls_ctx_cert(uint32_t is_server, uint32_t verify, const uint8_t *cer
     return ctx;
 }
 
-static BIO *pem_of(const uint8_t *pem, size_t len) { return len && len <= 1 << 24 ? BIO_new_mem_buf(pem, (int)len) : NULL; }
-
 /* A client's own certificate, those that lead to a root, and its key, to show when the server asks. PEM. Before its first
  * connection. 0 when it worked, or `why` has the reason. */
 int32_t bquic_tls_show(void *ctx, const uint8_t *certs, size_t certs_len, const uint8_t *key, size_t key_len, uint8_t *why, size_t why_cap) {
     ERR_clear_error();
     BIO *a = pem_of(certs, certs_len), *b = pem_of(key, key_len);
     int ok = a && b && use_chain(ctx, a, b);
-    if (!ok) explain(why, why_cap, "a certificate and its key belong together");
+    if (!ok) explain(why, why_cap, "a certificate and its key belong together, and neither may be damaged");
     BIO_free(a);
     BIO_free(b);
     /* The roots are for the other side only. */
@@ -270,23 +298,46 @@ static int shorten_ticket(SSL *ssl, void *arg) {
     return 1;
 }
 
+/* Whether `list` is from whom it says, if that is one of `store`. Of others the certificate comes with the handshake only, and there
+ * OpenSSL checks it: until then nobody can tell, and nobody whom they signed for gets in past a false one. */
+static int is_signed(X509_STORE *store, X509_CRL *list) {
+    X509_STORE_CTX *look = X509_STORE_CTX_new();
+    int ok = look && X509_STORE_CTX_init(look, store, NULL, NULL) == 1;
+    STACK_OF(X509) *by = ok ? X509_STORE_CTX_get1_certs(look, X509_CRL_get_issuer(list)) : NULL;
+    int n = by ? sk_X509_num(by) : 0;
+    if (n > 0) ok = 0;
+    for (int i = 0; i < n && !ok; i++) ok = X509_CRL_verify(list, X509_get0_pubkey(sk_X509_value(by, i))) == 1;
+    sk_X509_pop_free(by, X509_free);
+    X509_STORE_CTX_free(look);
+    return ok;
+}
+
 /* Certificates that were taken back: lists (CRLs) in PEM. From then on everybody on the way from a certificate to the root has
  * to be on a list of whoever signed for it, as one that is still good: without such a list, or with one that has run out, the
- * peer is refused. Before the first connection. 0 when it worked. */
+ * peer is refused. At any time, for the handshakes after it. 0 when it worked. If not, nothing has changed: -2 for a list that was
+ * not signed by the one of `ctx`'s roots that it names, -1 for all else, such as a file with anything but whole lists in it. */
 int32_t bquic_tls_revoked(void *ctx, const uint8_t *lists, size_t len) {
     ERR_clear_error();
     X509_STORE *store = SSL_CTX_get_cert_store(ctx);
     BIO *pem = pem_of(lists, len);
-    int ok = pem != NULL, count = 0;
-    for (X509_CRL *list; ok && (list = PEM_read_bio_X509_CRL(pem, NULL, NULL, NULL)); count++) {
-        ok = X509_STORE_add_crl(store, list) == 1;
-        X509_CRL_free(list);
+    STACK_OF(X509_CRL) *all = sk_X509_CRL_new_null();
+    int rc = pem && all ? 0 : -1;
+    for (X509_CRL *list; !rc && (list = PEM_read_bio_X509_CRL(pem, NULL, NULL, NULL));) {
+        if (!sk_X509_CRL_push(all, list)) {
+            X509_CRL_free(list);
+            rc = -1;
+        } else if (!is_signed(store, list)) {
+            rc = -2;
+        }
     }
-    /* A damaged one among good ones is a mistake, not the end. */
-    ok = ok && count > 0 && ERR_GET_REASON(ERR_peek_last_error()) == PEM_R_NO_START_LINE;
+    if (!rc && sk_X509_CRL_num(all) != blocks_of(lists, len)) rc = -1;
+    for (int i = 0; !rc && i < sk_X509_CRL_num(all); i++)
+        if (X509_STORE_add_crl(store, sk_X509_CRL_value(all, i)) != 1) rc = -1; /* only without memory */
+    if (!rc && X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL) != 1) rc = -1;
+    sk_X509_CRL_pop_free(all, X509_CRL_free);
     BIO_free(pem);
     ERR_clear_error();
-    return ok && X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL) == 1 ? 0 : -1;
+    return rc;
 }
 
 /* Has a server ask clients for a certificate that leads to one of `roots`, PEM. `optional`: whoever has none may come too.
