@@ -1,0 +1,20 @@
+/// A handshake with a server that is stopped for longer than a handshake may take, just before it hears the client's last word.
+namespace bquic
+
+test "a handshake that comes to its end only after its time does not count, whatever a program that was stopped does first" {
+    provide { bquic.native.Native } {
+        for reads_first in [false, true] {
+            let p = pair_up(TransportConfig { handshake_timeout_ms: 3_000 }, Line {}, 1, "echo", "echo")?
+            defer p.part()
+            while !p.ends[0].is_handshake_completed() { let _ = p.step()? }
+            let last = std.bytes.Bytes.new()
+            assert p.ends[0].write_packet(mut last, p.now)? > 0
+            p.now += 5_000 * MS
+            if !reads_first { let _ = try p.ends[1].handle_expiry(p.now) }
+            let _ = try p.ends[1].read_packet(last.view_of(), end_at(1), end_at(0), p.now)
+            assert !p.ends[1].is_handshake_completed()
+            let _ = try p.ends[1].handle_expiry(p.now)
+            assert p.ends[1].is_closed()
+        }
+    }
+}
