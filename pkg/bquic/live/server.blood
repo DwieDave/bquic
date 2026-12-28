@@ -365,7 +365,7 @@ pub fn Server.accept_peer(mut s: Server, conn_id: u64) needs { bquic.native.Nati
 pub fn Server.refuse_peer(mut s: Server, conn_id: u64, alert: u8 = 49) needs { std.sys.Clock } fails { bquic.Error } { s.peers[s.place(conn_id)?].conn.refuse_peer(std.sys.Clock.now(), alert)? }
 
 /// See `bquic.ServerTlsCtx.add_revoked`. A server refuses all clients once a list has run out: give it the next one before.
-pub fn Server.add_revoked(mut s: Server, pem: [u8]) needs { bquic.native.Native } fails { bquic.Error } { s.tls.add_revoked(pem)? }
+pub fn Server.add_revoked(mut s: Server, pem: [u8], lists: u64 = 0) needs { bquic.native.Native } fails { bquic.Error } { s.tls.add_revoked(pem, lists)? }
 
 /// Says goodbye to one client. The connection counts until the client has heard it, or for three timeouts; `drive_once` sees to that.
 pub fn Server.close_conn(mut s: Server, conn_id: u64, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {

@@ -366,6 +366,7 @@ test "a client whose certificate was taken back is refused, and one of whom nobo
         for (by, whom, seconds, code) in [(ROOT_A, ME, DAY, 0x12cu64), (ROOT_A, SERVER, DAY, 0), (ROOT_B, NOBODY, DAY, 0x130), (ROOT_A, NOBODY, -60, 0x12d)] {
             let server = server_that_asks(false)
             server.client_revoked_pem = .Some(list_pem(by, whom, seconds))
+            server.unknown_signers_unchecked = by == ROOT_B
             let p = meet_with(server, shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()))?
             defer p.part()
             if code == 0 { p.shake_hands()? } else {
@@ -410,6 +411,7 @@ test "everybody on the way to the root is looked up, each on the list of whoever
             me.cert_pem = both(me.cert_pem, middle_pem(DAY))
             let server = server_that_asks(false)
             server.client_revoked_pem = .Some(lists.clone())
+            server.unknown_signers_unchecked = true
             let p = meet_with(server, me)?
             defer p.part()
             if code == 0 { p.shake_hands()? } else {
@@ -548,6 +550,7 @@ test "with a pin on one in the middle, the others are looked up and that one is 
             let (server, client) = (server_that_asks(true), shows_none())
             server.cert_pem = both(pem("CERTIFICATE", cert(SERVER, MIDDLE, FOR_SERVERS, DAY).view_of()), pem("CERTIFICATE", middle.view_of()))
             client.revoked_pem = .Some(lists.clone())
+            client.unknown_signers_unchecked = true
             let p = meet_with(server, client)?
             defer p.part()
             let ctx = ClientTlsCtx.new(client)?
@@ -756,7 +759,7 @@ test "a list by somebody who is no root of ours touches only those whom that one
             let list = pem("X509 CRL", signed_by(by, body_of(unwrapped(list_of(MIDDLE, ME, 1, DAY))?.view_of()).view_of()).view_of())
             // Below the root itself, below the one between.
             for (above, code) in [(ROOT_A, 0u64), (MIDDLE, if by == MIDDLE { 0x12c } else { 0x133 })] {
-                let server = ServerConfig { client_revoked_pem: .Some(both(list_of(ROOT_A, NOBODY, 3, DAY), list)), ..server_that_asks(false) }
+                let server = ServerConfig { client_revoked_pem: .Some(both(list_of(ROOT_A, NOBODY, 3, DAY), list)), unknown_signers_unchecked: true, ..server_that_asks(false) }
                 let client = shows(cert(ME, above, FOR_CLIENTS, DAY).view_of())
                 if above == MIDDLE { client.cert_pem = both(client.cert_pem, middle_pem(DAY)) }
                 let p = meet_with(server, client)?
@@ -788,8 +791,30 @@ test "a file that ends within the first line of its last list is not whole, and 
             assert !taken
         }
         let said = std.bytes.Bytes.new()
-        said.push_str("Of our root - a list\n# ------\n")
+        // A checksum is as long as a line of base64.
+        said.push_str("Of our root - a list\n# ------\n809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03\n")
         ServerTlsCtx.new(ServerConfig { client_revoked_pem: .Some(both(said, old)), ..server_that_asks(false) })?.close()
+    }
+}
+
+test "whoever says how many lists there are hears when one is missing" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (old, new) = (list_of(ROOT_A, NOBODY, 3, DAY), list_of(ROOT_A, ME, 1, DAY))
+        // One of two, both, nobody counts, and no lists at all.
+        let files: Vec<(Option<std.bytes.Bytes>, u64, bool)> = [(.Some(old.clone()), 2, false), (.Some(both(old, new)), 1, false), (.Some(both(old, new)), 2, true), (.Some(old.clone()), 0, true), (.None, 1, false)]
+        for (lists, count, fits) in files {
+            let made = try ServerTlsCtx.new(ServerConfig { client_revoked_pem: lists.clone(), client_revoked_lists: count, ..server_that_asks(false) })
+            let mine = try ClientTlsCtx.new(ClientConfig { alpn: ["echo"], ca_pem: .Some(root_pem(ROOT_A)), revoked_pem: lists.clone(), revoked_lists: count })
+            let taken = [made.is_ok(), mine.is_ok()]
+            if move made is .Ok(x) { x.close() }
+            if move mine is .Ok(x) { x.close() }
+            assert taken == [fits, fits]
+        }
+        // Later too, and then nothing has changed.
+        let p = meet_with(server_that_asks(false), shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()))?
+        defer p.part()
+        assert (try p.ctx.add_revoked(new.view_of(), 2)) is .Err(.InvalidConfig { .. })
+        p.shake_hands()?
     }
 }
 

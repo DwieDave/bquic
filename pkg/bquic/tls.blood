@@ -176,6 +176,11 @@ pub struct ClientConfig {
     /// is refused, and so is whoever there is no list for, or only one that has run out. They are only read here: for newer ones
     /// make a new context. None: nobody asks.
     pub revoked_pem: Option<std.bytes.Bytes> = .None,
+    /// How many lists `revoked_pem` has to have, so that one that got lost is noticed. 0: nobody counts.
+    pub revoked_lists: u64 = 0,
+    /// Takes lists by somebody who is not among the roots too. Nobody can check those before the handshake, and a damaged list of a
+    /// root's can look like one: then it counts for nobody, without a word. Rather put that somebody's certificate among the roots.
+    pub unknown_signers_unchecked: bool = false,
     /// Whose certificate it has to be. This and the next only for `bquic.live.Client`: a `Connection` gets them itself.
     pub server_name: str = "",
     pub transport: TransportConfig = TransportConfig {},
@@ -214,6 +219,10 @@ pub struct ServerConfig {
     /// Certificates of clients that were taken back, as `ClientConfig.revoked_pem`. A ticket counts only at the context that gave
     /// it, so nobody comes in with one past newer lists.
     pub client_revoked_pem: Option<std.bytes.Bytes> = .None,
+    /// As `ClientConfig.revoked_lists`, for `client_revoked_pem`.
+    pub client_revoked_lists: u64 = 0,
+    /// As `ClientConfig.unknown_signers_unchecked`, for `client_revoked_pem` and for `add_revoked` later.
+    pub unknown_signers_unchecked: bool = false,
 }
 
 /// Linear: release it with `close`. Connections made with it may live on.
@@ -233,6 +242,7 @@ pub linear struct ServerTlsCtx {
     /// Which lists of revoked certificates it has. A ticket from before others does not count: it would spare the client the check.
     priv lists: [u8; 32] = [0; 32],
     priv asks: bool = false,
+    priv unchecked: bool = false,
 }
 
 /// SHA-256 of all parts, each with its length before it.
@@ -301,8 +311,8 @@ pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { bquic.nati
     errdefer c.close()
     if config.revoked_pem is .Some(lists) {
         if !verify { fail .InvalidConfig { detail: "revoked_pem, but nobody checks" } }
-        add_lists(c.ptr, lists.view_of())?
-    }
+        add_lists(c.ptr, lists.view_of(), config.revoked_lists, config.unknown_signers_unchecked)?
+    } else if config.revoked_lists > 0 { fail .InvalidConfig { detail: "revoked_lists, but no revoked_pem" } }
     if !config.cert_pem.is_empty() || !config.key_pem.is_empty() {
         let why = std.bytes.Bytes.zeroed(WHY)
         if bquic.native.Native.tls_show(c.ptr, config.cert_pem.view_of(), config.key_pem.view_of(), mut why.slice_mut(0, WHY)) != 0 { fail .InvalidConfig { detail: words(why) } }
@@ -312,31 +322,35 @@ pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { bquic.nati
 
 pub fn ServerTlsCtx.new(config: ServerConfig) -> ServerTlsCtx needs { bquic.native.Native } fails { Error } {
     check_config(config.transport)?
-    let c = ServerTlsCtx { ptr: cert_ctx(1, 0, config.cert_pem.view_of(), config.key_pem.view_of(), config.alpn)?, asks: config.client_ca_pem is .Some(_) }
+    let c = ServerTlsCtx { ptr: cert_ctx(1, 0, config.cert_pem.view_of(), config.key_pem.view_of(), config.alpn)?, asks: config.client_ca_pem is .Some(_), unchecked: config.unknown_signers_unchecked }
     errdefer c.close()
     if config.client_ca_pem is .Some(roots) && bquic.native.Native.tls_ask(c.ptr, roots.view_of(), if config.client_cert_optional { 1 } else { 0 }) != 0 {
         fail .InvalidConfig { detail: "no usable certificate in client_ca_pem" }
     }
-    if config.client_revoked_pem is .Some(lists) { c.add_revoked(lists.view_of())? }
+    if config.client_revoked_pem is .Some(lists) { c.add_revoked(lists.view_of(), config.client_revoked_lists)? } else if config.client_revoked_lists > 0 {
+        fail .InvalidConfig { detail: "client_revoked_lists, but no client_revoked_pem" }
+    }
     c
 }
 
-priv fn add_lists(ctx: std.ffi.MutPtr<u8>, pem: [u8]) needs { bquic.native.Native } fails { Error } {
-    match bquic.native.Native.tls_revoked(ctx, pem) {
+priv fn add_lists(ctx: std.ffi.MutPtr<u8>, pem: [u8], count: u64, unchecked: bool) needs { bquic.native.Native } fails { Error } {
+    match bquic.native.Native.tls_revoked(ctx, pem, count, if unchecked { 1 } else { 0 }) {
         0 => {},
         -2 => fail .InvalidConfig { detail: "a list of revoked certificates that was not signed by whom it names" },
+        -3 => fail .InvalidConfig { detail: "a list of revoked certificates by somebody who is not among the roots, or a damaged one" },
+        -4 => fail .InvalidConfig { detail: "more or fewer lists of revoked certificates than there have to be" },
         _ => fail .InvalidConfig { detail: "no list of revoked certificates, a damaged one, or something else in the same file" },
     }
 }
 
 /// More lists as in `ServerConfig.client_revoked_pem`, for all handshakes from now on, also at a server that had none. Of two lists by
 /// the same signer the newer one counts. Tickets from before do not count any more. Who is connected stays so. When it fails, nothing
-/// has changed. The signature of a list is checked here only if its signer is in `client_ca_pem`: one by somebody between a root and
-/// the clients is worth adding there too, for a false one shuts out all whom they signed for.
-pub fn ServerTlsCtx.add_revoked(mut c: ServerTlsCtx, pem: [u8]) needs { bquic.native.Native } fails { Error } {
+/// has changed. Whoever signed a list has to be in `client_ca_pem`, also somebody between a root and the clients, unless the server
+/// was told `unknown_signers_unchecked`. `lists`: how many there have to be in `pem`, 0 for any number.
+pub fn ServerTlsCtx.add_revoked(mut c: ServerTlsCtx, pem: [u8], lists: u64 = 0) needs { bquic.native.Native } fails { Error } {
     // note: OpenSSL keeps the old lists too, until the context goes.
     if !c.asks { fail .InvalidConfig { detail: "lists of revoked certificates, but no client_ca_pem to ask clients for any" } }
-    add_lists(c.ptr, pem)?
+    add_lists(c.ptr, pem, lists, c.unchecked)?
     c.lists = digest_of([c.lists, pem])
 }
 

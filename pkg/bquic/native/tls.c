@@ -160,10 +160,27 @@ static void explain(uint8_t *why, size_t cap, const char *what) {
 }
 
 /* How many blocks a file in PEM has, -1 when it is damaged. OpenSSL goes on without a word over a block whose first line is spoiled.
- * So each five dashes in a row, and each line that begins with a dash, have to belong to the first or last line of a block; all else
- * between blocks is a comment. note: a file that was cut exactly between two blocks looks whole. */
+ * So each five dashes in a row, and each line that begins with a dash, have to belong to the first or last line of a block, and a
+ * long line of base64 to its inside; one of hexadecimal may be a checksum. All else between blocks is a comment. What is in a block has
+ * to be one thing to its end, or two blocks became one. note: a file that was cut exactly between two blocks looks whole. */
 static int blocks_of(const uint8_t *pem, size_t len) {
+    static const char base64[] = "0123456789ABCDEFabcdefGHIJKLMNOPQRSTUVWXYZghijklmnopqrstuvwxyz+/";
     size_t edges = 0, lines = 0;
+    int whole = 1, inside = 0;
+    for (size_t i = 0, start = 0, plain = 0, hex = 0; i <= len; i++) {
+        if (i < len && pem[i] != '\n' && pem[i] != '\r') {
+            const char *at = memchr(base64, pem[i], 64);
+            plain += at != NULL;
+            hex += at && at - base64 < 22;
+            continue;
+        }
+        size_t n = i - start;
+        if (n && pem[start] == '-') inside = n >= 10 && !memcmp(pem + start, "-----BEGIN", 10);
+        while (n && (pem[start + n - 1] == ' ' || pem[start + n - 1] == '\t')) n--;
+        if (!inside && n >= 64 && plain == n && hex < n) whole = 0;
+        start = i + 1;
+        plain = hex = 0;
+    }
     for (size_t i = 0, run = 0; i <= len; i++) {
         if (i < len && pem[i] == '-') {
             lines += i == 0 || pem[i - 1] == '\n' || pem[i - 1] == '\r';
@@ -179,11 +196,16 @@ static int blocks_of(const uint8_t *pem, size_t len) {
     long data_len;
     BIO *b = BIO_new_mem_buf(pem, (int)len);
     for (; b && PEM_read_bio(b, &name, &head, &data, &data_len) == 1; blocks++) {
+        const unsigned char *in = data;
+        long n = 0;
+        int tag, class;
+        /* An encrypted key has a head, and nobody can look into it. */
+        if (!*head && (ASN1_get_object(&in, &n, &tag, &class, data_len) & 0x80 || in + n != data + data_len)) whole = 0;
         OPENSSL_free(name);
         OPENSSL_free(head);
         OPENSSL_clear_free(data, (size_t)data_len); /* it may be a key */
     }
-    int whole = b && ERR_GET_REASON(ERR_peek_last_error()) == PEM_R_NO_START_LINE && edges == 4 * (size_t)blocks && lines == 2 * (size_t)blocks;
+    whole = whole && b && ERR_GET_REASON(ERR_peek_last_error()) == PEM_R_NO_START_LINE && edges == 4 * (size_t)blocks && lines == 2 * (size_t)blocks;
     BIO_free(b);
     ERR_clear_error();
     return whole ? blocks : -1;
@@ -300,15 +322,15 @@ static int shorten_ticket(SSL *ssl, void *arg) {
     return 1;
 }
 
-/* Whether `list` is from whom it says, if that is one of `store`. Of others the certificate comes with the handshake only, and there
- * OpenSSL checks it: until then nobody can tell, and nobody whom they signed for gets in past a false one. */
+/* 1: `list` is from whom it says, 0: it is not, -1: that is none of `store`. Of others the certificate comes with the handshake only,
+ * and there OpenSSL checks it: until then nobody can tell. */
 static int is_signed(X509_STORE *store, X509_CRL *list) {
     X509_STORE_CTX *look = X509_STORE_CTX_new();
     int ok = look && X509_STORE_CTX_init(look, store, NULL, NULL) == 1;
     STACK_OF(X509) *by = ok ? X509_STORE_CTX_get1_certs(look, X509_CRL_get_issuer(list)) : NULL;
     int n = by ? sk_X509_num(by) : 0;
-    if (n > 0) ok = 0;
-    for (int i = 0; i < n && !ok; i++) ok = X509_CRL_verify(list, X509_get0_pubkey(sk_X509_value(by, i))) == 1;
+    if (ok) ok = n > 0 ? 0 : -1;
+    for (int i = 0; i < n && ok != 1; i++) ok = X509_CRL_verify(list, X509_get0_pubkey(sk_X509_value(by, i))) == 1;
     sk_X509_pop_free(by, X509_free);
     X509_STORE_CTX_free(look);
     return ok;
@@ -317,8 +339,9 @@ static int is_signed(X509_STORE *store, X509_CRL *list) {
 /* Certificates that were taken back: lists (CRLs) in PEM. From then on everybody on the way from a certificate to the root has
  * to be on a list of whoever signed for it, as one that is still good: without such a list, or with one that has run out, the
  * peer is refused. At any time, for the handshakes after it. 0 when it worked. If not, nothing has changed: -2 for a list that was
- * not signed by the one of `ctx`'s roots that it names, -1 for all else, such as a file with anything but whole lists in it. */
-int32_t bquic_tls_revoked(void *ctx, const uint8_t *lists, size_t len) {
+ * not signed by the one of `ctx`'s roots that it names, -3 for one that names none of them, unless `unchecked`, -4 when there are not
+ * `count` lists (0: however many), -1 for all else, such as a file with anything but whole lists in it. */
+int32_t bquic_tls_revoked(void *ctx, const uint8_t *lists, size_t len, uint64_t count, uint32_t unchecked) {
     ERR_clear_error();
     X509_STORE *store = SSL_CTX_get_cert_store(ctx);
     BIO *pem = pem_of(lists, len);
@@ -328,11 +351,13 @@ int32_t bquic_tls_revoked(void *ctx, const uint8_t *lists, size_t len) {
         if (!sk_X509_CRL_push(all, list)) {
             X509_CRL_free(list);
             rc = -1;
-        } else if (!is_signed(store, list)) {
-            rc = -2;
+        } else {
+            int by = is_signed(store, list);
+            if (by == 0) rc = -2; else if (by < 0 && !unchecked) rc = -3;
         }
     }
     if (!rc && sk_X509_CRL_num(all) != blocks_of(lists, len)) rc = -1;
+    if (!rc && count && (uint64_t)sk_X509_CRL_num(all) != count) rc = -4;
     for (int i = 0; !rc && i < sk_X509_CRL_num(all); i++)
         if (X509_STORE_add_crl(store, sk_X509_CRL_value(all, i)) != 1) rc = -1; /* only without memory */
     if (!rc && X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL) != 1) rc = -1;

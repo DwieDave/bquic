@@ -153,7 +153,7 @@ priv fn all_of(a: str, b: str) -> std.bytes.Bytes {
 
 /// The code that a client with openssl's certificate hears from a server with these lists. 0: it is connected.
 priv fn heard_with(lists: std.bytes.Bytes) -> u64 needs { bquic.native.Native } fails { Error } {
-    let server = ServerConfig { cert_pem: all_of(CLIENT, MIDDLE_CA), key_pem: text(CLIENT_KEY), alpn: ["echo"], client_ca_pem: .Some(text(CA)), client_revoked_pem: .Some(lists.clone()) }
+    let server = ServerConfig { cert_pem: all_of(CLIENT, MIDDLE_CA), key_pem: text(CLIENT_KEY), alpn: ["echo"], client_ca_pem: .Some(text(CA)), client_revoked_pem: .Some(lists.clone()), unknown_signers_unchecked: true }
     let ctx = ServerTlsCtx.new(server)?
     errdefer ctx.close()
     let to = ClientTlsCtx.new(ClientConfig { alpn: ["echo"], verify: .InsecureSkipVerify, cert_pem: all_of(CLIENT, MIDDLE_CA), key_pem: text(CLIENT_KEY) })?
