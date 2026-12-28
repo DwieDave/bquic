@@ -259,9 +259,9 @@ priv fn Connection.on_reset(mut c: Connection, now: u64) {
 priv fn Connection.drain(mut c: Connection, move why: CloseInfo, now: u64) {
     if c.life == .Open { c.trace.closed(false, why, now) }
     if c.life == .Open { c.streams.events.push_back(.ConnectionClosed { is_application: why.is_application, code: why.code }) }
+    if c.life == .Open { c.until = now + c.three_pto() }
     c.ended = .Some(move why)
     c.life = .Draining
-    c.until = now + c.three_pto()
 }
 
 /// The peer said goodbye. It gets one answer, so that it need not wait to know that it was heard (RFC 9000, section 10.2.2). Whoever
@@ -271,7 +271,6 @@ priv fn Connection.on_bye(mut c: Connection, move why: CloseInfo, now: u64) {
         // Only that ours was heard, and no reason of its own.
         c.bye_owed = false
         c.life = .Draining
-        c.until = now + c.three_pto()
         return
     }
     c.bye_owed = c.life == .Open

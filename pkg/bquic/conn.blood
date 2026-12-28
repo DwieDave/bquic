@@ -175,9 +175,10 @@ pub linear struct Connection {
     doubt_until: u64,
     began: u64,
     life: Life,
-    /// While `Closing`: when our goodbye is said again, unless it was answered.
+    /// While `Closing`: when our goodbye is said again, unless it was answered, and after how long each time.
     bye_at: u64,
-    /// When `Closing` and `Draining` are over.
+    bye_every: u64,
+    /// When `Closing` and `Draining` are over. It stays when one becomes the other (RFC 9000, section 10.2.2).
     until: u64,
     /// What we end it with, and whether that is still to be said.
     bye: Option<CloseInfo>,
@@ -407,7 +408,7 @@ priv fn begin(
         notes.push([])
     }
     Connection {
-        role, config: config.clone(), clock: now, stopped: 0, unheard: 0, doubt_until: NEVER, began: now, life: .Open, bye_at: NEVER, until: NEVER, bye: .None, bye_owed: false, knocks: 0, ended: .None
+        role, config: config.clone(), clock: now, stopped: 0, unheard: 0, doubt_until: NEVER, began: now, life: .Open, bye_at: NEVER, bye_every: 0, until: NEVER, bye: .None, bye_owed: false, knocks: 0, ended: .None
         tls: move tls, tls_done: false, word: if config.check_peer { .Unasked } else { .Given }, unsaid: std.bytes.Bytes.new(), confirmed: false, alpn: move alpn
         initial: Guard { read: .Some(bquic.wire.Keys.initial(first_dcid, !client)), write: .Some(bquic.wire.Keys.initial(first_dcid, client)) }
         handshake: Guard.new(), app: Guard.new(), zero: Guard.new(), zero_until: NEVER, tickets: std.VecDeque.new(), tokens: [], tokens_told: 0, given: [], recalled: .None, taken: .None, after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
@@ -823,7 +824,9 @@ fn Connection.fault(mut c: Connection, v: Violation, frame: u64, now: u64) {
 priv fn Connection.begin_closing(mut c: Connection, now: u64) {
     c.life = .Closing
     c.until = now + c.three_pto()
-    c.bye_at = now + c.three_pto() / 3
+    // For all three: what is learned about the line from now on changes nothing.
+    c.bye_every = c.three_pto() / 3
+    c.bye_at = now + c.bye_every
 }
 
 /// The socket did not take the goodbye that `close` or `write_packet` gave: it is due again in a millisecond, for
@@ -908,7 +911,7 @@ pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { bquic.na
             c.life = .Closed
         } else if c.life == .Closing && now >= c.bye_at {
             c.bye_owed = true
-            c.bye_at = now + c.three_pto() / 3
+            c.bye_at = now + c.bye_every
         }
         return
     }
