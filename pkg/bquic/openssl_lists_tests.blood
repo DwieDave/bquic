@@ -1,0 +1,163 @@
+/// Certificates and lists that openssl 4.1.0 made (`openssl ca -gencrl`), read by ours: P-256 instead of the Ed25519 of our own tests,
+/// extensions, and dates of another kind. The authorities' keys were thrown away. The client's is thirty-two times the byte 32.
+namespace bquic
+
+priv const CA: str = """
+-----BEGIN CERTIFICATE-----
+MIIBiTCCAS6gAwIBAgIUIFt3iDGW6Jf5PRAKwO3PqXsH9a0wCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWQSByb290IG1hZGUgYnkgb3BlbnNzbDAgFw0yNjAxMDEwMDAw
+MDBaGA8yMTI1MTIzMTIzNTk1OVowITEfMB0GA1UEAwwWQSByb290IG1hZGUgYnkg
+b3BlbnNzbDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABKTNcJwnHYUnXZ7viivu
+6RDw4Im/vaJzf+kEbi1hZt8ZZZKUsL2kRSFX8AaL8fyJlbJwUXPYB0m8lrfLL/QT
+gMejQjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQW
+BBRgigwlvU94RrRRKaNNuWdLv51YTjAKBggqhkjOPQQDAgNJADBGAiEAgONrxY+r
+5GmLv6m5zO6Q57gvVtEn5ExMqG8OhaGklXUCIQCh7YCn17N9lCKw9z96QTWOKoGc
+pm+ib4/BXHfSEKQ8qg==
+-----END CERTIFICATE-----
+"""
+
+priv const MIDDLE_CA: str = """
+-----BEGIN CERTIFICATE-----
+MIIBdzCCAR6gAwIBAgICEAEwCgYIKoZIzj0EAwIwITEfMB0GA1UEAwwWQSByb290
+IG1hZGUgYnkgb3BlbnNzbDAgFw0yNjAxMDEwMDAwMDBaGA8yMTI1MTIzMTIzNTk1
+OVowIzEhMB8GA1UEAwwYQSBtaWRkbGUgbWFkZSBieSBvcGVuc3NsMFkwEwYHKoZI
+zj0CAQYIKoZIzj0DAQcDQgAEpK4/4IojqoC4XEF/eXN/T98Q0HgA9LmuZraPcJ69
+jzutVoJAqx9nxNcqw/RGxPjdrW9w6p1VBmIUJjr/8O4fRKNCMEAwDwYDVR0TAQH/
+BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFHaz5aYtTfSrIRAQB9dd
+B2qFmAvFMAoGCCqGSM49BAMCA0cAMEQCIFmUMCH4EnTkfe8sWC4Fj+WUTSNmbUCy
+B3BmDBEuNciMAiB+BJv63NQFT+J+Vh+Osb5o0f/2xmZGDSMHQwBkCMLoNA==
+-----END CERTIFICATE-----
+"""
+
+priv const CLIENT: str = """
+-----BEGIN CERTIFICATE-----
+MIIBZzCCAQ6gAwIBAgICIAIwCgYIKoZIzj0EAwIwIzEhMB8GA1UEAwwYQSBtaWRk
+bGUgbWFkZSBieSBvcGVuc3NsMCAXDTI2MDEwMTAwMDAwMFoYDzIxMjUxMjMxMjM1
+OTU5WjATMREwDwYDVQQDDAhBIGNsaWVudDAqMAUGAytlcAMhAE7TL2O/NfDu78sl
+8oouH73Ic64oNWcbDJRg9fEuRVaoo28wbTAJBgNVHRMEAjAAMAsGA1UdDwQEAwIH
+gDATBgNVHSUEDDAKBggrBgEFBQcDAjAdBgNVHQ4EFgQUlIGFFp4CFMzQkoOLpnlP
++ojIjcgwHwYDVR0jBBgwFoAUdrPlpi1N9KshEBAH110HaoWYC8UwCgYIKoZIzj0E
+AwIDRwAwRAIgdAFfhEmpU0CXuYNX4s0fTKOIzf2Fs1XzAYUq39nEGlUCIA/mvxGj
+Wk08nDQYYWNTi3vxkGBiUdfwB5VXZw1RVzD6
+-----END CERTIFICATE-----
+"""
+
+priv const CLIENT_KEY: str = """
+-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+-----END PRIVATE KEY-----
+"""
+
+// Lists of the root: nobody, and the one in the middle.
+priv const CA_NOBODY: str = """
+-----BEGIN X509 CRL-----
+MIHdMIGDAgEBMAoGCCqGSM49BAMCMCExHzAdBgNVBAMMFkEgcm9vdCBtYWRlIGJ5
+IG9wZW5zc2wXDTI2MDEwMTAwMDAwMFoYDzIxMjUxMjMxMjM1OTU5WqAvMC0wHwYD
+VR0jBBgwFoAUYIoMJb1PeEa0USmjTblnS7+dWE4wCgYDVR0UBAMCAQEwCgYIKoZI
+zj0EAwIDSQAwRgIhAK9t6EcmeBt0LsjmYO3Dq6CyO72+rNXmg1iAu2UyjxSaAiEA
+6ijlyKu4PqVuSSKkLRJBrkyyvS6AFaOdshDRnD1gnlc=
+-----END X509 CRL-----
+"""
+
+priv const CA_MIDDLE: str = """
+-----BEGIN X509 CRL-----
+MIIBATCBqAIBATAKBggqhkjOPQQDAjAhMR8wHQYDVQQDDBZBIHJvb3QgbWFkZSBi
+eSBvcGVuc3NsFw0yNjAxMDEwMDAwMDBaGA8yMTI1MTIzMTIzNTk1OVowIzAhAgIQ
+ARcNMjYxMjI3MDMzNTA2WjAMMAoGA1UdFQQDCgEBoC8wLTAfBgNVHSMEGDAWgBRg
+igwlvU94RrRRKaNNuWdLv51YTjAKBgNVHRQEAwIBATAKBggqhkjOPQQDAgNIADBF
+AiAC4IVk7pxJYZtpPtX0WgDMdvJKYGyTXcelFexuZfMKFQIhAKeb41vhl7cxYfhP
+ROdj9yYzTo+tTUnmSYfkWPAIVUVd
+-----END X509 CRL-----
+"""
+
+// Lists of the one in the middle: nobody, the client, and nobody until February 2026.
+priv const MIDDLE_NOBODY: str = """
+-----BEGIN X509 CRL-----
+MIHfMIGFAgEBMAoGCCqGSM49BAMCMCMxITAfBgNVBAMMGEEgbWlkZGxlIG1hZGUg
+Ynkgb3BlbnNzbBcNMjYwMTAxMDAwMDAwWhgPMjEyNTEyMzEyMzU5NTlaoC8wLTAf
+BgNVHSMEGDAWgBR2s+WmLU30qyEQEAfXXQdqhZgLxTAKBgNVHRQEAwIBATAKBggq
+hkjOPQQDAgNJADBGAiEA0JpMIyu/WRiZD5SEXSSZeu8cdQn+wfVodTGKrfMkGD8C
+IQCExGA3JyE+vMnu3jmbJNZvfnFhufZI6VrysMoVslVUDQ==
+-----END X509 CRL-----
+"""
+
+priv const MIDDLE_CLIENT: str = """
+-----BEGIN X509 CRL-----
+MIIBAzCBqgIBATAKBggqhkjOPQQDAjAjMSEwHwYDVQQDDBhBIG1pZGRsZSBtYWRl
+IGJ5IG9wZW5zc2wXDTI2MDEwMTAwMDAwMFoYDzIxMjUxMjMxMjM1OTU5WjAjMCEC
+AiACFw0yNjEyMjcwMzM1MDZaMAwwCgYDVR0VBAMKAQGgLzAtMB8GA1UdIwQYMBaA
+FHaz5aYtTfSrIRAQB9ddB2qFmAvFMAoGA1UdFAQDAgEBMAoGCCqGSM49BAMCA0gA
+MEUCIG+hX2ywOkxffQGktqFlueTc8DIa4OkaEarHDn7kzvARAiEA2hlONUZVBYHY
+HJB12ay1cZ6nQpkgbWbPCuWJ4a/WOzg=
+-----END X509 CRL-----
+"""
+
+priv const MIDDLE_OLD: str = """
+-----BEGIN X509 CRL-----
+MIHcMIGDAgEBMAoGCCqGSM49BAMCMCMxITAfBgNVBAMMGEEgbWlkZGxlIG1hZGUg
+Ynkgb3BlbnNzbBcNMjYwMTAxMDAwMDAwWhcNMjYwMjAxMDAwMDAwWqAvMC0wHwYD
+VR0jBBgwFoAUdrPlpi1N9KshEBAH110HaoWYC8UwCgYDVR0UBAMCAQEwCgYIKoZI
+zj0EAwIDSAAwRQIhAKtlic7ALGwNGd9J7zLV5AuxNkRWydACFHxMW3jzz650AiBx
+kOE5cTTbkBFLa/Idnnx7pzAKP1pskr+xce9D1H610Q==
+-----END X509 CRL-----
+"""
+
+// In the name of the one in the middle by another key: with the id of that key in it, and without.
+priv const FORGED: str = """
+-----BEGIN X509 CRL-----
+MIHdMIGFAgEBMAoGCCqGSM49BAMCMCMxITAfBgNVBAMMGEEgbWlkZGxlIG1hZGUg
+Ynkgb3BlbnNzbBcNMjYwMTAxMDAwMDAwWhgPMjEyNTEyMzEyMzU5NTlaoC8wLTAf
+BgNVHSMEGDAWgBSLlAAGLCI6w6C9aUgdobPTFV5BKTAKBgNVHRQEAwIBATAKBggq
+hkjOPQQDAgNHADBEAiA666YvAzzqv75G27eShPgRso/zBNpBtzimfb6Y06WGywIg
+M8qWCT7VnqGNUiNDcEkihE6chTyTvhliRAwDIQerKlc=
+-----END X509 CRL-----
+"""
+
+priv const FORGED_PLAIN: str = """
+-----BEGIN X509 CRL-----
+MIG8MGQCAQEwCgYIKoZIzj0EAwIwIzEhMB8GA1UEAwwYQSBtaWRkbGUgbWFkZSBi
+eSBvcGVuc3NsFw0yNjAxMDEwMDAwMDBaGA8yMTI1MTIzMTIzNTk1OVqgDjAMMAoG
+A1UdFAQDAgECMAoGCCqGSM49BAMCA0gAMEUCIQDnUQjETF/Iyb/e6VPADIuMFpDD
+nUlY7UK1gLv82VwAmQIgB/P5JseLISTR1yT8SksVE9meTr0pDBvdNflHlM5mTSc=
+-----END X509 CRL-----
+"""
+
+priv fn all_of(a: str, b: str) -> std.bytes.Bytes {
+    let out = text(a)
+    out.push_str("\n")
+    out.push_str(b)
+    out
+}
+
+/// The code that a client with openssl's certificate hears from a server with these lists. 0: it is connected.
+priv fn heard_with(lists: std.bytes.Bytes) -> u64 needs { bquic.native.Native } fails { Error } {
+    let server = ServerConfig { cert_pem: all_of(CLIENT, MIDDLE_CA), key_pem: text(CLIENT_KEY), alpn: ["echo"], client_ca_pem: .Some(text(CA)), client_revoked_pem: .Some(lists.clone()) }
+    let ctx = ServerTlsCtx.new(server)?
+    errdefer ctx.close()
+    let to = ClientTlsCtx.new(ClientConfig { alpn: ["echo"], verify: .InsecureSkipVerify, cert_pem: all_of(CLIENT, MIDDLE_CA), key_pem: text(CLIENT_KEY) })?
+    defer to.close()
+    let c = Connection.client_with_tls(to, "", TransportConfig {}, end_at(0), end_at(1), 1_000)?
+    let ends: Vec<Connection> = Vec.new_linear()
+    ends.push_linear(move c)
+    let p = Pair { ends: move ends, ctx: move ctx, config: TransportConfig {}, ways: [[], []], now: 1_000, dice: Dice { state: 1 }, line: Line {}, sent: 0, mark: .NotEct }
+    defer p.part()
+    for _ in 0..20u64 {
+        let _ = p.wait(20)
+        if p.ends[0].close_info() is .Some(why) { return why.code }
+    }
+    if p.ends[1].is_handshake_completed() { 0 } else { std.u64.MAX }
+}
+
+test "lists made by openssl say the same to us as to openssl" {
+    provide { bquic.native.Native } {
+        assert heard_with(all_of(CA_NOBODY, MIDDLE_NOBODY))? == 0
+        // certificate_revoked for the client itself, and for the one in the middle.
+        assert heard_with(all_of(CA_NOBODY, MIDDLE_CLIENT))? == 0x12c
+        assert heard_with(all_of(CA_MIDDLE, MIDDLE_NOBODY))? == 0x12c
+        // certificate_expired
+        assert heard_with(all_of(CA_NOBODY, MIDDLE_OLD))? == 0x12d
+        // unknown_ca: by its id it is somebody else's list, so there is none. decrypt_error: only the signature tells.
+        assert heard_with(all_of(CA_NOBODY, FORGED))? == 0x130
+        assert heard_with(all_of(CA_NOBODY, FORGED_PLAIN))? == 0x133
+    }
+}

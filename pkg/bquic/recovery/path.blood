@@ -134,6 +134,9 @@ pub struct Path {
     priv patience: u64 = NEVER
     priv ptos: u64 = 0
     priv confirmed: bool = false
+    /// Client: how often it asked a server that knows it to go on with the handshake, since that last did. The server answers each
+    /// time and may still take long, so an answer is no reason to ask as often as at first.
+    priv pushes: u64 = 0
     priv validated: bool
     priv blocked: bool = false
     /// From when a client counts that has nothing under way and does not know whether the server may send.
@@ -498,7 +501,12 @@ pub fn Path.timer(p: Path) -> u64 {
 }
 
 @derive(Copy)
-struct Due { at: u64, space: Space }
+struct Due {
+    at: u64,
+    space: Space,
+    /// Only to have the server go on: nothing of the handshake is unanswered.
+    push: bool = false,
+}
 
 priv fn Path.next_loss(p: Path) -> Due {
     let due = Due { at: NEVER, space: .Initial }
@@ -512,9 +520,9 @@ priv fn Path.next_loss(p: Path) -> Due {
 /// How long after the last question the next one goes out, when nobody answers. Not in RFC 9002, which has it double without end
 /// (section 6.2.1): after a minute's gap in the line the connection would stand still for another. On a slow line it is one and a
 /// half round trips, so that the line does not fill with questions, and never less than the first wait.
-priv fn Path.wait(p: Path, first: u64) -> u64 {
+fn Path.wait(p: Path, first: u64, asked: u64) -> u64 {
     let most = if p.rtt.smoothed > WAIT_MOST / 3 * 2 { p.rtt.smoothed + p.rtt.smoothed / 2 } else if p.patience <= HASTY { WAIT_MOST_HASTY } else { WAIT_MOST }
-    std.num.min(std.u64.saturating_mul(first, 1u64 << std.num.min(p.ptos, 16)), std.num.max(first, most))
+    std.num.min(std.u64.saturating_mul(first, 1u64 << std.num.min(asked, 16)), std.num.max(first, most))
 }
 
 /// RFC 9002, appendix A.8.
@@ -528,7 +536,7 @@ priv fn Path.next_probe(p: Path) -> Due {
         // 0-RTT that waits for the handshake is no reason not to push that on.
         if s is .App && !p.confirmed { continue }
         out = true
-        let at = std.u64.saturating_add(p.spaces[i].eliciting_at, p.wait(if s is .App { p.pto() } else { p.rtt.pto() }))
+        let at = std.u64.saturating_add(p.spaces[i].eliciting_at, p.wait(if s is .App { p.pto() } else { p.rtt.pto() }, p.ptos))
         if at < due.at { due = Due { at, space: s } }
     }
     // Nobody acknowledges 0-RTT before the handshake is complete, and it may fill the window, so that the handshake's last
@@ -537,7 +545,7 @@ priv fn Path.next_probe(p: Path) -> Due {
     if !out && (!p.validated || early) {
         // Or the server may be waiting for us to prove our address, and we for its answer.
         let space: Space = if p.spaces[1].next > 0 { .Handshake } else { .Initial }
-        due = Due { at: std.u64.saturating_add(p.waiting_from, p.wait(p.rtt.pto())), space }
+        due = Due { at: std.u64.saturating_add(p.waiting_from, p.wait(p.rtt.pto(), std.num.max(p.ptos, p.pushes))), space, push: p.validated }
     }
     due
 }
@@ -568,6 +576,7 @@ pub fn Path.on_timer(mut p: Path, now: u64, mut news: News) {
         if !news.lost.is_empty() { news.space = .App }
     }
     p.ptos += 1
+    if due.push { p.pushes += 1 }
     p.waiting_from = now
     if p.ptos >= PTOS_TO_SHRINK {
         // Only an unanswered long packet says something about long ones. It may have left after the third timeout.
@@ -604,8 +613,12 @@ pub fn Path.discard(mut p: Path, space: Space, now: u64) {
     p.spaces[i].next = next
     p.spaces[i].oldest = next
     p.ptos = 0
+    p.pushes = 0
     p.waiting_from = now
 }
+
+/// The handshake went on. What there is to say now may have to leave as a probe, and that one is not to wait long.
+pub fn Path.progress(mut p: Path) { p.pushes = 0 }
 
 /// The handshake is confirmed.
 pub fn Path.confirmed(mut p: Path) {
@@ -637,6 +650,7 @@ pub fn Path.has_answer(p: Path) -> bool { p.awake_from == 0 }
 /// The line may work again: the next timeout comes as if none had gone by before. Window and round trip stay.
 pub fn Path.wake(mut p: Path, now: u64) {
     p.ptos = 0
+    p.pushes = 0
     p.waiting_from = now
 }
 
@@ -648,6 +662,7 @@ pub fn Path.moved(mut p: Path, now: u64) {
     p.in_flight = 0
     p.rtt = Rtt.new(p.config.rtt)
     p.ptos = 0
+    p.pushes = 0
     p.waiting_from = now
     p.app_limited = 0
     p.limited = 0

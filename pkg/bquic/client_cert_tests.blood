@@ -338,10 +338,13 @@ test "the server's certificates are not told before it has signed for them" {
 priv const NOBODY: u8 = 0
 
 /// Whom `by` took back, in a list that is good for `seconds`.
-priv fn list_pem(by: u8, whom: u8, seconds: i64) -> std.bytes.Bytes needs { std.sys.Clock } {
+priv fn list_pem(by: u8, whom: u8, seconds: i64) -> std.bytes.Bytes needs { std.sys.Clock } { list_of(by, whom, 2, seconds) }
+
+/// The same, `age` days old.
+priv fn list_of(by: u8, whom: u8, age: i64, seconds: i64) -> std.bytes.Bytes needs { std.sys.Clock } {
     let now = std.sys.Clock.wall().ns
     let algorithm = der(48, [der(6, [[43, 101, 112]]).view_of()])
-    let (from, until) = (moment(now - 2 * DAY * 1_000_000_000), moment(now + seconds * 1_000_000_000))
+    let (from, until) = (moment(now - age * DAY * 1_000_000_000), moment(now + seconds * 1_000_000_000))
     let listed = if whom == NOBODY { std.bytes.Bytes.new() } else { der(48, [der(48, [der(2, [[whom]]).view_of(), from.view_of()]).view_of()]) }
     let body = der(48, [algorithm.view_of(), name_of(by).view_of(), from.view_of(), until.view_of(), listed.view_of()])
     let signed = std.crypto.ed25519_sign_bytes([by; 32], body.view_of())
@@ -495,5 +498,68 @@ test "without TLS's check the application still sees what the server showed" {
         p.ends[0].accept_peer(p.now)?
         p.shake_hands()?
         assert p.ends[1].shown_certs().is_empty() && p.ends[1].peer_certs().is_empty()
+    }
+}
+
+test "a server that runs takes newer lists, and a ticket from before them does not help" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let me = shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of())
+        for had_one in [true, false] {
+            let server = server_that_asks(false)
+            if had_one { server.client_revoked_pem = .Some(list_of(ROOT_A, SERVER, 3, DAY)) }
+            let p = meet_with(server, me)?
+            defer p.part()
+            p.shake_hands()?
+            p.run(300)?
+            assert (try p.ctx.add_revoked(b"no list")) is .Err(.InvalidConfig { .. })
+            p.ctx.add_revoked(list_of(ROOT_A, ME, 1, DAY).view_of())?
+            // Who is connected stays so.
+            p.echo()?
+            // One that is older than what the server has changes nothing.
+            p.ctx.add_revoked(list_of(ROOT_A, NOBODY, 2, DAY).view_of())?
+            p.again(me)?
+            let got = p.refusal()
+            assert got == 0x12c
+        }
+    }
+}
+
+test "a server that refuses everybody since its list ran out goes on with the next" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (me, server) = (shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()), server_that_asks(false))
+        server.client_revoked_pem = .Some(list_of(ROOT_A, NOBODY, 3, -60))
+        let p = meet_with(server, me)?
+        defer p.part()
+        let got = p.refusal()
+        assert got == 0x12d
+        p.ctx.add_revoked(list_of(ROOT_A, NOBODY, 1, DAY).view_of())?
+        let c = call_as(me, p.now, b"")?
+        std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+        p.ends.push_linear(move c)
+        p.ways = [[], []]
+        p.shake_hands()?
+    }
+}
+
+test "with a pin on one in the middle, the others are looked up and that one is not" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let middle = cert(MIDDLE, ROOT_A, 0, DAY)
+        for (lists, code) in [(both(list_pem(MIDDLE, NOBODY, DAY), list_pem(ROOT_A, NOBODY, DAY)), 0u64), (list_pem(MIDDLE, NOBODY, DAY), 0), (list_pem(MIDDLE, SERVER, DAY), 0x12c), (list_pem(MIDDLE, NOBODY, -60), 0x12d), (list_pem(ROOT_A, NOBODY, DAY), 0x130)] {
+            let (server, client) = (server_that_asks(true), shows_none())
+            server.cert_pem = both(pem("CERTIFICATE", cert(SERVER, MIDDLE, FOR_SERVERS, DAY).view_of()), pem("CERTIFICATE", middle.view_of()))
+            client.revoked_pem = .Some(lists.clone())
+            let p = meet_with(server, client)?
+            defer p.part()
+            let ctx = ClientTlsCtx.new(client)?
+            defer ctx.close()
+            ctx.pin_ca(std.crypto.sha256(middle.view_of()))?
+            let c = Connection.client_with_tls(ctx, "localhost", early_config(), end_at(0), end_at(1), p.now)?
+            std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+            p.ends.push_linear(move c)
+            if code == 0 { p.shake_hands()? } else {
+                let got = p.end_code(1)
+                assert got == code
+            }
+        }
     }
 }

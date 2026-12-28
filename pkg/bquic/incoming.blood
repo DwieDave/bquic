@@ -24,6 +24,7 @@ pub fn Connection.read_marked(mut c: Connection, pkt: [u8], ecn: bquic.recovery.
     }
     c.udp_recv += 1
     c.udp_bytes_recv += pkt.len()
+    c.came_at = now
     c.take_datagram(pkt, true, now)?
     // The handshake may have brought keys for what waits.
     if c.tls_done || c.zero.read is .Some(_) { c.take_held(now)? }
@@ -32,7 +33,10 @@ pub fn Connection.read_marked(mut c: Connection, pkt: [u8], ecn: bquic.recovery.
 /// Reads what came too early.
 fn Connection.take_held(mut c: Connection, now: u64) needs { bquic.native.Native } fails { Error } {
     if c.held.is_empty() { return }
-    for p in std.mem.replace(mut c.held, []) { c.take_datagram(p.view_of(), false, now)? }
+    for p in std.mem.replace(mut c.held, []) {
+        c.came_at = p.at
+        c.take_datagram(p.bytes.view_of(), false, now)?
+    }
 }
 
 /// The way whose ids `dcid` belongs to.
@@ -135,7 +139,7 @@ priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], w
         if soon && c.held.len() < HELD_MOST {
             let p = std.bytes.Bytes.with_capacity(pkt.len())
             p.push_bytes(pkt)
-            c.held.push(move p)
+            c.held.push(Parked { at: now, bytes: move p })
         }
         return
     }
@@ -306,7 +310,8 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
         // Than questions whether we are there.
         if !f.is_probing() { more = true }
     }
-    let fresh = if l == APP { c.ways[w].nums.got.on_packet(pn, eliciting, c.mark, now) } else { c.early[l].got.on_packet(pn, eliciting, c.mark, now) }
+    // With the time it came: what it waited here is not the line's, and the ACK says so (RFC 9000, section 13.2.5).
+    let fresh = if l == APP { c.ways[w].nums.got.on_packet(pn, eliciting, c.mark, c.came_at) } else { c.early[l].got.on_packet(pn, eliciting, c.mark, c.came_at) }
     if !fresh { return }
     if c.trace.on { c.log_received(w, pn, h, plain, now) }
     // Only here: whoever asks for this number wants to know whether the peer itself has spoken.

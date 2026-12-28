@@ -307,3 +307,36 @@ test "each end's application may look at the other's certificates first" {
         }
     }
 }
+
+test "whoever waits for the application's word counts as an unfinished handshake" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let config = test_server_cfg(bquic.TransportConfig { check_peer: true, handshake_timeout_ms: 400 }, ["h3"])
+        config.retry_above = 1
+        config.max_connections = 2
+        let s = Server.bind(std.sys.SocketAddr.localhost(0), config)?
+        defer s.close()
+        let (a, b, c) = (client_of(s)?, client_of(s)?, client_of(s)?)
+        defer a.destroy()
+        defer b.destroy()
+        defer c.destroy()
+        // It asks nobody for certificates.
+        assert (try s.add_revoked(b"")) is .Err(.InvalidConfig { .. })
+        assert next_of(mut s, mut a)? is .PeerToCheck { conn_id: 1 }
+        assert s.unfinished == 1
+        // The next one has to show first where it is.
+        b.flush()?
+        s.drive_once(100)?
+        assert s.peers.len_linear() == 1
+        assert next_of(mut s, mut b)? is .PeerToCheck { conn_id: 2 }
+        // And no more than max_connections, however they show themselves.
+        for _ in 0..50 {
+            c.drive_once(0)?
+            s.drive_once(1)?
+        }
+        assert s.peers.len_linear() == 2 && s.unfinished == 2
+        // Nobody says a word: their time ends, and with it what they held.
+        let until = std.sys.Clock.now() + 5_000 * MS
+        while s.unfinished > 0 && std.sys.Clock.now() < until { s.drive_once(20)? }
+        assert s.unfinished == 0 && s.peers.is_empty()
+    }
+}

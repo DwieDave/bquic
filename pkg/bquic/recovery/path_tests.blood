@@ -94,6 +94,42 @@ test "whoever gets no answer asks again after two seconds at most" {
     assert waits(2_000 * MS, 25_000 * MS)? == [6_025u64, 6_025, 6_025, 6_025, 6_025, 6_025, 6_025, 6_025, 6_025, 6_025, 6_025, 6_025]
 }
 
+test "a client that waits for a server to go on asks ever more rarely, and soon again once it did" {
+    let (p, news) = (Path.new(Config { client: true, seed: 1 }, 0), News {})
+    p.on_sent(.Initial, data(0), 0)
+    p.on_ack(.Initial, [Range { first: 0, last: 0 }], 0, .None, 10 * MS, mut news)?
+    p.discard(.Initial, 10 * MS)
+    p.on_sent(.Handshake, data(0), 10 * MS)
+    p.on_ack(.Handshake, [Range { first: 0, last: 0 }], 0, .None, 20 * MS, mut news)?
+    p.on_sent(.App, data(0), 20 * MS)
+    let from = 20 * MS
+    // Each question is answered after a round trip, and nothing else comes.
+    for n in 0..9u64 {
+        assert p.timer() == from + p.wait(p.rtt.pto(), n)
+        let at = p.timer()
+        p.on_timer(at, mut news)
+        assert news.probe is .Some(.Handshake)
+        p.on_sent(.App, data(n + 1), at)
+        p.on_sent(.Handshake, data(n + 1), at)
+        from = at + 10 * MS
+        p.on_ack(.Handshake, [Range { first: n + 1, last: n + 1 }], 0, .None, from, mut news)?
+    }
+    assert p.timer() - from >= 1_000 * MS
+    p.progress()
+    assert p.timer() == from + p.rtt.pto()
+    // Timeouts of what the client itself has to say do not count: they are over with the answer.
+    p.on_sent(.Handshake, data(10), from)
+    for pn in 11..14u64 {
+        let at = p.timer()
+        p.on_timer(at, mut news)
+        p.on_sent(.App, data(pn), at)
+        p.on_sent(.Handshake, data(pn), at)
+        from = at + 10 * MS
+    }
+    p.on_ack(.Handshake, [Range { first: 10, last: 13 }], 0, .None, from, mut news)?
+    assert p.timer() == from + p.rtt.pto()
+}
+
 test "a client whose packets are all answered still asks, until the server has its address" {
     let (p, news) = (Path.new(Config { client: true, seed: 1 }, 0), News {})
     p.on_sent(.Initial, data(0), 0)

@@ -116,3 +116,145 @@ test "after a ticket the application is asked again" {
         assert p.ends[0].early_taken() == .Some(true)
     }
 }
+
+/// What end `i` got under the keys that hold after the handshake.
+fn Pair.has_app_packets(p: Pair, i: u64) -> bool { p.ends[i].ways[0].nums.got.largest() is .Some(_) }
+
+test "whoever waits for a word costs no more than any handshake, however much it sends" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { check_peer: true, handshake_timeout_ms: 3_000 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.await_word(0)?
+        p.ends[0].accept_peer(p.now)?
+        // The client is through and pours; at the server nobody ever says a word.
+        let block = std.bytes.Bytes.zeroed(100_000)
+        let (n, most) = (0u64, 0u64)
+        while p.ends[0].life == .Open && p.now < 10_000 * MS {
+            if (try p.ends[0].open_uni_stream()) is .Ok(id) { let _ = try p.ends[0].stream_write(id, block.view_of(), true) }
+            let _ = p.wait(50)
+            n += 1
+            if p.ends.len_linear() == 2 {
+                most = std.num.max(most, p.ends[1].held.len())
+                assert p.ends[1].streams.by_id.is_empty() && !p.ends[1].is_handshake_completed()
+                if p.ends[1].is_closed() { break }
+            }
+        }
+        assert n > 10 && most == HELD_MOST && p.ends[1].is_closed() && p.now <= 3_200 * MS
+        assert (try p.ends[1].accept_peer(p.now)).is_err()
+    }
+}
+
+test "a client that a server's application refuses hears that, and nothing else" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig { check_peer: true, early_data: true, send_observed: true, take_observed: true, max_peer_addresses: 4 }, Line {}, 1, "echo", "echo")?
+        defer p.part()
+        p.await_word(0)?
+        p.ends[0].accept_peer(p.now)?
+        p.await_word(1)?
+        p.ends[1].add_address(end_at(3)) ?? ()
+        let _ = p.wait(1_000)
+        assert !p.has_app_packets(0)
+        p.ends[1].refuse_peer(p.now)?
+        let _ = p.wait(1_000)
+        // No ticket with which to come back, no token, no address, and the same words for everybody.
+        assert p.ends[0].next_ticket() is .None && p.ends[0].tokens.is_empty() && !p.ends[0].confirmed
+        assert p.news(0).filter { e => e != .ScidsChanged } == [.PeerToCheck, .HandshakeCompleted, .ConnectionClosed { is_application: false, code: 0x131 }]
+        assert p.ends[0].close_info() == .Some(CloseInfo { is_application: false, code: 0x131, frame_type: 0, reason: "the application does not take this peer" })
+    }
+}
+
+test "a server that a client's application refuses does not learn who the client is" {
+    provide { bquic.native.Native } {
+        let p = asked(Line {}, 1)?
+        defer p.part()
+        p.await_word(0)?
+        p.ends[0].refuse_peer(p.now)?
+        let _ = p.wait(1_000)
+        assert p.ends[1].close_info() is .Some(_) && p.ends[1].peer_raw_key() == .None && !p.ends[1].awaits_word() && !p.has_app_packets(1)
+    }
+}
+
+test "a word that comes after the end is too late, whoever was asked and whatever has waited" {
+    provide { bquic.native.Native } {
+        // The time for the handshake, then the idle time; with a program that did nothing else meanwhile.
+        for config in [TransportConfig { check_peer: true, handshake_timeout_ms: 3_000 }, TransportConfig { check_peer: true, handshake_timeout_ms: 0, max_idle_timeout_ms: 3_000 }] {
+            for who in 0..2u64 {
+                for yes in [true, false] {
+                    let p = pair_up(config, Line {}, 1, "echo", "echo")?
+                    defer p.part()
+                    for i in 0..who {
+                        p.await_word(i)?
+                        p.ends[i].accept_peer(p.now)?
+                        let id = p.ends[i].open_uni_stream()?
+                        let _ = p.ends[i].stream_write(id, b"waits", true)?
+                    }
+                    p.await_word(who)?
+                    let _ = p.wait(300)
+                    let late = p.now + 3_500 * MS
+                    let said = if yes { try p.ends[who].accept_peer(late) } else { try p.ends[who].refuse_peer(late) }
+                    let out = std.bytes.Bytes.new()
+                    assert said is .Err(.Timeout) && !p.ends[who].is_handshake_completed() && p.ends[who].streams.by_id.is_empty()
+                    assert p.ends[who].write_packet(mut out, late)? == 0
+                    let _ = try p.ends[who].handle_expiry(late)
+                    assert p.ends[who].is_closed()
+                }
+            }
+        }
+    }
+}
+
+test "the time that the application thinks is no round trip" {
+    provide { bquic.native.Native } {
+        let worst: u64 = 0
+        for ms in [100u64, 300, 600, 900, 5_000] {
+            let p = asked(Line {}, 1)?
+            defer p.part()
+            p.await_word(0)?
+            p.ends[0].accept_peer(p.now)?
+            let id = p.ends[0].open_bidi_stream()?
+            let _ = p.ends[0].stream_write(id, b"a word", false)?
+            p.await_word(1)?
+            let from = p.now
+            assert p.wait(ms) is .None
+            let (before, last) = (p.ends[0].stats().smoothed_rtt_ns, p.ends[1].held.len())
+            p.ends[1].accept_peer(p.now)?
+            // What the ACK is going to say: all that came has waited.
+            assert last > 0 && p.now >= from
+            worst = std.num.max(worst, p.ends[0].stats().smoothed_rtt_ns / before)
+            assert p.wait(100) is .None && p.ends[0].confirmed
+            worst = std.num.max(worst, p.ends[0].stats().smoothed_rtt_ns / before)
+        }
+        assert dbg(worst) < 2
+    }
+}
+
+test "nobody is asked about a peer with whom it cannot work anyway" {
+    provide { bquic.native.Native } {
+        let p = asked(Line {}, 1)?
+        defer p.part()
+        // As if the server had chosen a protocol that we never offered. OpenSSL lets that pass.
+        p.ends[0].alpn = ["another"]
+        for _ in 0..10u64 { let _ = p.wait(100) }
+        assert !p.news(0).contains(.PeerToCheck)
+        assert (p.ends[1].close_info() ?? CloseInfo { is_application: true, code: 0, frame_type: 0, reason: "" }).code == 0x178
+    }
+}
+
+test "a client that waits for the server's word asks ever more rarely" {
+    provide { bquic.native.Native } {
+        let p = asked(Line {}, 1)?
+        defer p.part()
+        p.await_word(0)?
+        p.ends[0].accept_peer(p.now)?
+        let id = p.ends[0].open_bidi_stream()?
+        let _ = p.ends[0].stream_write(id, b"a word", false)?
+        p.await_word(1)?
+        let before = p.ends[0].stats().pkt_sent
+        assert p.wait(8_000) is .None
+        // Twice as long each time, from 20 ms to two seconds.
+        let n = dbg(p.ends[0].stats().pkt_sent - before)
+        assert n >= 5 && n < 40
+        p.ends[1].accept_peer(p.now)?
+        assert p.wait(200) is .None && p.ends[0].confirmed
+    }
+}

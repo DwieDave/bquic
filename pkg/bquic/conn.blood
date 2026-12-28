@@ -147,6 +147,9 @@ struct Way {
     until: u64,
 }
 
+/// A packet that waits for its keys, or for the application's word.
+struct Parked { at: u64, bytes: std.bytes.Bytes }
+
 @derive(Copy, Eq, Show)
 enum Word { Unasked, Awaited, Given }
 
@@ -218,7 +221,9 @@ pub linear struct Connection {
     forged: u64,
     crypto: Vec<Crypto>,
     early: Vec<Numbers>,
-    held: Vec<std.bytes.Bytes>,
+    held: Vec<Parked>,
+    /// When the packet that is being read came. It may have waited since.
+    came_at: u64,
 
     /// As long as there is a handshake the first is path 0. With multipath there is one for every number that is allowed and
     /// not over, so there is always one.
@@ -404,7 +409,7 @@ priv fn begin(
         tls: move tls, tls_done: false, word: if config.check_peer { .Unasked } else { .Given }, unsaid: std.bytes.Bytes.new(), confirmed: false, alpn: move alpn
         initial: Guard { read: .Some(bquic.wire.Keys.initial(first_dcid, !client)), write: .Some(bquic.wire.Keys.initial(first_dcid, client)) }
         handshake: Guard.new(), app: Guard.new(), zero: Guard.new(), zero_until: NEVER, tickets: std.VecDeque.new(), tokens: [], tokens_told: 0, given: [], recalled: .None, taken: .None, after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
-        crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: []
+        crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: [], came_at: now
         ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], former: .None, strays: std.VecDeque.new(), back: 0, nat: Nat.new(), observed: 0
         here: local, there: remote, sent_from: local, sent_to: remote, mark: .NotEct, sent_mark: .NotEct, path_wish: .None, first_dcid, met: !client, answered: .None, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
         streams: Streams { fair: config.send_fairness, held_most: if config.send_window == 0 { std.u64.MAX } else { config.send_window }, ..Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window, config.max_connection_window, now) }, owed: []
@@ -558,6 +563,7 @@ priv fn suite_of(id: u16) -> bquic.wire.Suite fails { Violation } {
 fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic.native.Native } fails { Violation } {
     let why = "the TLS handshake failed"
     let alert: Option<u8> = .None
+    c.ways[0].net.progress()
     while c.tls.next() is .Some(news) {
         match news {
             .Message { level, at, len } => {
@@ -608,22 +614,33 @@ fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic.n
         fail Violation { code, why }
     }
     if !(state is .Done) || c.tls_done { return }
+    c.agree()?
     if c.word is .Given { c.complete(now)? } else if c.word is .Unasked {
         c.word = .Awaited
         c.streams.events.push_back(.PeerToCheck)
     }
 }
 
-/// Only after `Event.PeerToCheck`: the peer is who it should be, and the handshake goes on.
-pub fn Connection.accept_peer(mut c: Connection, now_ns: u64) needs { bquic.native.Native } fails { Error } {
+/// The time of the application's word about the peer, if it is asked for and not too late.
+priv fn Connection.hear_word(mut c: Connection, now_ns: u64) -> u64 fails { Error } {
     if !c.awaits_word() { fail .InvalidState { detail: "nobody waits for a word" } }
     let now = c.tell_time(now_ns)
+    if now >= c.idle_at() || now >= c.handshake_until() { fail .Timeout }
+    now
+}
+
+/// Only after `Event.PeerToCheck`: the peer is who it should be, and the handshake goes on. Fails with `Timeout` when its time was
+/// over before; `handle_expiry` then ends the connection.
+pub fn Connection.accept_peer(mut c: Connection, now_ns: u64) needs { bquic.native.Native } fails { Error } {
+    let now = c.hear_word(now_ns)?
     c.word = .Given
     let _ = c.crypto[HANDSHAKE].out.write(c.unsaid.view_of(), NEVER)
     c.unsaid.clear()
+    c.ways[0].net.progress()
     c.complete(now) catch { v => {
+        let why = v.why.clone()
         c.fault(v, 0, now)
-        return
+        fail .ProtocolError { detail: why }
     } }
     // Whoever sent the last datagram may be somebody else.
     c.here = c.ways[0].local
@@ -633,8 +650,7 @@ pub fn Connection.accept_peer(mut c: Connection, now_ns: u64) needs { bquic.nati
 
 /// Only after `Event.PeerToCheck`: ends the connection. The peer hears a TLS alert, `access_denied` if you name no other.
 pub fn Connection.refuse_peer(mut c: Connection, now_ns: u64, alert: u8 = 49) fails { Error } {
-    if !c.awaits_word() { fail .InvalidState { detail: "nobody waits for a word" } }
-    let now = c.tell_time(now_ns)
+    let now = c.hear_word(now_ns)?
     c.fault(Violation { code: 0x100 + alert.to_u64(), why: "the application does not take this peer" }, 0, now)
 }
 
@@ -705,11 +721,15 @@ fn Connection.meet(mut c: Connection, move p: bquic.wire.Params, now: u64) needs
     c.ways[0].net.idle_timeout(c.silence())
 }
 
-priv fn Connection.complete(mut c: Connection, now: u64) needs { bquic.native.Native } fails { Violation } {
+/// Whether the two can work together at all, once TLS is done.
+priv fn Connection.agree(c: Connection) needs { bquic.native.Native } fails { Violation } {
     if !c.has_peer { fail Violation { code: 0x16d, why: "no transport parameters" } }
     let chosen = c.tls.alpn()
     let agreed = if chosen is .Some(name) { c.role is .Server || c.alpn.contains(name) } else { false }
     if !agreed { fail Violation { code: 0x178, why: "no application protocol in common" } }
+}
+
+priv fn Connection.complete(mut c: Connection, now: u64) needs { bquic.native.Native } fails { Violation } {
     c.tls_done = true
     if c.role is .Client { c.end_early(now)? } else if c.zero.read is .Some(_) { c.zero_until = now + c.three_pto() }
     c.streams.events.push_back(.HandshakeCompleted)

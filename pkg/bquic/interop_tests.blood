@@ -605,3 +605,102 @@ test "iroh acknowledges as often as we ask, and its searches ask us to answer at
         assert 2 * acks[1] < acks[0]
     }
 }
+
+/// Goes on for a second while the application thinks about who that is.
+priv fn think(mut c: Connection, fd: std.os.Fd, mut b: Burst, until: u64) -> bool needs { bquic.native.Native, std.sys.Clock, std.sys.Net } fails { Error, std.sys.IoError } {
+    while !c.awaits_word() && std.sys.Clock.now() < until { pump(mut c, fd, fd, mut b)? }
+    let done = std.sys.Clock.now() + 1_000 * MS
+    while std.sys.Clock.now() < done { pump(mut c, fd, fd, mut b)? }
+    c.awaits_word() && !c.is_handshake_completed()
+}
+
+test "iroh waits while our application decides whether to talk to it" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        let child = start(path, ["serve"])?
+        defer child.abort()
+        let seen = std.bytes.Bytes.new()
+        let id: [u8; 32] = [0; 32]
+        let _ = std.enc.hex_decode(said(mut child, mut seen, "id")?, mut id)?
+        let to = std.sys.SocketAddr.parse(said(mut child, mut seen, "addr")?)?
+        let fd = udp()?
+        defer close(move fd)
+        tune(fd)
+        let ctx = ClientTlsCtx.with_raw_key(raw_key(1, "interop/1"), id)?
+        defer ctx.close()
+        let c = Connection.client_with_tls(ctx, "", TransportConfig { check_peer: true }, place(fd)?, to, std.sys.Clock.now())?
+        defer c.destroy()
+        let (b, back, ended) = (Burst.new(), std.bytes.Bytes.new(), false)
+        let until = std.sys.Clock.now() + 8_000 * MS
+        assert think(mut c, fd, mut b, until)? && c.peer_raw_key() == .Some(id)
+        c.accept_peer(std.sys.Clock.now())?
+        let stream = c.open_bidi_stream()?
+        let _ = c.stream_write(stream, "hello from blood", true)?
+        while !ended && std.sys.Clock.now() < until {
+            pump(mut c, fd, fd, mut b)?
+            while c.next_event() is .Some(e) { if e is .StreamReadable { .. } { ended = c.stream_read(stream, mut back, 1_000)?.fin } }
+        }
+        assert ended && back.view_of() == b"hello from blood"
+    }
+}
+
+test "iroh, which calls, waits for our application's word and hears a no" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        for takes in [true, false] {
+            let fd = udp()?
+            defer close(move fd)
+            tune(fd)
+            let here = place(fd)?
+            let ctx = ServerTlsCtx.with_raw_key(raw_key(2, "interop/1"))?
+            defer ctx.close()
+            let id = std.enc.hex_str(std.crypto.ed25519_public([2; 32]))
+            let child = start(path, ["connect", move id, "--addr", here.text()])?
+            defer child.abort()
+            let (seen, b) = (std.bytes.Bytes.new(), Burst.new())
+            let until = std.sys.Clock.now() + 8_000 * MS
+            let lines: Vec<Connection> = Vec.new_linear()
+            defer std.Vec.drain_with(move lines) { move c => c.destroy() }
+            while lines.len_linear() == 0 && std.sys.Clock.now() < until {
+                b.receive(fd)?
+                for i in 0..b.len() {
+                    let .Some(from) = b.addr(i) else { continue }
+                    if lines.len_linear() == 0 {
+                        let made = Connection.server_with_tls(ctx, b.packet(i), TransportConfig { check_peer: true }, here, from, std.sys.Clock.now())?
+                        lines.push_linear(move made)
+                        continue
+                    }
+                    lines[0].read_packet(b.packet(i), here, from, std.sys.Clock.now())?
+                }
+            }
+            assert think(mut lines[0], fd, mut b, until)? && lines[0].peer_raw_key() is .Some(_)
+            if takes { lines[0].accept_peer(std.sys.Clock.now())? } else { lines[0].refuse_peer(std.sys.Clock.now())? }
+            while !lines[0].is_draining() && !lines[0].is_closed() && std.sys.Clock.now() < until {
+                pump(mut lines[0], fd, fd, mut b)?
+                while lines[0].next_event() is .Some(e) {
+                    let .StreamReadable { id: stream, .. } = e else { continue }
+                    let got = std.bytes.Bytes.new()
+                    let r = lines[0].stream_read(stream, mut got, 1_000)?
+                    let _ = lines[0].stream_write(stream, got.view_of(), r.fin)?
+                }
+            }
+            if takes {
+                assert said(mut child, mut seen, "echo")? == "hello from rust"
+            } else {
+                assert heard(mut child, mut seen, "echo", 300 * MS)? is .None
+                // It has read our no: else it would go on asking for an answer, every two seconds at the least. Its program prints what
+                // it heard, but not before it has ended, and that takes it from seconds to over half a minute.
+                let (more, end) = (0u64, std.sys.Clock.now() + 3_000 * MS)
+                while std.sys.Clock.now() < end {
+                    b.receive(fd)?
+                    more += b.len()
+                }
+                assert more == 0 && lines[0].is_closed()
+            }
+        }
+    }
+}

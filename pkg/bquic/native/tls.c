@@ -303,6 +303,21 @@ int32_t bquic_tls_ask(void *ctx, const uint8_t *roots, size_t len, uint32_t opti
     return SSL_CTX_set_session_ticket_cb(ctx, shorten_ticket, NULL, NULL) == 1 ? 0 : -1;
 }
 
+/* The one we know needs no list of revoked certificates that clears it, for whoever signed it need not be there. */
+static int spare_the_pinned(int ok, X509_STORE_CTX *store) {
+    STACK_OF(X509) *chain = X509_STORE_CTX_get0_chain(store);
+    if (ok || !chain || X509_STORE_CTX_get_error_depth(store) != sk_X509_num(chain) - 1) return ok;
+    switch (X509_STORE_CTX_get_error(store)) {
+    case X509_V_ERR_UNABLE_TO_GET_CRL:
+    case X509_V_ERR_UNABLE_TO_GET_CRL_ISSUER:
+    case X509_V_ERR_CRL_SIGNATURE_FAILURE:
+    case X509_V_ERR_CRL_HAS_EXPIRED:
+        X509_STORE_CTX_set_error(store, X509_V_OK);
+        return 1;
+    }
+    return 0;
+}
+
 /* The last certificate that the server sent has to be the one we know, and is then the only root. The chain to it, the
  * dates and the name are checked as ever. */
 static int check_pinned(X509_STORE_CTX *store, void *arg) {
@@ -319,6 +334,7 @@ static int check_pinned(X509_STORE_CTX *store, void *arg) {
         X509_STORE_CTX_set0_trusted_stack(store, roots);
         /* It need not have signed itself. */
         X509_STORE_CTX_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN);
+        X509_STORE_CTX_set_verify_cb(store, spare_the_pinned);
         ok = X509_verify_cert(store) == 1;
         X509_STORE_CTX_set0_trusted_stack(store, NULL);
     }
