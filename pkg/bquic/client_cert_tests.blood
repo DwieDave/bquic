@@ -697,3 +697,54 @@ test "whatever a signer writes into a list or a certificate does no harm, and wh
         }
     }
 }
+
+test "a list whose first line is damaged is not passed over" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (old, new) = (list_of(ROOT_A, NOBODY, 3, DAY), list_of(ROOT_A, ME, 1, DAY))
+        new.set(8, 88)
+        let s = ServerConfig { client_revoked_pem: .Some(both(old, new)), ..server_that_asks(false) }
+        assert asks_in(s, shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()), .None)? is .Unusable
+    }
+}
+
+/// A list of nobody, one day old, with one bit of its signature changed.
+priv fn badly_signed() -> std.bytes.Bytes needs { std.sys.Clock } fails { Malformed } {
+    let d = unwrapped(list_of(ROOT_A, NOBODY, 1, DAY))?
+    d.set(d.len() - 1, d.byte(d.len() - 1) ^ 1)
+    pem("X509 CRL", d.view_of())
+}
+
+test "lists that a running server does not take change nothing" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let server = ServerConfig { client_revoked_pem: .Some(list_of(ROOT_A, NOBODY, 3, DAY)), ..server_that_asks(false) }
+        let p = meet_with(server, shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()))?
+        defer p.part()
+        assert (try p.ctx.add_revoked(both(badly_signed()?, pem("X509 CRL", b"no list")).view_of())).is_err()
+        p.shake_hands()?
+    }
+}
+
+test "after a list with a wrong signature the right one helps" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let server = ServerConfig { client_revoked_pem: .Some(list_of(ROOT_A, NOBODY, 3, DAY)), ..server_that_asks(false) }
+        let p = meet_with(server, shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()))?
+        defer p.part()
+        let _ = try p.ctx.add_revoked(badly_signed()?.view_of())
+        p.ctx.add_revoked(list_of(ROOT_A, NOBODY, 1, DAY).view_of())?
+        p.shake_hands()?
+    }
+}
+
+test "nor is a certificate, in a chain or among the roots" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (own, middle, root) = (pem("CERTIFICATE", cert(SERVER, MIDDLE, FOR_SERVERS, DAY).view_of()), middle_pem(DAY), root_pem(ROOT_A))
+        middle.set(8, 88)
+        root.set(8, 88)
+        let s = try ServerTlsCtx.new(ServerConfig { cert_pem: both(own, middle), key_pem: key_pem(SERVER), alpn: ["echo"] })
+        let c = try ClientTlsCtx.new(ClientConfig { alpn: ["echo"], ca_pem: .Some(both(root_pem(ROOT_B), root)) })
+        let taken = [s.is_ok(), c.is_ok()]
+        if move s is .Ok(x) { x.close() }
+        if move c is .Ok(x) { x.close() }
+        assert taken == [false, false]
+    }
+}
