@@ -1,0 +1,313 @@
+/// Random handshakes in which the application has the last word, on bad lines and with programs that are stopped meanwhile.
+namespace bquic
+
+/// What one end's application says about its peer, `due` ms after its connection began, or as soon as it is asked if that is
+/// later. NEVER: it says nothing.
+@derive(Copy, Show)
+struct Opinion { asks: bool, yes: bool, due: u64 }
+
+@derive(Show)
+struct Trial {
+    seed: u64,
+    delay: u64,
+    loses: u64,
+    mixes: u64,
+    /// In ms, as all times here.
+    limit: u64,
+    idle: u64,
+    retry: bool,
+    early: bool,
+    says: [Opinion; 2],
+    /// When the line is down, and when one end's program is stopped.
+    down: (u64, u64),
+    stopped: (u64, u64),
+    who: u64,
+    /// What a program does first when it is called: 0 reads, 1 looks at the clock, 2 gives its word.
+    first: u64,
+    keeps: u64,
+}
+
+/// What happened, each at both ends.
+struct Seen {
+    began: [u64; 2],
+    asked: [u64; 2],
+    said: [u64; 2],
+    done: [u64; 2],
+    over: [u64; 2],
+    /// Whether the other end's word came.
+    heard: [bool; 2],
+    code: [u64; 2],
+    /// When each end wrote something.
+    wrote: [Vec<u64>; 2],
+}
+
+priv fn amiss(what: str) -> Error { .InvalidState { detail: what.clone() } }
+
+priv fn Dice.pick(mut d: Dice, all: [u64]) -> u64 { all[d.below(all.len())] }
+
+fn trial(seed: u64) -> Trial {
+    let d = Dice { state: seed * 9_973 + 7 }
+    let limit = d.pick([1_500, 3_000, 10_000])
+    let (delay, loses, mixes) = (d.pick([1, 5, 20, 100]), d.pick([0, 0, 0, 5, 20]), d.pick([0, 0, 30]))
+    let (idle, retry, early) = (d.pick([5_000, 30_000]), d.below(3) == 0, d.below(3) == 0)
+    let asks = d.below(3)
+    let says = [d.opinion(asks != 1, limit), d.opinion(asks != 2, limit)]
+    let never: (u64, u64) = (0, 0)
+    let down = if d.below(4) == 0 { (d.below(limit), d.pick([50, 400, 2_000, 6_000])) } else { never }
+    let stopped = if d.below(3) == 0 { (d.below(limit), d.pick([300, 1_200, 4_000, 12_000])) } else { never }
+    Trial { seed, delay, loses, mixes, limit, idle, retry, early, says, down, stopped, who: d.below(2), first: d.below(3), keeps: d.pick([0, 0, 1_000]) }
+}
+
+priv fn Dice.opinion(mut d: Dice, asks: bool, limit: u64) -> Opinion {
+    let due = match d.below(8) {
+        0 | 1 | 2 => 0,
+        3 | 4 => d.below(limit),
+        5 => limit - 60 + d.below(120),
+        6 => limit + d.below(40_000),
+        _ => NEVER,
+    }
+    Opinion { asks, yes: d.below(4) != 0, due }
+}
+
+fn Trial.config(t: Trial, i: u64) -> TransportConfig {
+    TransportConfig {
+        check_peer: t.says[i].asks, early_data: true, handshake_timeout_ms: t.limit, max_idle_timeout_ms: t.idle, keep_alive_ms: t.keeps
+        max_paths: 3, max_peer_addresses: 3, send_observed: true, take_observed: true
+    }
+}
+
+fn Trial.line(t: Trial) -> Line { Line { delay: t.delay * MS, loses: t.loses, doubles: t.mixes / 2, shuffles: t.mixes } }
+
+/// A client that is about to begin, with a ticket if it is to send early.
+fn Trial.pair(t: Trial) -> Pair needs { bquic.native.Native } fails { Error } {
+    if !t.early {
+        let p = pair_up(t.config(0), t.line(), t.seed + 1, "echo", "echo")?
+        p.config = t.config(1)
+        return p
+    }
+    let p = pair_up(TransportConfig { check_peer: false, handshake_timeout_ms: 10_000, keep_alive_ms: 1_000, ..t.config(0) }, Line {}, t.seed + 1, "echo", "echo")?
+    errdefer p.part()
+    p.shake_hands()?
+    p.run(500)?
+    let ticket = p.ends[0].next_ticket() ?? std.bytes.Bytes.new()
+    let client = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
+    defer client.close()
+    let c = Connection.client_with_ticket(client, "", t.config(0), end_at(0), end_at(1), p.now, ticket.view_of())?
+    std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+    p.ends.push_linear(move c)
+    p.ways = [[], []]
+    p.line = t.line()
+    p.config = t.config(1)
+    p
+}
+
+/// A server for what came, or the Retry that it answers.
+priv fn Pair.called(mut p: Pair, t: Trial, d: std.bytes.Bytes) needs { bquic.native.Native } {
+    let secret: [u8; 32] = [9; 32]
+    let made = if t.retry {
+        try Connection.server_after_retry(secret, p.ctx, d.view_of(), p.config, end_at(1), end_at(0), p.now)
+    } else {
+        try Connection.server_with_tls(p.ctx, d.view_of(), p.config, end_at(1), end_at(0), p.now)
+    }
+    match move made {
+        .Ok(s) => p.ends.push_linear(move s),
+        .Err(_) => if t.retry {
+            let answer = std.bytes.Bytes.new()
+            if (try write_retry(secret, d.view_of(), end_at(0), p.now, mut answer)) is .Ok(n) && n > 0 { p.put(0, answer) }
+        },
+    }
+}
+
+/// How much end `i` can read of this stream.
+priv fn Pair.reads(mut p: Pair, i: u64, id: bquic.wire.StreamId) -> u64 {
+    if !p.ends[i].streams.by_id.contains(id.raw()) { return 0 }
+    let got = std.bytes.Bytes.new()
+    let _ = try p.ends[i].stream_read(id, mut got, 1_000)
+    got.len()
+}
+
+/// Runs it until nothing more can happen. Fails as soon as something happens that never may.
+fn play(t: Trial) -> Seen needs { bquic.native.Native } fails { Error } {
+    let p = t.pair()?
+    defer p.part()
+    let start = p.now
+    let s = Seen { began: [start, NEVER], asked: [NEVER, NEVER], said: [NEVER, NEVER], done: [NEVER, NEVER], over: [NEVER, NEVER], heard: [false, false], code: [0, 0], wrote: [[], []] }
+    let (down, up) = (start + t.down.0 * MS, start + (t.down.0 + t.down.1) * MS)
+    let (sleeps, wakes) = (start + t.stopped.0 * MS, start + (t.stopped.0 + t.stopped.1) * MS)
+    let until = start + (t.limit + 2 * t.idle + t.down.1 + t.stopped.1 + 10_000) * MS
+    let words: [Option<bquic.wire.StreamId>; 2] = [.None, .None]
+    let (gone, stood): (u64, u64) = (0, 0)
+    let out = std.bytes.Bytes.new()
+    if p.ends[0].can_send_early() && (try p.ends[0].open_bidi_stream()) is .Ok(id) { let _ = p.ends[0].stream_write(id, b"early", true)? }
+    while p.now < until {
+        let awake = [t.who != 0 || p.now < sleeps || p.now >= wakes, t.who != 1 || p.now < sleeps || p.now >= wakes]
+        p.line.loses = if p.now >= down && p.now < up { 100 } else { t.loses }
+        for i in 0..2u64 {
+            if !awake[i] { continue }
+            // 0 reads, 1 the clock, 2 the word, 3 writes.
+            for k in 0..3u64 {
+                let what = (t.first + k) % 3
+                if what == 0 {
+                    while p.land(i) is .Some(d) {
+                        if i == p.ends.len_linear() {
+                            p.called(t, d)
+                            if p.ends.len_linear() == 2 {
+                                s.began[1] = p.now
+                                let _ = try p.ends[1].add_address(spot(11))
+                            }
+                        } else { let _ = try p.ends[i].read_packet(d.view_of(), end_at(i), end_at(1 - i), p.now) }
+                    }
+                }
+                if i >= p.ends.len_linear() { continue }
+                if what == 1 { let _ = try p.ends[i].handle_expiry(p.now) }
+                if what == 2 { p.judge(t, i, mut s)? }
+                p.look(t, i, words, mut s)?
+            }
+            if i >= p.ends.len_linear() { continue }
+            if p.ends[i].is_handshake_completed() && words[i] == .None && (try p.ends[i].open_uni_stream()) is .Ok(id) {
+                let _ = p.ends[i].stream_write(id, b"word", true)?
+                words[i] = .Some(id)
+                if i == 1 { p.ends[1].give_token(b"a token")? }
+            }
+            let any = false
+            for _ in 0..256u64 {
+                out.clear()
+                if ((try p.ends[i].write_packet(mut out, p.now)).ok() ?? 0) == 0 { break }
+                p.put(1 - i, out)
+                any = true
+            }
+            if any { s.wrote[i].push(p.now) }
+        }
+        let at = until
+        for change in [down, up, sleeps, wakes] { if change > p.now { at = std.num.min(at, change) } }
+        for i in 0..2u64 {
+            if !awake[i] { continue }
+            for f in p.ways[i] { at = std.num.min(at, f.at) }
+            if i >= p.ends.len_linear() { continue }
+            at = std.num.min(at, p.ends[i].next_expiry_ns() ?? NEVER)
+            if p.ends[i].awaits_word() && s.said[i] == NEVER && t.says[i].due != NEVER { at = std.num.min(at, std.num.max(s.asked[i], s.began[i] + t.says[i].due * MS)) }
+        }
+        if at > p.now { stood = 0 } else { stood += 1 }
+        if stood > 300 { fail amiss("spins") }
+        p.now = std.num.max(p.now, at)
+    }
+    s
+}
+
+/// The application of end `i` gives its word, if it is time.
+priv fn Pair.judge(mut p: Pair, t: Trial, i: u64, mut s: Seen) needs { bquic.native.Native } fails { Error } {
+    let o = t.says[i]
+    if !o.asks || s.asked[i] == NEVER || s.said[i] != NEVER || o.due == NEVER || p.now < s.began[i] + o.due * MS { return }
+    let waited = p.ends[i].awaits_word()
+    let r = if o.yes { try p.ends[i].accept_peer(p.now) } else { try p.ends[i].refuse_peer(p.now) }
+    // Too late: the clock has only not been looked at yet.
+    if r is .Err(.Timeout) && p.now >= std.num.min(s.began[i] + t.limit * MS, p.ends[i].next_expiry_ns() ?? NEVER) { return }
+    if r.is_ok() != waited { fail amiss("end $i waits ${waited} for a word, and it counts ${r.is_ok()}") }
+    if waited { s.said[i] = p.now }
+    // Twice is once too often.
+    if (try p.ends[i].accept_peer(p.now)).is_ok() || (try p.ends[i].refuse_peer(p.now)).is_ok() { fail amiss("end $i can say it twice") }
+}
+
+/// What end `i` can see now, and may.
+priv fn Pair.look(mut p: Pair, t: Trial, i: u64, words: [Option<bquic.wire.StreamId>; 2], mut s: Seen) needs { bquic.native.Native } fails { Error } {
+    let agrees = [!t.says[0].asks || (t.says[0].yes && s.said[0] != NEVER), !t.says[1].asks || (t.says[1].yes && s.said[1] != NEVER)]
+    while p.ends[i].next_event() is .Some(e) {
+        match e {
+            .PeerToCheck => {
+                if s.asked[i] != NEVER || !t.says[i].asks { fail amiss("end $i is asked again, or without wishing it") }
+                s.asked[i] = p.now
+            },
+            .ConnectionClosed { .. } => {},
+            // 0-RTT comes before the word.
+            .StreamOpened { .. } | .StreamReadable { .. } => if !agrees[i] && (i == 0 || !t.early) { fail amiss("end $i hears $e before its word") },
+            _ => if !agrees[i] { fail amiss("end $i hears $e before its word") },
+        }
+    }
+    if words[1 - i] is .Some(id) && p.reads(i, id) > 0 {
+        if !agrees[i] { fail amiss("end $i reads before its word") }
+        s.heard[i] = true
+    }
+    if s.done[i] == NEVER && p.ends[i].is_handshake_completed() {
+        s.done[i] = p.now
+        if !agrees[i] { fail amiss("end $i is connected before its word") }
+        if p.now > s.began[i] + t.limit * MS { fail amiss("end $i, ${if t.says[i].asks { "with" } else { "without" }} a word of its own, is connected ${(p.now - s.began[i]) / MS} ms after it began") }
+    }
+    if i == 1 && !agrees[0] && (s.asked[1] != NEVER || s.done[1] != NEVER) { fail amiss("the server goes on without the client's word") }
+    if i == 0 && !agrees[1] {
+        if p.ends[0].next_ticket() is .Some(_) { fail amiss("a ticket from a server that has not agreed") }
+        if p.ends[0].next_token() is .Some(_) { fail amiss("a token from a server that has not agreed") }
+        if p.ends[0].confirmed { fail amiss("confirmed by a server that has not agreed") }
+    }
+    if !agrees[1 - i] && (p.ends[i].seen_at() is .Some(_) || !p.ends[i].peer_addresses().is_empty()) { fail amiss("end $i has an address from one that has not agreed") }
+    if s.over[i] == NEVER && p.ends[i].life != .Open {
+        s.over[i] = p.now
+        if p.ends[i].close_info() is .Some(why) { s.code[i] = why.code }
+    }
+}
+
+/// How it ended, in a word. Fails if it should have ended otherwise.
+fn Trial.outcome(t: Trial, s: Seen) -> str fails { Error } {
+    let start = s.began[0]
+    let easy = t.loses == 0 && t.down.1 == 0 && t.stopped.1 == 0
+    for i in 0..2u64 {
+        if s.began[i] == NEVER || s.done[i] != NEVER { continue }
+        if s.over[i] == NEVER { fail amiss("end $i stays half open") }
+        // Whoever is stopped can only notice after that.
+        let late = if t.who == i { t.stopped.1 } else { 0 }
+        if s.over[i] > s.began[i] + (t.limit + late + 1) * MS { fail amiss("end $i gives up only after ${(s.over[i] - s.began[i]) / MS} ms") }
+    }
+    // Whoever waits asks ever more rarely, down to once in two seconds.
+    let known = std.num.max(s.done[0], s.done[1])
+    for i in 0..2u64 {
+        let (n, last) = (0u64, start)
+        for at in s.wrote[i] { if at <= std.num.min(known, s.over[i]) {
+            n += 1
+            last = at
+        } }
+        if n > 50 + (last - start) / (500 * MS) { fail amiss("end $i wrote $n times in ${(last - start) / MS} ms of a handshake") }
+    }
+    let refused = [s.said[0] != NEVER && !t.says[0].yes, s.said[1] != NEVER && !t.says[1].yes]
+    for i in 0..2u64 {
+        if !refused[i] { continue }
+        if s.began[1 - i] != NEVER && s.over[1 - i] == NEVER { fail amiss("end ${1 - i} was refused and stays") }
+        if easy && s.code[1 - i] != 0x131 && s.said[i] + 2 * t.delay * MS < s.began[1 - i] + t.limit * MS { fail amiss("end ${1 - i} was refused and hears ${s.code[1 - i]}") }
+        return "refused"
+    }
+    if s.done[0] != NEVER && s.done[1] != NEVER {
+        if s.heard[0] && s.heard[1] { return "talks" }
+        // Or too much was lost of the little that is said while one waits.
+        if t.stopped.1 + t.down.1 + 2_000 >= t.idle || (t.loses > 0 && t.idle < 10_000) { return "connected, and then silent for too long" }
+        fail amiss("both are connected, and a word does not arrive: ${s.heard[0]} ${s.heard[1]}, connected ${s.done[0] / MS} ${s.done[1] / MS}, over ${s.over[0] / MS} ${s.over[1] / MS}")
+    }
+    if s.over[0] == NEVER { fail amiss("the client stays, though the server never was connected") }
+    // Both agreed, and there was time left.
+    let last = std.num.max(start + (t.down.0 + t.down.1) * MS, start + (t.stopped.0 + t.stopped.1) * MS)
+    let silent = false
+    for i in 0..2u64 {
+        if !t.says[i].asks { continue }
+        if s.said[i] == NEVER { silent = true } else { last = std.num.max(last, s.said[i]) }
+    }
+    let room = if easy { 8 * t.delay + 100 } else { 6_000 }
+    if silent { return "no word" }
+    if last + room * MS < start + t.limit * MS { fail amiss("both agree, and are not connected") }
+    "no time left"
+}
+
+test "no byte before the application's word, no connection after its time, and whoever waits asks ever more rarely" {
+    provide { bquic.native.Native } {
+        let (talks, refused): (u64, u64) = (0, 0)
+        for seed in 0..300u64 {
+            let t = trial(seed)
+            let how = try {
+                let s = play(t)?
+                t.outcome(s)?
+            } catch { e => {
+                dbg("$t")
+                fail e
+            } }
+            if how == "talks" { talks += 1 }
+            if how == "refused" { refused += 1 }
+        }
+        assert talks > 80 && refused > 30
+    }
+}

@@ -563,3 +563,137 @@ test "with a pin on one in the middle, the others are looked up and that one is 
         }
     }
 }
+
+// Lists and certificates that somebody damaged.
+
+/// What is in a PEM block.
+priv fn unwrapped(p: std.bytes.Bytes) -> std.bytes.Bytes fails { Malformed } {
+    let (body, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for line in p.to_str()?.lines() { if !line.starts_with("-") { body.push_str(line) } }
+    out.push_bytes(std.enc.base64_decode_vec(body.view_of(), .Standard)?.view_of())
+    out
+}
+
+/// `d` with one to three things done to it: cut, bits and lengths changed, pieces swapped, taken out or doubled, a huge length put in.
+priv fn damaged(d: [u8], mut dice: Dice) -> std.bytes.Bytes {
+    let now = std.bytes.Bytes.new()
+    now.push_bytes(d)
+    for _ in 0..1 + dice.below(3) {
+        if now.len() < 8 { return now }
+        let n = now.len()
+        let (a, b) = (dice.below(n), dice.below(n))
+        let (from, to) = (std.num.min(a, b), std.num.min(std.num.max(a, b), std.num.min(a, b) + 40))
+        let next = std.bytes.Bytes.new()
+        match dice.below(8) {
+            0 => next.push_bytes(now.view_of()[0..a]),
+            1 | 2 => {
+                next.push_bytes(now.view_of())
+                next.set(a, now.byte(a) ^ (1u8 << dice.below(8).to_u8()))
+            },
+            3 | 4 => {
+                // Often it is a length, as short as these are.
+                next.push_bytes(now.view_of())
+                next.set(a, [0u8, 1, 0x7f, 0x80, 0x81, 0x82, 0x84, 0x88, 0xff][dice.below(9)])
+            },
+            5 => {
+                next.push_bytes(now.view_of()[0..from])
+                next.push_bytes(now.view_of()[to..n])
+            },
+            6 => {
+                next.push_bytes(now.view_of()[0..to])
+                next.push_bytes(now.view_of()[from..n])
+            },
+            _ => {
+                next.push_bytes(now.view_of()[0..a])
+                next.push_bytes([0x30, 0x84, 0xff, 0xff, 0xff, 0xff])
+                next.push_bytes(now.view_of()[a..n])
+            },
+        }
+        now = move next
+    }
+    now
+}
+
+/// The body signed by `by`, right or wrong as it is.
+priv fn signed_by(by: u8, body: [u8]) -> std.bytes.Bytes {
+    let algorithm = der(48, [der(6, [[43, 101, 112]]).view_of()])
+    let signed = std.crypto.ed25519_sign_bytes([by; 32], body)
+    der(48, [body, algorithm.view_of(), der(3, [[0], signed]).view_of()])
+}
+
+/// The first part of a signed thing, which is what is signed.
+priv fn body_of(d: [u8]) -> std.bytes.Bytes {
+    let at: u64 = if d[1] < 128 { 2 } else { 2 + (d[1] & 0x7f).to_u64() }
+    let size: u64 = d[at + 1].to_u64()
+    let head: u64 = 2
+    if size >= 128 {
+        head = 2 + size - 128
+        size = 0
+        for i in 2..head { size = size * 256 + d[at + i].to_u64() }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(d[at..at + head + size])
+    out
+}
+
+priv fn holds(all: [u8], part: [u8]) -> bool {
+    if part.len() > all.len() { return false }
+    for i in 0..all.len() - part.len() + 1 { if all[i] == part[0] && all[i..i + part.len()] == part { return true } }
+    false
+}
+
+@derive(Copy, Eq, Show)
+enum Answer { Unusable, Refused { code: u64 }, In }
+
+/// What becomes of this client at this server.
+priv fn asks_in(server: ServerConfig, client: ClientConfig, later: Option<std.bytes.Bytes>) -> Answer needs { bquic.native.Native } fails { Error } {
+    let made = try meet_with(server, client)
+    let .Ok(p) = move made else { return .Unusable }
+    defer p.part()
+    if later is .Some(more) && (try p.ctx.add_revoked(more.view_of())).is_err() { return .Unusable }
+    for _ in 0..20u64 {
+        let _ = p.wait(20)
+        if p.ends[0].close_info() is .Some(why) { return .Refused { code: why.code } }
+        if p.ends.len_linear() == 2 && p.ends[1].is_handshake_completed() { return .In }
+    }
+    .Refused { code: 0 }
+}
+
+test "no damaged list lets in whom it names, and where one still counts nothing that is signed was damaged" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (server, client) = (server_that_asks(false), shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()))
+        let (names_me, names_nobody) = (unwrapped(list_pem(ROOT_A, ME, DAY))?, unwrapped(list_pem(ROOT_A, NOBODY, DAY))?)
+        let signed = body_of(names_nobody.view_of())
+        for round in 0..400u64 {
+            let (dice, me) = (Dice { state: round * 7_919 + 3 }, round % 2 == 0)
+            let d = if me { damaged(names_me.view_of(), mut dice) } else { damaged(names_nobody.view_of(), mut dice) }
+            let bad = pem("X509 CRL", d.view_of())
+            // At the start, or while the server runs.
+            let later = round % 4 > 1
+            let s = ServerConfig { client_revoked_pem: if later { .None } else { .Some(bad.clone()) }, ..server.clone() }
+            let a = asks_in(s, client, if later { .Some(bad.clone()) } else { .None })?
+            if a is .In {
+                dbg("round $round")
+                assert !me && holds(d.view_of(), signed.view_of())
+            }
+        }
+    }
+}
+
+test "whatever a signer writes into a list or a certificate does no harm, and what was damaged after it signed proves nothing" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (server, good) = (server_that_asks(false), cert(ME, ROOT_A, FOR_CLIENTS, DAY))
+        let list = unwrapped(list_pem(ROOT_A, ME, DAY))?
+        for round in 0..300u64 {
+            let dice = Dice { state: round * 7_927 + 5 }
+            let bad = damaged(good.view_of(), mut dice)
+            if asks_in(server, shows(bad.view_of()), .None)? is .In {
+                dbg("round $round")
+                assert holds(bad.view_of(), body_of(good.view_of()).view_of())
+            }
+            let _ = asks_in(server, shows(signed_by(ROOT_A, damaged(body_of(good.view_of()).view_of(), mut dice).view_of()).view_of()), .None)?
+            let odd = pem("X509 CRL", signed_by(ROOT_A, damaged(body_of(list.view_of()).view_of(), mut dice).view_of()).view_of())
+            let _ = asks_in(ServerConfig { client_revoked_pem: .Some(odd.clone()), ..server.clone() }, shows(good.view_of()), .None)?
+        }
+    }
+}
