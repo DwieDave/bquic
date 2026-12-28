@@ -792,3 +792,64 @@ test "a file that ends within the first line of its last list is not whole, and 
         ServerTlsCtx.new(ServerConfig { client_revoked_pem: .Some(both(said, old)), ..server_that_asks(false) })?.close()
     }
 }
+
+/// An older list of the root with three others on it: as long as base64 likes it, so that no `=` ends it.
+priv fn of_three() -> std.bytes.Bytes needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let (from, until, all) = (moment(now - 3 * DAY * 1_000_000_000), moment(now + DAY * 1_000_000_000), std.bytes.Bytes.new())
+    for who in [41u8, 42, 43] { all.push_bytes(der(48, [der(2, [[who]]).view_of(), from.view_of()]).view_of()) }
+    let body = der(48, [der(48, [der(6, [[43, 101, 112]]).view_of()]).view_of(), name_of(ROOT_A).view_of(), from.view_of(), until.view_of(), der(48, [all.view_of()]).view_of()])
+    pem("X509 CRL", signed_by(ROOT_A, body.view_of()).view_of())
+}
+
+/// What becomes of a client that the newer list names, at a server with this file.
+priv fn named_in(lists: std.bytes.Bytes) -> Answer needs { bquic.native.Native, std.sys.Clock } fails { Error } {
+    asks_in(ServerConfig { client_revoked_pem: .Some(lists.clone()), ..server_that_asks(false) }, shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()), .None)?
+}
+
+test "two lists that became one block, for the lines between them are gone, are not taken" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (old, new, one) = (of_three(), list_of(ROOT_A, ME, 1, DAY), std.bytes.Bytes.new())
+        assert named_in(both(old, new))? == .Refused { code: 0x12c }
+        one.push_bytes(old.view_of()[0..old.len() - 23])
+        one.push_bytes(new.view_of()[25..new.len()])
+        assert named_in(one)? is .Unusable
+    }
+}
+
+test "nor are two certificates in one block, in a chain or among the roots" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (own, middle, one) = (pem("CERTIFICATE", cert(SERVER, MIDDLE, FOR_SERVERS, DAY).view_of()), middle_pem(DAY), std.bytes.Bytes.new())
+        // Else base64 itself ends there.
+        assert own.byte(own.len() - 28) != 61
+        one.push_bytes(own.view_of()[0..own.len() - 26])
+        one.push_bytes(middle.view_of()[28..middle.len()])
+        let s = try ServerTlsCtx.new(ServerConfig { cert_pem: one.clone(), key_pem: key_pem(SERVER), alpn: ["echo"] })
+        let c = try ClientTlsCtx.new(ClientConfig { alpn: ["echo"], ca_pem: .Some(one.clone()) })
+        let taken = [s.is_ok(), c.is_ok()]
+        if move s is .Ok(x) { x.close() }
+        if move c is .Ok(x) { x.close() }
+        assert taken == [false, false]
+    }
+}
+
+test "nor is what is left of a list without its first and last line" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (old, new) = (of_three(), list_of(ROOT_A, ME, 1, DAY))
+        old.push_bytes(new.view_of()[25..new.len() - 23])
+        assert named_in(old)? is .Unusable
+    }
+}
+
+test "one bit in the name of its signer does not make a list count for nobody" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (old, d, got_in) = (of_three(), unwrapped(list_of(ROOT_A, ME, 1, DAY))?, 0u64)
+        for bit in 0..name_of(ROOT_A).len() * 8 {
+            // The name begins after 13 bytes.
+            let (x, at) = (d.clone(), 13 + bit / 8)
+            x.set(at, x.byte(at) ^ (1u8 << (bit % 8).to_u8()))
+            if named_in(both(old, pem("X509 CRL", x.view_of())))? is .In { got_in += 1 }
+        }
+        assert dbg(got_in) == 0
+    }
+}
