@@ -11,8 +11,8 @@ pub fn Connection.read_packet(mut c: Connection, pkt: [u8], local_addr: std.sys.
 pub fn Connection.read_marked(mut c: Connection, pkt: [u8], ecn: bquic.recovery.Ecn, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64) needs { bquic.native.Native } fails { Error } {
     let now = c.tell_time(now_ns)
     if c.life == .Closed || c.life == .Draining { return }
-    // Too late (RFC 9000, section 10.1). What has waited in the socket is no sign of life.
-    if c.life == .Open && now >= c.idle_at() { return }
+    // Too late (RFC 9000, section 10.1). What has waited in the socket is no sign of life, nor does it still end the handshake.
+    if c.life == .Open && (now >= c.idle_at() || now >= c.handshake_until()) { return }
     // note: a packet that waits for its keys gets the mark of the one that brings them. A sender marks all or none.
     c.mark = ecn
     c.here = local_addr
@@ -560,7 +560,11 @@ priv fn Connection.on_acked(mut c: Connection, l: u64, item: Item) {
 fn Connection.on_lost(mut c: Connection, l: u64, item: Item) {
     match item {
         .Stream { .. } | .Reset { .. } | .StopSending { .. } | .MaxData | .MaxStreamData { .. } | .MaxStreams { .. } | .DataBlocked | .StreamDataBlocked { .. } | .StreamsBlocked { .. } => c.streams.on_lost(item),
-        .Crypto { at, len } => c.crypto[l].out.on_lost(at, len, false),
+        .Crypto { at, len } => {
+            c.crypto[l].out.on_lost(at, len, false)
+            // It may find no room, and then leaves with the next question only.
+            if l == HANDSHAKE { c.ways[0].net.progress() }
+        },
         .NewId { .. } | .RetireId { .. } | .HandshakeDone | .Token { .. } | .Abandon { .. } | .Status { .. } | .MaxPathId | .PathsBlocked { .. } | .PathIdsBlocked { .. } | .Address { .. } | .NoAddress { .. } | .ReachOut { .. } => c.owe(item),
         .Observed { path } => if c.at_path(path) is .Some(w) { c.ways[w].tell = c.tells() },
         .AckFrequency { delay, .. } => c.wish_lost(delay),

@@ -13,7 +13,8 @@
 
 ### Mended
 
-- A client that had sent something and waited for the server to confirm the handshake asked again about every round trip, for as long as the server took. In our simulation, with a round trip of 10 ms, it sent 478 packets in 5 s. Now it waits twice as long each time, up to two seconds: 20 packets in 8 s. All versions before this one have the fault.
+- A client that had sent something and waited for the server to confirm the handshake asked again about every round trip, for as long as the server took. In our simulation, with a round trip of 10 ms, it sent 478 packets in 5 s. Now it waits twice as long each time, up to two seconds: 20 packets in 8 s. All versions before this one have the fault. Where packets are lost and the client's own application takes time over its check, a handshake can in turn end later than before, by up to 0.7 s in our simulation with four of ten packets lost.
+- A handshake could still end well after `handshake_timeout_ms`: when a program had been stopped for longer than that and then read what had come before it asked the clock. Keys and certificates were checked all the same. All versions before this one have the fault.
 - Packets that came before their keys were acknowledged as if they had just arrived. The time they waited then counted as part of the round trip at the sender. Since 0.1.0.
 
 ## 0.2.1, 27 December 2026

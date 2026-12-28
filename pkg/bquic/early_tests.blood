@@ -332,3 +332,37 @@ test "a server knows the protocol from the first message, a client only at the e
         assert s.negotiated_alpn() == .Some("echo") && !s.is_handshake_completed() && p.ends[0].negotiated_alpn() == .None
     }
 }
+
+test "a Finished that is lost again and again is not asked for ever more rarely, though 0-RTT fills the window" {
+    provide { bquic.native.Native } {
+        let p = back_again(early_config(), Line {}, 1)?
+        defer p.part()
+        let (block, out) = (std.bytes.Bytes.zeroed(100_000), std.bytes.Bytes.new())
+        let id = p.ends[0].open_bidi_stream()?
+        let _ = p.ends[0].stream_write(id, block.view_of(), true)?
+        let (lost, last, no_room): (u64, u64, u64) = (0, 0, 0)
+        while p.ends.len_linear() < 2 || !p.ends[1].is_handshake_completed() {
+            for i in 0..p.ends.len_linear() {
+                let first = true
+                loop {
+                    out.clear()
+                    if p.ends[i].write_packet(mut out, p.now)? == 0 { break }
+                    // The first long packet of a moment has the Finished. What leaves with it arrives, and its answer tells of the
+                    // loss, which cuts the window. After about ten the Finished finds no room any more.
+                    if i == 0 && first && lost < 14 && p.ends[0].is_handshake_completed() && out.view_of()[0] & 0x80 != 0 {
+                        first = false
+                        lost += 1
+                        last = p.now
+                        continue
+                    }
+                    p.put(1 - i, out)
+                }
+            }
+            if p.ends[0].crypto[HANDSHAKE].out.waiting() > 0 { no_room += 1 }
+            let _ = p.step()?
+        }
+        assert lost == 14 && no_room > 0
+        // The next question comes after some 30 ms, and after more than 100 if those before it count.
+        assert p.now - last < 50_000_000
+    }
+}

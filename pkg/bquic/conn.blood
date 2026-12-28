@@ -853,7 +853,7 @@ fn Connection.idle_at(c: Connection) -> u64 {
     std.num.min(at, c.doubt_until)
 }
 
-priv fn Connection.handshake_until(c: Connection) -> u64 {
+fn Connection.handshake_until(c: Connection) -> u64 {
     if c.tls_done || c.config.handshake_timeout_ms == 0 { return NEVER }
     // The time of a stop counts here: nobody keeps half a handshake longer with us because we are busy.
     std.u64.saturating_sub(std.u64.saturating_add(c.began, std.u64.saturating_mul(c.config.handshake_timeout_ms, MS)), c.stopped)

@@ -130,6 +130,26 @@ test "a client that waits for a server to go on asks ever more rarely, and soon 
     assert p.timer() == from + p.rtt.pto()
 }
 
+test "after a Retry a client asks for a server's lost hello as often as without one" {
+    let (p, news) = (Path.new(Config { client: true, seed: 1 }, 0), News {})
+    p.peer_validated()
+    p.on_sent(.Initial, data(0), 0)
+    p.on_ack(.Initial, [Range { first: 0, last: 0 }], 0, .None, 10 * MS, mut news)?
+    p.on_sent(.App, data(0), 10 * MS)
+    let from = 10 * MS
+    // Each question is answered, and with the answer the hello comes again.
+    for n in 1..6u64 {
+        let at = p.timer()
+        assert at == from + p.rtt.pto()
+        p.on_timer(at, mut news)
+        assert news.probe is .Some(.Initial)
+        p.on_sent(.App, data(n), at)
+        p.on_sent(.Initial, data(n), at)
+        from = at + 10 * MS
+        p.on_ack(.Initial, [Range { first: n, last: n }], 0, .None, from, mut news)?
+    }
+}
+
 test "a client whose packets are all answered still asks, until the server has its address" {
     let (p, news) = (Path.new(Config { client: true, seed: 1 }, 0), News {})
     p.on_sent(.Initial, data(0), 0)

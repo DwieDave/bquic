@@ -545,7 +545,7 @@ priv fn Path.next_probe(p: Path) -> Due {
     if !out && (!p.validated || early) {
         // Or the server may be waiting for us to prove our address, and we for its answer.
         let space: Space = if p.spaces[1].next > 0 { .Handshake } else { .Initial }
-        due = Due { at: std.u64.saturating_add(p.waiting_from, p.wait(p.rtt.pto(), std.num.max(p.ptos, p.pushes))), space, push: p.validated }
+        due = Due { at: std.u64.saturating_add(p.waiting_from, p.wait(p.rtt.pto(), std.num.max(p.ptos, p.pushes))), space, push: p.validated && space is .Handshake }
     }
     due
 }
