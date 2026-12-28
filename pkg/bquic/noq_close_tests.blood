@@ -360,3 +360,58 @@ test "answers that come 20 seconds late do not keep a connection for longer than
         }
     }
 }
+
+test "a goodbye that gets lost is said again after each timeout, three times in all, and no more once it was answered" {
+    provide { bquic.native.Native } {
+        for lost in 0..4u64 {
+            let p = at_rest(TransportConfig {})?
+            defer p.part()
+            let (out, start, said, times): (std.bytes.Bytes, u64, u64, Vec<u64>) = (std.bytes.Bytes.new(), p.now, 1, [0])
+            assert p.ends[0].close(7, "done", mut out, p.now)? > 0
+            let pto = p.ends[0].longest_pto()
+            if lost == 0 { p.put(1, out) }
+            while p.ends[0].is_closing() {
+                for i in 0..2u64 {
+                    loop {
+                        out.clear()
+                        if p.ends[i].write_packet(mut out, p.now)? == 0 { break }
+                        if i == 0 {
+                            said += 1
+                            times.push(p.now - start)
+                            if said <= lost { continue }
+                        }
+                        p.put(1 - i, out)
+                    }
+                }
+                let _ = p.step()?
+            }
+            assert times.view_of() == [0u64, pto, 2 * pto][0..std.num.min(lost + 1, 3)]
+            if lost < 3 {
+                assert p.ends[1].close_info() == .Some(CloseInfo { is_application: true, code: 7, frame_type: 0, reason: "done" })
+                assert p.ends[0].is_draining() && p.now - start <= lost * pto + 11 * MS
+            } else {
+                assert p.ends[1].close_info() == .None && p.now - start == 3 * pto && p.ends[0].next_expiry_ns() == .None
+            }
+        }
+    }
+}
+
+test "a goodbye that the socket did not take is due again at once, and there is an end to that too" {
+    provide { bquic.native.Native } {
+        let p = at_rest(TransportConfig {})?
+        defer p.part()
+        let (out, start, turns) = (std.bytes.Bytes.new(), p.now, 0u64)
+        assert p.ends[0].close(7, "done", mut out, p.now)? > 0
+        let most = 3 * p.ends[0].longest_pto()
+        while p.ends[0].is_closing() {
+            p.ends[0].bye_unsent(p.now)
+            let .Some(at) = p.ends[0].next_expiry_ns() else { assert false; return }
+            assert at <= p.now + MS
+            p.now = at
+            p.ends[0].handle_expiry(p.now)?
+            out.clear()
+            if p.ends[0].write_packet(mut out, p.now)? > 0 { turns += 1 }
+        }
+        assert turns > 10 && p.now - start == most
+    }
+}

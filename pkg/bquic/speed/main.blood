@@ -98,9 +98,14 @@ priv fn keys(to: std.sys.SocketAddr, from: u16, args: Vec<str>) needs { bquic.na
         std.sys.Stdio.eprintln("${took.len()} key presses $what: half within ${took[took.len() / 2] / 1_000} us, 99 % within ${took[took.len() * 99 / 100] / 1_000} us, the slowest ${took[took.len() - 1] / 1_000} us")
     }
     std.sys.Stdio.eprintln(std.text.show(c.stats()))
-    let bye = std.bytes.Bytes.new()
-    let _ = c.close(0, "done", mut bye, std.sys.Clock.now())?
-    let _ = std.sys.Net.send_to(e.fd, to, bye.view_of())?
+    let (bye, start, before) = (std.bytes.Bytes.new(), std.sys.Clock.now(), c.stats().pkt_sent)
+    let _ = c.close(0, "done", mut bye, start)?
+    let taken = bquic.send_one(e.fd, bye.view_of(), e.here, to)
+    if !taken { c.bye_unsent(start) }
+    // Until the other end has heard it, or three timeouts are over.
+    while c.is_closing() { e.step(mut c, S)? }
+    let (s, how) = (c.stats(), if c.is_draining() { "answered" } else { "never answered" })
+    std.sys.Stdio.eprintln("goodbye: the socket took it: $taken, said ${s.pkt_sent - before} times, $how after ${(std.sys.Clock.now() - start) / 1_000} us; ${s.pkt_sent} packets sent, ${s.pkt_recv} received")
 }
 
 priv fn take(at: std.sys.SocketAddr, args: Vec<str>) needs { bquic.native.Native, std.sys.Host } fails { bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
@@ -143,6 +148,9 @@ priv fn take(at: std.sys.SocketAddr, args: Vec<str>) needs { bquic.native.Native
         }
     }
     let now = std.sys.Clock.now()
+    // The answer to its goodbye.
+    e.step(mut c, 0)?
+    std.sys.Stdio.eprintln("end: ${if c.close_info() is .Some(_) { "a goodbye" } else { "silence" }}; ${c.stats().pkt_sent} packets sent, ${c.stats().pkt_recv} received")
     if since > 0 { std.sys.Stdio.eprintln("$heard bytes, ${heard * 1_000 / (now - start)} MB/s, ${(heard - early) * 1_000_000 / (now - since)} kB/s after the first 2 s") }
 }
 

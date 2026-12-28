@@ -53,7 +53,7 @@ test "a burst arrives as it was sent" {
         defer close(move to)
         let sizes = [1_200u64, 1_200, 300, 1_200, 1_300, JUMBO, SLOT + 1]
         let many = Burst.new()
-        for _ in 0..BURST + 1 { send_one(from, "x", place(from)?, place(to)?) }
+        for _ in 0..BURST + 1 { let _ = send_one(from, "x", place(from)?, place(to)?) }
         // Even on one machine a packet may come a moment after it was sent.
         std.sys.Clock.sleep(std.time.millis(20))
         let seen: u64 = 0
@@ -269,10 +269,10 @@ test "a packet says at which of our addresses it came, and the answer leaves fro
                 let all = arrivals(peer, 3) { mut b => (try b.receive(peer)).is_ok() }?
                 assert [c.from for c in all] == [.Some(at), .Some(at), .Some(at)]
             }
-            send_one(shared, "y", at, from)
+            let _ = send_one(shared, "y", at, from)
             assert one_at(peer, from)?.1 == at
             // Any address: the system chooses, and it still goes.
-            send_one(shared, "z", any, from)
+            let _ = send_one(shared, "z", any, from)
             let _ = one_at(peer, from)?
         }
     }
@@ -288,13 +288,13 @@ test "packets from different addresses of ours go apart, and only a socket that 
         let (from, to) = (udp()?, udp()?)
         defer close(move from)
         defer close(move to)
-        send_one(from, "x", place(from)?, place(to)?)
+        let _ = send_one(from, "x", place(from)?, place(to)?)
         // Nobody asked the system: `tune` was not called.
         assert one_at(to, place(to)?)? == (place(to)?, place(from)?)
         tune(to)
-        send_one(from, "x", place(from)?, place(to)?)
+        let _ = send_one(from, "x", place(from)?, place(to)?)
         assert one_at(to, place(to)?)? == (place(to)?, place(from)?)
-        send_one(from, "x", place(from)?, place(to)?)
+        let _ = send_one(from, "x", place(from)?, place(to)?)
         let any = std.sys.SocketAddr.unspecified(place(to)?.port())
         assert one_at(to, any)? == (any, place(from)?)
         // Bound to all of them: it is told, unless its owner does not want to know.

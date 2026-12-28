@@ -45,6 +45,14 @@ fn Port.close(move p: Port) needs { std.sys.Net, std.sys.Poll } {
 fn Port.flush(mut p: Port, mut c: bquic.Connection, now: u64) needs { bquic.native.Native } fails { bquic.Error } {
     p.more = false
     p.more = c.write_burst(mut p.out, now)?
+    if c.is_closing() {
+        // One goodbye, or none.
+        for i in 0..p.out.len() {
+            let (from, to) = c.addressed()
+            if !bquic.send_one(p.fd, p.out.packet(i), from, to) { c.bye_unsent(now) }
+        }
+        return
+    }
     let i: u64 = 0
     while i < p.out.len() {
         let n = p.out.alike(i)
@@ -206,17 +214,35 @@ priv fn Client.take_in(mut c: Client) -> bool needs { bquic.native.Native, std.s
     true
 }
 
-/// Says goodbye. `c` still has to be released.
-pub fn Client.send_close(mut c: Client, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
-    let bye = std.bytes.Bytes.new()
-    if (try c.conn.close(app_error_code, reason, mut bye, std.sys.Clock.now())) is .Ok(n) && n > 0 { let _ = std.sys.Net.send_to(c.port.fd, c.remote_addr(), bye.view_of()) ?? 0 }
+/// Says goodbye. `c` still has to be released, and until `is_closing` is false the server may not have heard: `drive_once` says it
+/// again if need be, and fails with `Draining` meanwhile.
+pub fn Client.send_close(mut c: Client, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Clock } {
+    let (bye, now) = (std.bytes.Bytes.new(), std.sys.Clock.now())
+    if (try c.conn.close(app_error_code, reason, mut bye, now)) is .Ok(n) && n > 0 {
+        let (from, to) = c.conn.addressed()
+        if !bquic.send_one(c.port.fd, bye.view_of(), from, to) { c.conn.bye_unsent(now) }
+    }
 }
 
+/// Whether our goodbye is still without an answer.
+pub fn Client.is_closing(c: Client) -> bool { c.conn.is_closing() }
+
+/// Says goodbye and waits until the server has heard it, which takes a round trip, or three timeouts when nobody answers.
+/// `destroy` does not wait.
 pub fn Client.close(move c: Client, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Whatever came last may still want its answer.
+    c.flush() ?? ()
     c.send_close(app_error_code, reason)
+    while c.conn.is_closing() {
+        // It fails each time, as the connection is over. Only without a socket there is nothing to wait for.
+        if (try c.drive_once(1_000)) is .Err(.IoError { .. }) { break }
+        // Also when what came was no use.
+        c.conn.handle_expiry(std.sys.Clock.now()) ?? ()
+    }
     c.destroy()
 }
 
+/// Releases everything at once and says nothing: the server waits until its idle time is over.
 pub fn Client.destroy(move c: Client) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let Client { port, tls, conn, .. } = move c
     conn.destroy()

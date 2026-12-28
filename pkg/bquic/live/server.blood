@@ -188,7 +188,7 @@ fn Server.take_packet(mut s: Server, packet: [u8], ecn: bquic.recovery.Ecn, here
     if packet.len() < bquic.MIN_INITIAL_UDP_PAYLOAD { return }
     if h.kind is .Unknown {
         let answer = std.bytes.Bytes.new()
-        if (try bquic.write_version_negotiation(h.scid.to_bytes(), h.dcid.to_bytes(), mut answer)) is .Ok(_) { bquic.send_one(s.port.fd, answer.view_of(), here, from) }
+        if (try bquic.write_version_negotiation(h.scid.to_bytes(), h.dcid.to_bytes(), mut answer)) is .Ok(_) { let _ = bquic.send_one(s.port.fd, answer.view_of(), here, from) }
         return
     }
     if !(h.kind is .Initial) || s.peers.len_linear() >= s.most { return }
@@ -198,7 +198,7 @@ fn Server.take_packet(mut s: Server, packet: [u8], ecn: bquic.recovery.Ecn, here
     match c.check(s.rules, now + s.epoch) ?? .Nothing {
         .Stale => {
             let _ = c.refuse(mut answer, bquic.INVALID_TOKEN)
-            bquic.send_one(s.port.fd, answer.view_of(), here, from)
+            let _ = bquic.send_one(s.port.fd, answer.view_of(), here, from)
             return
         },
         .Token { id, until_ns } => if s.used.take(id, until_ns, now + s.epoch) ?? false { c.trust() },
@@ -235,7 +235,7 @@ priv fn Server.take(mut s: Server, id: u64, move c: bquic.Caller, now: u64) need
 priv fn Server.ask(s: Server, c: bquic.Caller, now: u64) needs { bquic.native.Native } fails { bquic.Error } {
     let out = std.bytes.Bytes.new()
     let _ = c.retry(s.rules, now + s.epoch, mut out)?
-    bquic.send_one(s.port.fd, out.view_of(), c.local_addr(), c.remote_addr())
+    let _ = bquic.send_one(s.port.fd, out.view_of(), c.local_addr(), c.remote_addr())
 }
 
 /// A caller that waits for a word, to ask it for its `hello`, whether it `is_proven` and so on. None: it is gone.
@@ -261,7 +261,7 @@ pub fn Server.accept(mut s: Server, caller_id: u64) needs { bquic.native.Native,
 pub fn Server.refuse(mut s: Server, caller_id: u64, code: u64 = bquic.REFUSED) needs { bquic.native.Native } fails { bquic.Error } {
     let (c, out) = (s.let_go(caller_id)?, std.bytes.Bytes.new())
     let _ = c.refuse(mut out, code)
-    bquic.send_one(s.port.fd, out.view_of(), c.local_addr(), c.remote_addr())
+    let _ = bquic.send_one(s.port.fd, out.view_of(), c.local_addr(), c.remote_addr())
 }
 
 /// Lets the caller show that it is where it says. If it does, it comes as a new one that `is_proven`. Fails if it did already.
@@ -367,23 +367,39 @@ pub fn Server.refuse_peer(mut s: Server, conn_id: u64, alert: u8 = 49) needs { s
 /// See `bquic.ServerTlsCtx.add_revoked`. A server refuses all clients once a list has run out: give it the next one before.
 pub fn Server.add_revoked(mut s: Server, pem: [u8]) needs { bquic.native.Native } fails { bquic.Error } { s.tls.add_revoked(pem)? }
 
-/// Says goodbye to one client and forgets it.
+/// Says goodbye to one client. The connection counts until the client has heard it, or for three timeouts; `drive_once` sees to that.
 pub fn Server.close_conn(mut s: Server, conn_id: u64, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     let i = s.place(conn_id)?
     s.say_bye(i, app_error_code, reason)
-    s.forget(i)
 }
 
 priv fn Server.say_bye(mut s: Server, i: u64, code: u64, reason: str) needs { bquic.native.Native, std.sys.Clock } {
     let bye = std.bytes.Bytes.new()
-    let n = try s.peers[i].conn.close(code, reason, mut bye, std.sys.Clock.now())
+    let now = std.sys.Clock.now()
+    let n = try s.peers[i].conn.close(code, reason, mut bye, now)
     let (from, to) = s.peers[i].conn.addressed()
-    if n is .Ok(_) && !bye.is_empty() { bquic.send_one(s.port.fd, bye.view_of(), from, to) }
+    if n is .Ok(_) && !bye.is_empty() && !bquic.send_one(s.port.fd, bye.view_of(), from, to) { s.peers[i].conn.bye_unsent(now) }
 }
 
-/// Says goodbye to all, with the code 0.
+/// Says goodbye to all, with the code 0, and waits until they have heard it: a round trip, or three timeouts for whoever does not
+/// answer. Nobody new comes in meanwhile. `destroy` does not wait.
 pub fn Server.close(move s: Server) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    s.most = 0
+    // Whatever came last may still want its answer.
+    s.flush_all() ?? ()
     for i in 0..s.peers.len_linear() { s.say_bye(i, 0, "") }
+    while s.waits_for_any() { if (try s.drive_once(1_000)).is_err() { break } }
+    s.destroy()
+}
+
+/// Whether a goodbye of ours is still without an answer.
+priv fn Server.waits_for_any(s: Server) -> bool {
+    for p in s.peers.view_linear() { if p.conn.is_closing() { return true } }
+    false
+}
+
+/// Releases everything at once and says nothing: the clients wait until their idle time is over.
+pub fn Server.destroy(move s: Server) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let Server { port, tls, peers, .. } = move s
     std.Vec.drain_with(move peers) { move p =>
         let Peer { conn, .. } = move p

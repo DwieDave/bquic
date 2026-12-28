@@ -205,10 +205,11 @@ pub fn Burst.send(b: Burst, fd: std.os.Fd, i: u64, n: u64) needs { bquic.native.
 }
 
 /// Sends one packet that no connection wrote, such as `Caller.refuse` or `write_version_negotiation` gives, over `fd` as for
-/// `receive`. `local`: where the packet that it answers came, as `Burst.local` says.
-pub fn send_one(fd: std.os.Fd, packet: [u8], local: std.sys.SocketAddr, remote: std.sys.SocketAddr) needs { bquic.native.Native } {
+/// `receive`. `local`: where the packet that it answers came, as `Burst.local` says. False when the socket did not take it.
+pub fn send_one(fd: std.os.Fd, packet: [u8], local: std.sys.SocketAddr, remote: std.sys.SocketAddr) -> bool needs { bquic.native.Native } {
     let (to, from, sent) = (raw_addr_of(remote), raw_source_of(local), std.ffi.CSize.from_u64(0))
     let _ = bquic.native.Native.udp_send_batch(fd.borrow().raw_fd(), mut to, mut from, packet, [packet.len().to_u32()], std.ffi.CSize.from_u64(1), mut sent)
+    sent.to_u64() == 1
 }
 
 /// A socket on the port of `fd` that only talks with `to`, ready for `send_on` and `receive`: sending one packet costs

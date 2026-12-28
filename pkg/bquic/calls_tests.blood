@@ -77,8 +77,14 @@ test "a connection that is over answers every call and does nothing any more, ho
             if how == 2 { assert (p.ends[i].close_info() ?? { assert false; return }).code == 42 }
             for _ in 0..3u64 { assert p.ends[i].poke(p.now)? == 0 }
             assert p.ends[i].next_event() == .None && p.ends[i].is_closed()
-            let (at, out) = (p.ends[i].next_expiry_ns() ?? p.now, std.bytes.Bytes.new())
-            p.ends[i].handle_expiry(at)?
+            let (at, out, again) = (p.now, std.bytes.Bytes.new(), 0u64)
+            // A goodbye that nobody answers is said twice more.
+            while p.ends[i].next_expiry_ns() is .Some(due) {
+                at = due
+                p.ends[i].handle_expiry(at)?
+                if p.ends[i].write_packet(mut out, at)? > 0 { again += 1 }
+            }
+            assert again == if how == 2 || how >= 4 { 0u64 } else { 2 }
             assert p.ends[i].next_expiry_ns() == .None && p.ends[i].write_packet(mut out, at)? == 0
             assert p.ends[i].poke(at)? == 0
         }

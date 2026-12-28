@@ -175,6 +175,8 @@ pub linear struct Connection {
     doubt_until: u64,
     began: u64,
     life: Life,
+    /// While `Closing`: when our goodbye is said again, unless it was answered.
+    bye_at: u64,
     /// When `Closing` and `Draining` are over.
     until: u64,
     /// What we end it with, and whether that is still to be said.
@@ -405,7 +407,7 @@ priv fn begin(
         notes.push([])
     }
     Connection {
-        role, config: config.clone(), clock: now, stopped: 0, unheard: 0, doubt_until: NEVER, began: now, life: .Open, until: NEVER, bye: .None, bye_owed: false, knocks: 0, ended: .None
+        role, config: config.clone(), clock: now, stopped: 0, unheard: 0, doubt_until: NEVER, began: now, life: .Open, bye_at: NEVER, until: NEVER, bye: .None, bye_owed: false, knocks: 0, ended: .None
         tls: move tls, tls_done: false, word: if config.check_peer { .Unasked } else { .Given }, unsaid: std.bytes.Bytes.new(), confirmed: false, alpn: move alpn
         initial: Guard { read: .Some(bquic.wire.Keys.initial(first_dcid, !client)), write: .Some(bquic.wire.Keys.initial(first_dcid, client)) }
         handshake: Guard.new(), app: Guard.new(), zero: Guard.new(), zero_until: NEVER, tickets: std.VecDeque.new(), tokens: [], tokens_told: 0, given: [], recalled: .None, taken: .None, after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
@@ -813,17 +815,33 @@ fn Connection.fault(mut c: Connection, v: Violation, frame: u64, now: u64) {
     c.bye = .Some(CloseInfo { is_application: false, code: v.code, frame_type: frame, reason: v.why.clone() })
     c.log_bye(now)
     c.bye_owed = true
+    c.begin_closing(now)
+}
+
+/// Our goodbye goes out now. Nobody acknowledges it, so it is said again after each timeout until the peer answers with its own, or
+/// until three are over (RFC 9000, section 10.2).
+priv fn Connection.begin_closing(mut c: Connection, now: u64) {
     c.life = .Closing
     c.until = now + c.three_pto()
+    c.bye_at = now + c.three_pto() / 3
+}
+
+/// The socket did not take the goodbye that `close` or `write_packet` gave: it is due again in a millisecond, for
+/// `next_expiry_ns` and `handle_expiry` as always. Without this call it is said again after a timeout.
+pub fn Connection.bye_unsent(mut c: Connection, now_ns: u64) {
+    let now = c.tell_time(now_ns)
+    if c.life == .Closing { c.bye_at = std.num.min(c.bye_at, now + MS) }
 }
 
 /// Ends the connection and appends the packet that says so to `out`. Gives its length, 0 when there is none to send.
+///
+/// That packet can get lost, and then the peer waits until its idle time is over. So go on as before, with `next_expiry_ns`,
+/// `handle_expiry`, `write_packet` and what comes in, for as long as `is_closing`: usually one round trip, at most three timeouts.
 pub fn Connection.close(mut c: Connection, app_error_code: u64, reason: str, mut out: std.bytes.Bytes, now_ns: u64) -> u64 needs { bquic.native.Native } fails { Error } {
     if app_error_code > bquic.wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
     let _ = c.tell_time(now_ns)
     if c.life == .Open {
-        c.life = .Closing
-        c.until = c.clock + c.three_pto()
+        c.begin_closing(c.clock)
         c.bye = .Some(CloseInfo { is_application: true, code: app_error_code, frame_type: 0, reason: reason.clone() })
         c.log_bye(c.clock)
     }
@@ -870,6 +888,7 @@ pub fn Connection.next_expiry_ns(c: Connection) -> Option<u64> { if c.next_due()
 /// The same on the connection's own clock.
 priv fn Connection.next_due(c: Connection) -> Option<u64> {
     if c.life == .Closed { return .None }
+    if c.life == .Closing { return .Some(std.num.min(c.bye_at, c.until)) }
     if c.life != .Open { return .Some(c.until) }
     let at = std.num.min(std.num.min(c.idle_at(), c.handshake_until()), std.num.min(c.keep_alive_at(), std.num.min(c.before_until, c.zero_until)))
     at = std.num.min(at, std.num.min(c.alone_until, std.num.min(c.probe_at(), c.nat.at)))
@@ -885,7 +904,12 @@ pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { bquic.na
     let now = c.tell_time(now_ns)
     if c.life == .Closed { return }
     if c.life != .Open {
-        if now >= c.until { c.life = .Closed }
+        if now >= c.until {
+            c.life = .Closed
+        } else if c.life == .Closing && now >= c.bye_at {
+            c.bye_owed = true
+            c.bye_at = now + c.three_pto() / 3
+        }
         return
     }
     if now >= c.idle_at() || now >= c.handshake_until() || now >= c.alone_until {
@@ -944,6 +968,7 @@ pub fn Connection.give_token(mut c: Connection, token: [u8]) fails { Error } {
     c.owe(.Token { at: c.given.len() - 1 })
 }
 
+/// We have said goodbye, and nobody has answered yet.
 pub fn Connection.is_closing(c: Connection) -> bool { c.life == .Closing }
 pub fn Connection.is_draining(c: Connection) -> bool { c.life == .Draining }
 /// It is over: closing, draining, or already forgotten. Only when it is neither of the first two nothing more is sent or
