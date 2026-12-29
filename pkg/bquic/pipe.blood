@@ -72,10 +72,13 @@ pub fn TlsPipe.seal(mut p: TlsPipe, plain: [u8], mut sealed: std.bytes.Bytes) ->
 
 /// 32 bytes that both ends get alike and nobody else can know (RFC 8446, section 7.5). Each `label` and `context` gives others, and so
 /// does each connection. It fails until this end has completed the handshake, which a server has once the client's last word came.
+/// Where a proxy ends TLS in between, the two ends get different ones: whoever proves something by them needs another way for that.
 pub fn TlsPipe.export_keying_material(p: TlsPipe, label: str, context: [u8]) -> [u8; 32] needs { bquic.native.Native } fails { Error } {
     if context.len > 65_535 || label.len() > 200 { fail .InvalidArgument { detail: "a label of at most 200 bytes and a context of at most 65535" } }
     let out: [u8; 32] = [0; 32]
-    if bquic.native.Native.pipe_export(p.ptr, std.bytes.of_str(label).view_of(), context, mut out) != 0 { fail .InvalidState { detail: "the handshake is not complete" } }
+    let rc = bquic.native.Native.pipe_export(p.ptr, std.bytes.of_str(label).view_of(), context, mut out)
+    if rc == 1 { fail .InvalidState { detail: "the handshake is not complete" } }
+    if rc != 0 { fail .TlsError { detail: "OpenSSL gives no such bytes" } }
     out
 }
 
