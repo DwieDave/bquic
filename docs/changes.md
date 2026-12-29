@@ -11,6 +11,7 @@
 - When a newer list of revoked certificates ran out before an older one, the older one counted again, and whoever only the newer one names got in. Now the older one goes as soon as the newer one counts. Since 0.3.0.
 - When long packets stopped arriving, bquic sent short ones for ten minutes before it tried long ones again. Now it is one minute, as with noq. `packet_size_black_hole_ms` changes it. Congestion can look like that, too.
 - **BBR:** when for some round trips everything was lost but a short packet, BBR took that one for the speed of the line, and what it sent next waited for up to 1.7 s in our simulation. Now two packets go in every round trip, and it is 64 ms. The fault needs losses in blocks, as at a relay that is full. All versions before this one have it.
+- A stream kept its buffers, up to 2 MiB in each direction, for as long as it was open, though everything in them had arrived or was read. Now a sender gives a large one back whenever all is acknowledged, and a receiver at the end of what comes. What 64 KiB hold is kept. Buffers also grow only as far as the stream may use them. In a test six streams of 2 MB each, whose other direction stayed open, left 24 kB instead of 23.6 MB, both ends together.
 
 ### New
 

@@ -696,3 +696,32 @@ test "after a goodbye the rest of its datagram is no error" {
         assert p.ends[0].is_draining()
     }
 }
+
+/// How much both ends hold for the bytes of streams.
+priv fn Pair.buffers(p: Pair) -> u64 {
+    let n: u64 = 0
+    for c in p.ends { for s in c.streams.slots { n += s.out.ring.bytes.len() + s.into.ring.bytes.len() } }
+    n
+}
+
+test "streams that are through in one direction hold no large buffers while the other stays open" {
+    provide { bquic.native.Native } {
+        let p = pair_up(TransportConfig {}, Line { delay: 5 * MS }, 3, "echo", "echo")?
+        defer p.part()
+        p.shake_hands()?
+        let (block, most) = (std.bytes.Bytes.zeroed(2_000_000), 0u64)
+        for _ in 0..6 {
+            let (id, sent, got) = (p.ends[0].open_bidi_stream()?, 0u64, std.bytes.Bytes.new())
+            while got.len() < block.len() {
+                if sent < block.len() { sent += p.ends[0].stream_write(id, block.view_of()[sent..block.len()], true)? }
+                if p.wait(5) is .Some(e) { fail e }
+                most = std.num.max(most, p.buffers())
+                let _ = p.ends[1].stream_read(id, mut got, 1_000_000) catch { Error.StreamNotFound { .. } => StreamRead { bytes_read: 0, fin: false }, e => fail e }
+            }
+            if p.wait(200) is .Some(e) { fail e }
+            assert p.ends[1].stream_write(id, "still open", false)? == 10
+        }
+        if p.wait(200) is .Some(e) { fail e }
+        assert most > 1_000_000 && dbg(p.buffers()) <= 12 * 2_048
+    }
+}

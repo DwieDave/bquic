@@ -110,3 +110,51 @@ test "new room is told after a tenth, and in small windows after an eighth" {
         assert w.next(step - 1, size, 1, 1) == .None && w.next(step, size, 1, 1) == .Some(size + step)
     }
 }
+
+test "what a stream wrote gives its buffer back when all is acknowledged, and a small one stays" {
+    let (s, block) = (Sending.new(std.u64.MAX), std.bytes.Bytes.zeroed(10_000))
+    for _ in 0..125 { assert s.write(block.view_of(), 1_250_000) == 10_000 }
+    assert s.ring.bytes.len() == 1_250_000 && s.write(block.view_of(), 1_250_000) == 0
+    s.on_sent(Piece { at: 0, len: 1_250_000, fin: false, again: false })
+    s.on_acked(0, 1_249_999, false)
+    assert s.ring.bytes.len() == 1_250_000
+    s.on_acked(1_249_999, 1, false)
+    assert s.ring.bytes.is_empty()
+    // It goes on, over and over, and a little is not allocated each time.
+    for i in 0..3u64 {
+        assert s.write(block.view_of()[0..100], 1_250_000) == 100
+        let p = s.piece(1_200, 1_200)
+        assert p == .Some(Piece { at: 1_250_000 + 100 * i, len: 100, fin: false, again: false })
+        s.on_sent(p ?? Piece { at: 0, len: 0, fin: false, again: false })
+        s.on_acked(1_250_000 + 100 * i, 100, false)
+        assert s.ring.bytes.len() == 2_048 && s.held() == 0
+    }
+}
+
+test "what a stream received gives its buffer back at its end, however that comes" {
+    let block = std.bytes.Bytes.zeroed(10_000)
+    for way in 0..3u64 {
+        let (r, out) = (Receiving.new(1_250_000, 1_250_000, 0), std.bytes.Bytes.new())
+        for i in 0..125u64 { assert r.on_data(i * 10_000, block.view_of(), way == 0 && i == 124)? == 10_000 }
+        assert r.ring.bytes.len() == 1_250_000 && r.read(mut out, 1_249_999) == 1_249_999 && r.ring.bytes.len() == 1_250_000
+        // The end came with the last byte, comes before that is read, or alone after it.
+        if way == 1 { assert r.on_data(1_250_000, b"", true)? == 0 }
+        assert r.read(mut out, 10) == 1
+        if way == 2 {
+            assert r.ring.bytes.len() == 1_250_000
+            assert r.on_data(1_250_000, b"", true)? == 0
+        }
+        assert r.is_done() && r.ring.bytes.is_empty()
+    }
+}
+
+test "a buffer whose limit moves on in small steps grows in few" {
+    let (s, block, sizes) = (Sending.new(std.u64.MAX), std.bytes.Bytes.zeroed(3_000), Set.new<u64>())
+    let room: u64 = 1_000_000
+    while room < 8_000_000 {
+        while s.write(block.view_of(), room) > 0 {}
+        let _ = sizes.insert(s.ring.bytes.len())
+        room += 3_000
+    }
+    assert s.held() > 7_990_000 && s.ring.bytes.len() < 13_000_000 && sizes.len() < 10
+}

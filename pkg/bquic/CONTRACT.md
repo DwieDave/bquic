@@ -15,7 +15,7 @@ Names and shapes the three packages meet on. Who changes one changes it here. Ev
 - Time is `now: u64`, nanoseconds of a clock that only goes forward. The caller brings it. Nobody reads a clock.
 - No sockets and no randomness in `wire` and `recovery`: random bytes come in as an argument.
 - Whatever reads bytes from the network **fails, it never traps**. Lengths are compared before they are added (`len > src.len() - at`, not `at + len > src.len()`). Each such function has a fuzz test.
-- On the path of every packet nothing is allocated once buffers have grown: output goes to a `mut` argument that the caller keeps and uses again.
+- On the path of every packet nothing is allocated once buffers have grown: output goes to a `mut` argument that the caller keeps and uses again. Only a stream gives a buffer of more than 64 KiB back when nothing is in it any more, and takes a new one when it goes on.
 - No views in fields. A frame that carries data says where it lies in the packet, `at` and `len`.
 - A path is known by its number, `u32`. Path 0 is the one the handshake ran on. Without multipath it is the only one, and everything about it is as in RFC 9000.
 
