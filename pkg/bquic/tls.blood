@@ -364,6 +364,7 @@ priv fn add_lists(ctx: std.ffi.MutPtr<u8>, pem: [u8], count: u64, loose: u32) ne
         0 => {},
         -2 => fail .InvalidConfig { detail: "a list of revoked certificates that was not signed by whom it names, or that means another certificate of its signer than you gave" },
         -3 => fail .InvalidConfig { detail: "a list of revoked certificates by somebody who is not among the roots, or a damaged one" },
+        -6 => fail .InvalidConfig { detail: "a list of revoked certificates that is not newer than another by its signer, or whose date lies ahead and that ends before the other one" },
         -5 => fail .InvalidConfig { detail: "a list of revoked certificates that says only a part, as a delta list does, or has something in it that nobody here knows" },
         -4 => fail .InvalidConfig { detail: "more or fewer lists of revoked certificates than there have to be" },
         _ => fail .InvalidConfig { detail: "no list of revoked certificates, a damaged one, or something else in the same file" },
@@ -371,11 +372,10 @@ priv fn add_lists(ctx: std.ffi.MutPtr<u8>, pem: [u8], count: u64, loose: u32) ne
 }
 
 /// More lists as in `ServerConfig.client_revoked_pem`, for all handshakes from now on, also at a server that had none. Of two lists by
-/// the same signer the newer one counts. Tickets from before do not count any more. Who is connected stays so. When it fails, nothing
+/// the same signer the newer one counts, and the older one goes; one that is not newer is refused, unless it is the same. Tickets from before do not count any more. Who is connected stays so. When it fails, nothing
 /// has changed. Whoever signed a list has to be in `client_ca_pem`, also somebody between a root and the clients, unless the server
 /// was told `unknown_signers_unchecked`. `lists`: how many there have to be in `pem`, 0 for any number.
 pub fn ServerTlsCtx.add_revoked(mut c: ServerTlsCtx, pem: [u8], lists: u64 = 0) needs { bquic.native.Native } fails { Error } {
-    // note: OpenSSL keeps the old lists too, until the context goes.
     if !c.asks { fail .InvalidConfig { detail: "lists of revoked certificates, but no client_ca_pem to ask clients for any" } }
     add_lists(c.ptr, pem, lists, c.loose)?
     c.lists = digest_of([c.lists, pem])

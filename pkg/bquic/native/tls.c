@@ -386,13 +386,80 @@ static int pass_unlisted(int ok, X509_STORE_CTX *store) {
 /* What of the check of lists an application gave up. */
 enum { UNCHECKED = 1, PASS_UNLISTED = 2, OWN_ONLY = 4 };
 
+/* The key in `store` that signed `list`, for the caller to free, or NULL. */
+static EVP_PKEY *signer_of(X509_STORE *store, X509_CRL *list) {
+    X509_STORE_CTX *look = X509_STORE_CTX_new();
+    int ok = look && X509_STORE_CTX_init(look, store, NULL, NULL) == 1;
+    STACK_OF(X509) *by = ok ? X509_STORE_CTX_get1_certs(look, X509_CRL_get_issuer(list)) : NULL;
+    EVP_PKEY *key = NULL;
+    for (int i = 0; !key && by && i < sk_X509_num(by); i++) {
+        key = X509_get0_pubkey(sk_X509_value(by, i));
+        if (X509_CRL_verify(list, key) != 1 || EVP_PKEY_up_ref(key) != 1) key = NULL;
+    }
+    sk_X509_pop_free(by, X509_free);
+    X509_STORE_CTX_free(look);
+    return key;
+}
+
+static int says_the_same(X509_CRL *a, X509_CRL *b, int nid) {
+    int i = X509_CRL_get_ext_by_NID(a, nid, -1), k = X509_CRL_get_ext_by_NID(b, nid, -1);
+    if (i < 0 || k < 0) return i < 0 && k < 0;
+    return !ASN1_OCTET_STRING_cmp(X509_EXTENSION_get_data(X509_CRL_get_ext(a, i)), X509_EXTENSION_get_data(X509_CRL_get_ext(b, k)));
+}
+
+enum { BOTH, FIRST, SECOND, NEITHER };
+
+/* Which of two lists counts. BOTH when they have nothing to do with each other, or while the newer one's date lies ahead. NEITHER when
+ * nobody can say, or when the older one would count again after that. `key` signed `a`; without one, for nobody here knows the
+ * signer, go by what the lists say of it. */
+static int which_counts(X509_CRL *a, X509_CRL *b, EVP_PKEY *key) {
+    if (!X509_CRL_match(a, b) || X509_CRL_cmp(a, b) || !says_the_same(a, b, NID_issuing_distribution_point)) return BOTH;
+    if (key ? X509_CRL_verify(b, key) != 1 : !says_the_same(a, b, NID_authority_key_identifier)) return BOTH;
+    int newer = ASN1_TIME_compare(X509_CRL_get0_lastUpdate(a), X509_CRL_get0_lastUpdate(b));
+    if (newer != 1 && newer != -1) return NEITHER;
+    X509_CRL *last = newer == 1 ? a : b, *first = newer == 1 ? b : a;
+    if (X509_cmp_current_time(X509_CRL_get0_lastUpdate(last)) < 0) return newer == 1 ? FIRST : SECOND;
+    const ASN1_TIME *end = X509_CRL_get0_nextUpdate(last), *before = X509_CRL_get0_nextUpdate(first);
+    return end && (!before || ASN1_TIME_compare(end, before) < 0) ? NEITHER : BOTH;
+}
+
+/* Whether `list` can come into `store` together with the others of `all`: 0, or -6. With `now` it does, and those that it is to
+ * replace go, for OpenSSL would come back to an older one that lasts longer. One that is there already, or that a newer one of
+ * `all` replaces, changes nothing. */
+static int put_beside(X509_STORE *store, STACK_OF(X509_CRL) *all, X509_CRL *list, int now) {
+    EVP_PKEY *key = signer_of(store, list);
+    int rc = 0, there = 0, late = 0;
+    for (int i = 0; i < sk_X509_CRL_num(all); i++) {
+        int counts = which_counts(list, sk_X509_CRL_value(all, i), key);
+        if (counts == NEITHER && !now) rc = -6;
+        if (counts == SECOND) late = 1;
+    }
+    if (!rc && !late && now && X509_STORE_add_crl(store, list) != 1) rc = -1; /* only without memory */
+    if (!rc && !late && X509_STORE_lock(store)) {
+        STACK_OF(X509_OBJECT) *held = X509_STORE_get0_objects(store);
+        int bad = 0;
+        for (int i = sk_X509_OBJECT_num(held) - 1; i >= 0; i--) {
+            X509_CRL *other = X509_OBJECT_get0_X509_CRL(sk_X509_OBJECT_value(held, i));
+            if (!other) continue;
+            int counts = which_counts(list, other, key);
+            if (!X509_CRL_match(list, other)) there = 1;
+            if (counts == NEITHER || counts == SECOND) bad = 1;
+            if (now && counts == FIRST) X509_OBJECT_free(sk_X509_OBJECT_delete(held, i));
+        }
+        X509_STORE_unlock(store);
+        if (bad && !there && !now) rc = -6; /* and not when a date came between the two looks */
+    }
+    EVP_PKEY_free(key);
+    return rc;
+}
+
 /* Certificates that were taken back: lists (CRLs) in PEM. From then on everybody on the way from a certificate to the root has
  * to be on a list of whoever signed for it, as one that is still good: without such a list, or with one that has run out, the
  * peer is refused. At any time, for the handshakes after it. 0 when it worked. If not, nothing has changed: -2 for a list that was
  * not signed by the one of `ctx`'s roots that it names, -3 for one that names none of them, unless `loose` has UNCHECKED, -4 when there
- * are not `count` lists (0: however many), -5 for one that OpenSSL would not go by, see `is_plain`, -1 for all else, such as a file
- * with anything but whole lists in it. With PASS_UNLISTED whoever there is no list for is taken, with OWN_ONLY only the peer's own
- * certificate is looked up. */
+ * are not `count` lists (0: however many), -5 for one that OpenSSL would not go by, see `is_plain`, -6 for one that is not newer than
+ * another by its signer, see `which_counts`, -1 for all else, such as a file with anything but whole lists in it. With PASS_UNLISTED
+ * whoever there is no list for is taken, with OWN_ONLY only the peer's own certificate is looked up. */
 int32_t bquic_tls_revoked(void *ctx, const uint8_t *lists, size_t len, uint64_t count, uint32_t loose) {
     ERR_clear_error();
     X509_STORE *store = SSL_CTX_get_cert_store(ctx);
@@ -410,8 +477,9 @@ int32_t bquic_tls_revoked(void *ctx, const uint8_t *lists, size_t len, uint64_t 
     }
     if (!rc && sk_X509_CRL_num(all) != blocks_of(lists, len)) rc = -1;
     if (!rc && count && (uint64_t)sk_X509_CRL_num(all) != count) rc = -4;
-    for (int i = 0; !rc && i < sk_X509_CRL_num(all); i++)
-        if (X509_STORE_add_crl(store, sk_X509_CRL_value(all, i)) != 1) rc = -1; /* only without memory */
+    /* First look at all of them, so that nothing has changed when one is not taken. */
+    for (int i = 0; !rc && i < sk_X509_CRL_num(all); i++) rc = put_beside(store, all, sk_X509_CRL_value(all, i), 0);
+    for (int i = 0; !rc && i < sk_X509_CRL_num(all); i++) rc = put_beside(store, all, sk_X509_CRL_value(all, i), 1);
     if (!rc && X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | (loose & OWN_ONLY ? 0 : X509_V_FLAG_CRL_CHECK_ALL)) != 1) rc = -1;
     struct extra *x = SSL_CTX_get_ex_data(ctx, extra_index);
     if (!rc && x && loose & PASS_UNLISTED) {

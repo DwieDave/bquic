@@ -2,6 +2,14 @@
 
 ## Next
 
+### Look at your code
+
+- `add_revoked` refuses a list that is older than the one that counts, or has the same date and is another one. Before, it took such a list, which then counted for nobody. The same list may come again.
+
+### Mended
+
+- When a newer list of revoked certificates ran out before an older one, the older one counted again, and whoever only the newer one names got in. Now the older one goes as soon as the newer one counts. Since 0.3.0.
+
 ### New
 
 - **Three choices that noq has too**, each off unless you ask for it: `ServerConfig.client_cert_unchecked` takes any certificate from a client and leaves it to your application, which then has to answer `PeerToCheck`. With lists of certificates that were taken back, `without_list_accepted` lets pass whom no list covers, and `issuers_not_looked_up` looks up only the peer's own certificate. [`CONTRACT.md`](../pkg/bquic/CONTRACT.md) says what each gives up.

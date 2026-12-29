@@ -517,8 +517,8 @@ test "a server that runs takes newer lists, and a ticket from before them does n
             p.ctx.add_revoked(list_of(ROOT_A, ME, 1, DAY).view_of())?
             // Who is connected stays so.
             p.echo()?
-            // One that is older than what the server has changes nothing.
-            p.ctx.add_revoked(list_of(ROOT_A, NOBODY, 2, DAY).view_of())?
+            // One that is older than what the server has is refused, and changes nothing.
+            assert (try p.ctx.add_revoked(list_of(ROOT_A, NOBODY, 2, DAY).view_of())) is .Err(.InvalidConfig { .. })
             p.again(me)?
             let got = p.refusal()
             assert got == 0x12c
@@ -956,6 +956,84 @@ test "a list that OpenSSL would pass over is refused when it is loaded, and nobo
     }
 }
 
+/// What a list says of the key that signed it.
+priv fn key_id(who: u8) -> std.bytes.Bytes { extension([85, 29, 35], false, der(48, [der(128, [[who, who, who, who]]).view_of()]).view_of()) }
+
+/// `list_of` root a, with extensions.
+priv fn list_by(all: [u8], whom: u8, age: i64, seconds: i64) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let (from, until) = (moment(now - age * DAY * 1_000_000_000), moment(now + seconds * 1_000_000_000))
+    let ours = extension([85, 29, 20], false, der(2, [[7]]).view_of())
+    ours.push_bytes(all)
+    let body = der(48, [der(2, [[1]]).view_of(), der(48, [der(6, [[43, 101, 112]]).view_of()]).view_of(), name_of(ROOT_A).view_of(), from.view_of(), until.view_of(), der(48, [der(48, [der(2, [[whom]]).view_of(), from.view_of()]).view_of()]).view_of(), der(160, [der(48, [ours.view_of()]).view_of()]).view_of()])
+    pem("X509 CRL", signed_by(ROOT_A, body.view_of()).view_of())
+}
+
+/// Root a's lists with one date and end: one for nobody and one that names `ME`.
+priv fn twins(age: i64) -> (std.bytes.Bytes, std.bytes.Bytes) needs { std.sys.Clock } {
+    loop {
+        let second = std.sys.Clock.wall().ns / 1_000_000_000
+        let two = (list_of(ROOT_A, NOBODY, age, DAY), list_of(ROOT_A, ME, age, DAY))
+        if std.sys.Clock.wall().ns / 1_000_000_000 == second { return two }
+    }
+}
+
+test "the newest list of a signer counts alone, also when it ends before the older one" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (older, newer, me) = (list_of(ROOT_A, NOBODY, 3, DAY), list_of(ROOT_A, ME, 1, -60), shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()))
+        // From the first file, in either order, and at a server that runs.
+        for lists in [both(older, newer), both(newer, older)] { assert named_in(lists)? == .Refused { code: 0x12d } }
+        let server = ServerConfig { client_revoked_pem: .Some(older.clone()), ..server_that_asks(false) }
+        assert asks_in(server, me, .Some(newer.clone()))? == .Refused { code: 0x12d }
+        // One whose date lies ahead leaves the word to the older one until then.
+        assert named_in(both(older, list_of(ROOT_A, ME, -1, 2 * DAY)))? is .In
+        assert named_in(both(list_of(ROOT_A, ME, 3, DAY), list_of(ROOT_A, NOBODY, -1, 2 * DAY)))? == .Refused { code: 0x12c }
+        assert named_in(both(older, list_of(ROOT_A, ME, -1, DAY - 60)))? is .Unusable
+        // Whoever is on none hears that the newest has run out.
+        assert named_in(both(older, list_of(ROOT_A, NOBODY, 1, -60)))? == .Refused { code: 0x12d }
+        // The signer is known by its key, whatever the lists say of it.
+        for named in [true, false] {
+            let (says, not) = (key_id(ROOT_A), std.bytes.Bytes.new())
+            let first = list_by(if named { says.view_of() } else { not.view_of() }, NOBODY, 3, DAY)
+            let then = list_by(if named { not.view_of() } else { says.view_of() }, ME, 1, -60)
+            assert named_in(both(first, then))? == .Refused { code: 0x12d }
+            assert asks_in(ServerConfig { client_revoked_pem: .Some(first.clone()), ..server_that_asks(false) }, me, .Some(then.clone()))? == .Refused { code: 0x12d }
+        }
+        // Beside one that is not taken the newer one does not push the older one aside.
+        let p = meet_with(server, me)?
+        defer p.part()
+        for bad in [list_with(scope_of([0x84, 1, 255]).view_of(), b""), list_pem(ROOT_B, NOBODY, DAY)] {
+            for more in [both(newer, bad), both(bad, newer)] { assert (try p.ctx.add_revoked(more.view_of())) is .Err(.InvalidConfig { .. }) }
+        }
+        p.shake_hands()?
+        // Lists for others do not push it aside.
+        let users = list_with(scope_of([0x81, 1, 255]).view_of(), b"")
+        let lists = both(both(older, users), list_pem(MIDDLE, NOBODY, DAY))
+        assert asks_in(ServerConfig { client_revoked_pem: .Some(lists.clone()), unknown_signers_unchecked: true, ..server_that_asks(false) }, below_the_middle(), .None)? is .In
+    }
+}
+
+test "a list that is not newer than the one that counts is refused, but the same one may come again" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let ((nobody, mine), older, me) = (twins(1), list_of(ROOT_A, ME, 2, DAY), shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()))
+        assert named_in(both(nobody, mine))? is .Unusable && named_in(both(mine, nobody))? is .Unusable
+        let server = ServerConfig { client_revoked_pem: .Some(both(older, nobody)), ..server_that_asks(false) }
+        for bad in [mine.clone(), older.clone(), both(older, mine)] {
+            let p = meet_with(server, me)?
+            defer p.part()
+            assert (try p.ctx.add_revoked(bad.view_of())) is .Err(.InvalidConfig { .. })
+            p.shake_hands()?
+        }
+        for same in [nobody.clone(), both(older, nobody), both(nobody, older), both(nobody, nobody)] {
+            let p = meet_with(server, me)?
+            defer p.part()
+            for _ in 0..3u64 { p.ctx.add_revoked(same.view_of())? }
+            p.shake_hands()?
+        }
+        assert asks_in(server, me, .Some(list_of(ROOT_A, ME, 0, DAY)))? == .Refused { code: 0x12c }
+    }
+}
+
 test "a list with a number, or for certificates of clients and servers only, counts as ever" {
     provide { bquic.native.Native, std.sys.Clock.Live } {
         for all in [extension([85, 29, 20], false, der(2, [[7]]).view_of()), scope_of([0x81, 1, 255])] {
@@ -1292,7 +1370,7 @@ priv fn right_answer(who: u8, below: u8, all: Vec<Slip>, care: Care) -> u64 {
         let best: Option<Slip> = .None
         for s in all {
             if s.by != by { continue }
-            if best is .Some(b) && (b.good && !s.good || b.good == s.good && b.age <= s.age) { continue }
+            if best is .Some(b) && b.age <= s.age { continue }
             best = .Some(s)
         }
         match best {
@@ -1348,7 +1426,8 @@ test "lists by chance come to what they say, with each choice, and a ticket spar
             let dice = Dice { state: round * 7_951 + 11 }
             let (at_server, below, care) = (round % 2 == 0, if dice.below(2) == 0 { ROOT_A } else { MIDDLE }, care_of(mut dice))
             let (who, looked_up): (u8, u64) = if at_server { (ME, 0) } else { (SERVER, 1) }
-            let all = some_slips(mut dice, who, 4)
+            let all: Vec<Slip> = []
+            for s in some_slips(mut dice, who, 4) { all.push(Slip { age: s.age + 10, ..s }) }
             let own = pem("CERTIFICATE", cert(who, below, if at_server { FOR_CLIENTS } else { FOR_SERVERS }, DAY).view_of())
             if below == MIDDLE { own = both(own, middle_pem(DAY)) }
             let (s, c) = (server_that_asks(false), client_with(all, care))
@@ -1381,10 +1460,15 @@ test "lists by chance come to what they say, with each choice, and a ticket spar
             let (more, other) = (some_slips(mut dice, who, 3), care_of(mut dice))
             let then: u64 = 0
             if at_server {
-                let joined = all.clone()
-                for m in more { joined.push(Slip { age: m.age * 10, ..m }) }
+                // Newer ones, or older ones, which are not taken if there is one by the same signer.
+                let (joined, late) = (all.clone(), dice.below(4) == 0)
+                for m in more { joined.push(Slip { age: if late { m.age + 20 } else { m.age }, ..m }) }
                 if !more.is_empty() {
-                    let taken = (try p.ctx.add_revoked(slips_pem(joined.slice(all.len(), joined.len())).view_of())).is_ok()
+                    let news = joined.slice(all.len(), joined.len())
+                    let taken = (try p.ctx.add_revoked(slips_pem(news).view_of())).is_ok()
+                    let may = right_answer(who, below, news, care) != 1
+                    if late { for m in more { for s in all { if m.by == s.by { may = false } } } }
+                    assert taken == may
                     then = right_answer(who, below, if taken { joined.clone() } else { all.clone() }, care)
                 }
             } else {
