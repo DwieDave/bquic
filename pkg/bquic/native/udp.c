@@ -30,6 +30,10 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#endif
 
 #if defined(__linux__) && !defined(UDP_SEGMENT)
 #define UDP_SEGMENT 103
@@ -113,6 +117,26 @@ static int32_t end_of_fd(int32_t fd, int own, bq_addr *out) {
 int32_t bquic_peer_of_fd(int32_t fd, bq_addr *out) { return end_of_fd(fd, 0, out); }
 /* At which address a socket is itself. */
 int32_t bquic_own_of_fd(int32_t fd, bq_addr *out) { return end_of_fd(fd, 1, out); }
+
+/* A socket with something to read when an interface, an address or a route changes. It asks for no rights. -1 where there is none. */
+int32_t bquic_network_news(void) {
+#if defined(__APPLE__)
+    int s = socket(AF_ROUTE, SOCK_RAW, 0);
+    if (s < 0) return -1;
+    if (fcntl(s, F_SETFD, FD_CLOEXEC) == 0 && fcntl(s, F_SETFL, O_NONBLOCK) == 0) return s;
+    close(s);
+#elif defined(__linux__)
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
+    if (s < 0) return -1;
+    struct sockaddr_nl at;
+    memset(&at, 0, sizeof(at));
+    at.nl_family = AF_NETLINK;
+    at.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE;
+    if (bind(s, (struct sockaddr *)&at, sizeof(at)) == 0) return s;
+    close(s);
+#endif
+    return -1;
+}
 
 /* No packet is cut in pieces on its way, so that a long one arrives only where the path takes it whole. As far as
  * the system can: without it packets still arrive, in pieces. */

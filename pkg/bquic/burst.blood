@@ -183,6 +183,17 @@ pub fn own_addr(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { bquic.nativ
     if bquic.native.Native.own_of_fd(fd.borrow().raw_fd(), mut raw) == 0 { addr_of_raw(raw) } else { .None }
 }
 
+/// A socket that has something to read when an interface, an address or a route of this machine changes, so that nobody has to look by the
+/// clock. Reading it never waits, and programs that this one starts do not get it. None where the system gives none, and on other systems than
+/// macOS, iOS and Linux: look now and then there.
+///
+/// Read it empty with `std.sys.Net.recv` and then look anew. What is in it is the system's own and differs between them, some of it is about
+/// nothing that changed, and a failure other than `WouldBlock` can mean that there was more than it holds: look anew then too.
+pub fn network_news() -> Option<std.os.Fd> needs { bquic.native.Native } {
+    let made = bquic.native.Native.network_news()
+    if made < 0 { .None } else { .Some(std.os.from_raw(made)) }
+}
+
 /// Fills `b` with what the UDP socket `fd` has, without waiting. `fd` has to be the system's own:
 /// `std.sys.Net.native_fd` says so.
 pub fn Burst.receive(mut b: Burst, fd: std.os.Fd) needs { bquic.native.Native } fails { Error } {

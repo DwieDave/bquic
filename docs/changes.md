@@ -1,5 +1,11 @@
 # Changes
 
+## Not released yet
+
+### New
+
+- **`network_news`** gives a socket that has something to read when an interface, an address or a route of the machine changes. A program that looked for that by the clock can wait for it instead. macOS, iOS and Linux have it; where the system gives none the answer is `.None`. What is in it is the system's own, so read it empty and look anew.
+
 ## 0.3.6, 29 December 2026
 
 Take it if you call many peers with a raw key, or change a server's certificate while it runs. No program has to change for it.

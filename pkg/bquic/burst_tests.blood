@@ -236,6 +236,20 @@ test "a socket says at which address it is, and from which the system would send
     }
 }
 
+test "the socket for news of the network opens, and reading it does not wait" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let .Some(fd) = move network_news() else { fail std.NotFound {} }
+        defer close(move fd)
+        // Somebody's network may change while this runs, so there may be news. It ends all the same.
+        let news = std.bytes.Bytes.new()
+        let end: Option<std.sys.IoKind> = .None
+        while end.is_none() {
+            if (try std.sys.Net.recv(fd, mut news)) is .Err(e) { end = .Some(e.kind) }
+        }
+        assert end == .Some(.WouldBlock)
+    }
+}
+
 test "without a way to the peer there is no socket beside another" {
     provide { std.sys.Host, bquic.native.Native } {
         let shared = udp()?
