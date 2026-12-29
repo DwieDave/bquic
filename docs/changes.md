@@ -1,5 +1,15 @@
 # Changes
 
+## 0.3.1
+
+### New
+
+- **iOS:** OpenSSL for the iPhone and its simulator is in the repository, from iOS 17.4 on, and [`examples/ios`](../examples/ios/run.sh) shows how an app links it. It ran in the simulator only, see [`status.md`](status.md). [`building.md`](building.md) says what is different there.
+
+### Look at your code
+
+- The headers of OpenSSL are in `pkg/bquic/native/include` for all systems, and no longer in `macos` and `linux`. That matters only to C of your own that reads them.
+
 ## 0.3.0, 29 December 2026
 
 ### Look at your code

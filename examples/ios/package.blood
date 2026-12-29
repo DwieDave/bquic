@@ -1,0 +1,13 @@
+/// bquic in a library for iOS. run.sh builds it and runs it in a simulator.
+Package {
+    name: "ios"
+    caps: [.Clock, .Net, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: ["bquic_on_ios"] }
+    deps: [
+        Dep { name: "bquic", allow_ffi: true }
+        Dep { name: "bquic.wire", allow_ffi: true }
+        Dep { name: "bquic.live", caps: [.Clock, .Net], allow_ffi: true }
+        Dep { name: "bquic.native", allow_ffi: true }
+        Dep { name: "hello", allow_ffi: true }
+    ]
+}

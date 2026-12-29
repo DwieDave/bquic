@@ -1,7 +1,7 @@
 /// A client says hello to a server in the same program. bquic has no sockets and no clock: whoever uses it moves the packets.
 namespace hello
 
-fn talk() -> str needs { bquic.native.Native } fails { bquic.Error } {
+pub fn talk() -> str needs { bquic.native.Native } fails { bquic.Error } {
     let theirs = bquic.ServerTlsCtx.with_raw_key(bquic.RawKeyConfig { seed: [2; 32], alpn: ["hello"] })?
     defer theirs.close()
     let ours = bquic.ClientTlsCtx.with_raw_key(bquic.RawKeyConfig { seed: [1; 32], alpn: ["hello"] }, std.crypto.ed25519_public([2; 32]))?

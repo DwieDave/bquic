@@ -90,6 +90,7 @@ jobs:
           # Laid over those in the repository they have to change nothing. The other processor's stay as they are.
           cd "$GITHUB_WORKSPACE"
           cp -R "$RUNNER_TEMP/1/linux/." pkg/bquic/native/linux
+          cp -R "$RUNNER_TEMP/1/include/." pkg/bquic/native/include
           git add -N pkg/bquic/native
           git diff --exit-code --stat -- pkg/bquic/native
 
@@ -104,17 +105,23 @@ jobs:
           build() {
             mkdir "$RUNNER_TEMP/$1"
             cp pkg/bquic/native/native.sh pkg/bquic/native/openssl.patch "$RUNNER_TEMP/$1"
-            "$RUNNER_TEMP/$1/native.sh"
+            for system in "" ios ios-sim; do "$RUNNER_TEMP/$1/native.sh" $system; done
           }
           build 1 & first=$!
           build 2
           wait "$first"
           for n in 1 2; do
-            (cd "$RUNNER_TEMP/$n/macos/lib" && shasum -a 256 *.a) | tee "$RUNNER_TEMP/$n/SHA256SUMS"
+            (cd "$RUNNER_TEMP/$n" && shasum -a 256 macos/lib/*.a ios/lib/*.a ios-sim/lib/*.a) | tee "$RUNNER_TEMP/$n/SHA256SUMS"
             (xcodebuild -version && clang --version && echo "SDK $(xcrun --show-sdk-version)") | tee "$RUNNER_TEMP/$n/built-with.txt"
           done
           diff -r "$RUNNER_TEMP/1" "$RUNNER_TEMP/2"
+          diff -r "$RUNNER_TEMP/1/include" pkg/bquic/native/include
           echo "commit $GITHUB_SHA, run $GITHUB_RUN_ID" | tee "$RUNNER_TEMP/1/commit.txt"
+
+      # Without a simulator it only builds and links.
+      - name: The example for iOS
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: examples/ios/run.sh
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         # Only from main: a pull request or another branch may have changed what is built.
@@ -124,6 +131,9 @@ jobs:
           path: |
             ${{ runner.temp }}/1/linux
             ${{ runner.temp }}/1/macos
+            ${{ runner.temp }}/1/ios
+            ${{ runner.temp }}/1/ios-sim
+            ${{ runner.temp }}/1/include
             ${{ runner.temp }}/1/SHA256SUMS
             ${{ runner.temp }}/1/built-with.txt
             ${{ runner.temp }}/1/commit.txt

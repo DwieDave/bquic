@@ -12,6 +12,11 @@
 #ifdef __APPLE__
 /* For IPV6_DONTFRAG. */
 #define __APPLE_USE_RFC_3542
+#include <TargetConditionals.h>
+/* macOS sends and reads many packets with calls that Apple does not document. An app for iOS may not use them. */
+#if !TARGET_OS_IPHONE
+#define BQ_APPLE_MANY
+#endif
 #endif
 
 #include <arpa/inet.h>
@@ -288,7 +293,7 @@ static size_t bq_get_notes(const bq_notes *n, bq_addr *from, bq_addr *to) {
     return each > 0 ? (size_t)each : 0;
 }
 
-#ifdef __APPLE__
+#ifdef BQ_APPLE_MANY
 struct bq_msghdr_x {
     void *msg_name;
     socklen_t msg_namelen;
@@ -371,7 +376,7 @@ int32_t bquic_udp_send_batch(
     bq_notes notes;
     size_t notes_len = bq_put_notes(&notes, remote, local);
 
-#ifdef __APPLE__
+#ifdef BQ_APPLE_MANY
     if (!sendmsg_x) return bquic_udp_send_each(fd, remote, buf, lens, count, sent_out);
     struct iovec iovs[BQ_UDP_BATCH_MAX];
     struct bq_msghdr_x hdrs[BQ_UDP_BATCH_MAX];
@@ -494,7 +499,7 @@ int32_t bquic_udp_recv_batch(
     bq_notes notes[BQ_UDP_BATCH_MAX];
     memset(notes, 0, max_pkts * sizeof(notes[0]));
 
-#ifdef __APPLE__
+#ifdef BQ_APPLE_MANY
     if (!recvmsg_x) return bquic_udp_recv_each(fd, buf, slot_stride, lens_out, addrs_out, max_pkts, recv_out);
     struct bq_msghdr_x hdrs[BQ_UDP_BATCH_MAX];
     for (size_t i = 0; i < max_pkts; i++) {
