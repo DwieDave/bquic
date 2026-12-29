@@ -189,6 +189,7 @@ pub fn own_addr(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { bquic.nativ
 ///
 /// Read it empty with `std.sys.Net.recv` and then look anew. What is in it is the system's own and differs between them, some of it is about
 /// nothing that changed, and a failure other than `WouldBlock` can mean that there was more than it holds: look anew then too.
+/// On macOS and iOS any program makes it speak by asking the system for a route, so look only once in a short while, however much comes.
 pub fn network_news() -> Option<std.os.Fd> needs { bquic.native.Native } {
     let made = bquic.native.Native.network_news()
     if made < 0 { .None } else { .Some(std.os.from_raw(made)) }
