@@ -70,8 +70,7 @@ fn Sending.write(mut s: Sending, data: [u8], room: u64) -> u64 {
     let held = s.held()
     let n = std.num.min(data.len, if held < room { room - held } else { 0 })
     if n == 0 { return 0 }
-    // In few steps: each leaves the old buffer behind, which the system may take back late.
-    s.ring.hold(s.end + n, room, 4)
+    s.ring.hold(s.end + n)
     s.ring.put(s.end, data[0..n])
     s.end += n
     n
@@ -227,8 +226,7 @@ fn Receiving.on_data(mut r: Receiving, at: u64, data: [u8], fin: bool) -> u64 fa
     if r.deaf || r.reset != .None { return more }
     let from = std.num.max(at, r.ring.base)
     if from >= to { return more }
-    // By two: a peer must not make us set aside many times what it sends.
-    r.ring.hold(to, r.window.most, 2)
+    r.ring.hold(to)
     r.ring.put(from, data[from - at..data.len])
     r.have.add(from, to)
     if r.have.all.len() > HOLES_MOST { fail Violation { code: 0x01, why: "a stream with too many holes" } }

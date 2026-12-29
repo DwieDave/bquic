@@ -11,10 +11,6 @@
 - **Direct paths:** when the server's address reached the client only after `reach_out`, because packets were lost or the server learned it late, that round did not ask it, and no path was found until the application began another. Now it joins the round under way, as with noq, also when the client knew no address at all before.
 - **Direct paths:** a server keeps its own pace when it asks the addresses of a client: five rounds at once, then one every 5 s. A round that comes sooner waits for its turn. For a client's application [`CONTRACT.md`](../pkg/bquic/CONTRACT.md) says how often to call `reach_out`.
 
-### Less memory
-
-- A stream that has more than 512 KiB under way takes its buffer in fewer steps, and none much longer than what it may hold; before, it went to the next power of two. On a Mac a program that sends one stream without a stop needed 10.2 MB at its peak and not 11.3 with the default limit of 4 MiB, and 5.4 and not 7.1 with iroh's of 1.25 MB, lower in all six pairs of runs with each. Where less is under way nothing is won: with 200 KB at a time three pairs were lower and three higher, with both limits.
-
 ## 0.3.2, 29 December 2026
 
 ### Look at your code
