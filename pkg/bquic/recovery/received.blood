@@ -22,6 +22,8 @@ pub const MOST_RANGES: u64 = 64
 const ACK_EVERY: u64 = 10
 /// An answer waits for no more than this part of a round trip.
 const ACK_PART: u64 = 8
+/// So long the ACK for one packet alone waits for something to go with.
+const LONE: u64 = 6_000_000
 
 /// Which packets came in one packet number space, and when an ACK for them is owed.
 pub struct Received {
@@ -64,6 +66,9 @@ pub fn Received.heed(mut r: Received, most: u64, delay: u64, reorder: u64, now: 
     if r.owed_at != NEVER { r.owed_at = std.num.min(r.owed_at, std.u64.saturating_add(now, delay)) }
 }
 
+/// Somebody waits to hear that the last packet came: one alone is no reason to be late.
+pub fn Received.soon(mut r: Received, now: u64) { if r.owed_at != NEVER { r.owed_at = std.num.min(r.owed_at, std.u64.saturating_add(now, r.max_delay)) } }
+
 /// The peer wants an ACK now.
 pub fn Received.hurry(mut r: Received, now: u64) { r.owed_at = now }
 
@@ -105,7 +110,8 @@ pub fn Received.on_packet(mut r: Received, pn: u64, eliciting: bool, ecn: Ecn, n
         r.owed_at = if soon {
             now
         } else {
-            std.num.min(r.owed_at, std.u64.saturating_add(now, r.max_delay))
+            // One alone holds no sender back, for every window has room for two. So its ACK waits for something to go with.
+            std.num.min(r.owed_at, std.u64.saturating_add(now, if r.waiting == 1 { std.num.max(r.max_delay, std.num.min(r.most_delay, LONE)) } else { r.max_delay }))
         }
     }
     r.was_marked = ecn is .Ce

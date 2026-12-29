@@ -47,7 +47,7 @@ To put `iroh.live` on bquic: depend on `bquic`, `bquic.wire`, `bquic.native` and
 | `Connection.write_packets_batch`, `PacketBatch` | there | none: `write_burst` | `write_burst` does the same, and marks for ECN |
 | `Connection.max_datagram_size` | the longest frame | the longest message: what `send_datagram` takes | The frame's head differs in length, and the caller has only the message |
 | `Connection.read_packet` when the connection is over | fails with `.Closed` | does nothing | A late packet is no error. `close_info` tells the reason |
-| When an ACK goes out | after ten packets or 25 ms | also after an eighth of the round trip | The sender hears sooner of what arrived. On a line without delay each packet is acknowledged |
+| When an ACK goes out | after ten packets or 25 ms | for one packet alone after 6 ms, or an eighth of the round trip if that is longer; from the second on after an eighth of the round trip | The sender hears sooner of what arrived, and the answer to a key takes the ACK along |
 | `ClientConfig.ca_file` | there | none: read the file into `ca_pem` | It would need `.Fs` |
 | `ClientConfig.alpn`, `ServerConfig.alpn` | `["h3"]` unless set | has to be named | bquic knows no application |
 | Text in `TlsError` for a wrong raw key | `TLS 1.3 handshake or verification failed` | `the peer holds another key` | It says what is wrong. Compare the kind, not the text |
@@ -312,7 +312,8 @@ pub fn Received.largest(r) -> Option<u64>
 pub fn Received.delay(r, now: u64) -> u64
 pub fn Received.counts(r) -> Option<Counts>
 pub fn Received.on_ack_sent(mut r, now: u64)
-pub fn Received.round_trip(mut r, smoothed: u64)          // when it changed: an ACK goes after an eighth of it at the latest
+pub fn Received.round_trip(mut r, smoothed: u64)          // when it changed: from the second packet on an ACK goes after an eighth of it at the latest
+pub fn Received.soon(mut r, now: u64)                    // the end of a stream came: one packet alone does not wait longer either
 pub fn Received.forget(mut r, up_to: u64)                // the peer has our ACK up to there
 
 // Sending

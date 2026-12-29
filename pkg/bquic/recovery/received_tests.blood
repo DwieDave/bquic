@@ -26,7 +26,7 @@ test "an ACK is owed for ten packets, for a gap at once, and else after the dela
     assert r.on_packet(13, true, .Ce, 40) && r.ack_at() == 40
     r.on_ack_sent(40)
     r.round_trip(80 * MS)
-    assert r.on_packet(14, true, .NotEct, 50) && r.ack_at() == 10 * MS + 50
+    assert r.on_packet(14, true, .NotEct, 50) && r.ack_at() == std.num.max(10 * MS, LONE) + 50
     assert r.counts() is .Some(Counts { ect0: 0, ect1: 0, ce: 1 })
 }
 
@@ -93,7 +93,7 @@ test "a peer that asks for it hears of a gap when that is as wide as it wants" {
 test "a peer that asks for it gets an ACK after more packets than it named, after its delay, or at once" {
     let r = Received.new(25 * MS)
     r.round_trip(8 * MS)
-    assert r.on_packet(0, true, .NotEct, 0) && r.ack_at() == MS
+    assert r.on_packet(0, true, .NotEct, 0) && r.ack_at() == LONE
     r.on_ack_sent(0)
     r.heed(3, 40 * MS, 1, 0)
     // Its delay holds, whatever the round trip is.
@@ -132,4 +132,18 @@ test "whatever a peer asks for, no more than 64 ranges are kept" {
     r.on_ack_sent(NEVER)
     r.heed(0, 0, 1, 0)
     for pn in [NEVER - 1, NEVER, 7] { let _ = r.on_packet(pn, true, .Ce, NEVER) }
+}
+
+test "the ACK for one packet alone waits for something to go with, from the second on an eighth of the round trip, and so after an end" {
+    let r = Received.new(25 * MS)
+    r.round_trip(8 * MS)
+    assert r.on_packet(0, true, .NotEct, 0) && r.ack_at() == LONE
+    assert r.on_packet(1, true, .NotEct, 100) && r.ack_at() == MS + 100
+    r.on_ack_sent(100)
+    assert r.on_packet(2, true, .NotEct, 200) && r.ack_at() == LONE + 200
+    r.soon(200)
+    assert r.ack_at() == MS + 200
+    r.on_ack_sent(200)
+    r.soon(250)
+    assert r.ack_at() == NEVER && r.on_packet(4, true, .NotEct, 300) && r.ack_at() == 300
 }

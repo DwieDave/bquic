@@ -2,9 +2,18 @@
 
 ## Not released yet
 
+### Changed
+
+- **The ACK for one packet that comes alone waits up to 6 ms** for something to go with. Before it left after an eighth of the round trip, and so mostly as a packet of its own: whoever pressed a key sent two packets for it. From the second packet on, for a gap and for the end of a stream nothing changes, and on a line with a round trip of 48 ms or more neither. A peer that asks for its ACKs in another way gets them as it asks.
+
 ### Mended
 
 - **BBR:** the time that a peer waited with its ACK no longer counts as part of the line. When packets came alone for more than 10 s, as from keys, BBR took the line for longer than it is by that wait, and when a stream began it kept too much on the way at once. In our simulation of a line with a round trip of 0.3 ms and an ACK that waits 1 to 25 ms, a key in the first 200 ms of the stream then took 2.2 to 2.3 ms in the median and not 1.7. Now it is as without the wait. That touches whoever uses `.Bbr` with a peer whose ACKs wait: by its default noq lets a single packet wait 25 ms.
+
+### Known
+
+- noq waits longer than we do, up to 25 ms. We stay at 6 because bquic up to 0.3.4 with `.Bbr` takes the wait for part of the line, and that is then wrong by 6 ms at most.
+- On a machine that wakes its programs late a sender asks a little more often though nothing was lost: 317 times and not 245 for some 527,000 single packets, in a simulation of 60 lines. In time it never did.
 
 ## 0.3.4, 29 December 2026
 
