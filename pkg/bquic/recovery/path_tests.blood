@@ -501,6 +501,22 @@ test "a peer's limit counts as the line's only where a queue stands" {
     assert p.app_limited == 0
 }
 
+test "BBR takes how long the line is, not how long the peer waited with its ACK" {
+    let (p, news, now, pn) = (ready(.Bbr, MS)?, News {}, MS, 0u64)
+    // Packets alone, as from keys, for longer than a shortest round trip counts. Then the line becomes longer, and then the peer
+    // says that it waited longer than the 25 ms it may.
+    for (took, says, line) in [(7 * MS, 6 * MS, MS), (16 * MS, 6 * MS, 10 * MS), (100 * MS, 90 * MS, 75 * MS)] {
+        for _ in 0..600u64 {
+            p.on_sent(.App, data(pn), now)
+            p.idle(now)
+            p.on_ack(.App, [Range { first: 0, last: pn }], says, .None, now + took, mut news)?
+            pn += 1
+            now += took + 30 * MS
+        }
+        assert p.bbr.least_rtt == line
+    }
+}
+
 test "ProbeRTT is counted, and is left out where the round trip stays the shortest" {
     for (rtt, some) in [(10 * MS, false), (20 * MS, true)] {
         let (p, news, now) = (ready(.Bbr, 10 * MS)?, News {}, 10 * MS)

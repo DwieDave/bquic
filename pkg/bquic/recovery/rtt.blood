@@ -15,6 +15,9 @@ fn Rtt.new(guess: u64) -> Rtt { Rtt { smoothed: guess, variation: guess / 2 } }
 
 fn Rtt.known(r: Rtt) -> bool { r.first_at != NEVER }
 
+/// A sample without the time that the peer says it waited, unless that made it shorter than any before.
+fn Rtt.less(r: Rtt, sample: u64, delay: u64) -> u64 { if sample >= std.u64.saturating_add(r.least, delay) { sample - delay } else { sample } }
+
 /// `delay`: what the peer says it waited, already held to what it may wait.
 fn Rtt.on_sample(mut r: Rtt, sample: u64, delay: u64, now: u64) {
     r.latest = sample
@@ -26,7 +29,7 @@ fn Rtt.on_sample(mut r: Rtt, sample: u64, delay: u64, now: u64) {
         return
     }
     r.least = std.num.min(r.least, sample)
-    let own = if sample >= std.u64.saturating_add(r.least, delay) { sample - delay } else { sample }
+    let own = r.less(sample, delay)
     let off = if r.smoothed > own { r.smoothed - own } else { own - r.smoothed }
     r.variation = r.variation - r.variation / 4 + off / 4
     r.smoothed = r.smoothed - r.smoothed / 8 + own / 8

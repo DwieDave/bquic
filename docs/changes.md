@@ -1,5 +1,11 @@
 # Changes
 
+## Not released yet
+
+### Mended
+
+- **BBR:** the time that a peer waited with its ACK no longer counts as part of the line. When packets came alone for more than 10 s, as from keys, BBR took the line for longer than it is by that wait, and when a stream began it kept too much on the way at once. In our simulation of a line with a round trip of 0.3 ms and an ACK that waits 1 to 25 ms, a key in the first 200 ms of the stream then took 2.2 to 2.3 ms in the median and not 1.7. Now it is as without the wait. That touches whoever uses `.Bbr` with a peer whose ACKs wait: by its default noq lets a single packet wait 25 ms.
+
 ## 0.3.4, 29 December 2026
 
 Take it on macOS and iOS if you use `beside`; biroh does. No program has to change for it.

@@ -329,17 +329,23 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
         }
     }
     let newest_slot = p.spaces[i].slots[p.spaces[i].at(ranges[0].last)]
+    // How long the peer waited, for the newest packet that it names.
+    let held = if newest && space is .App {
+        if p.confirmed { std.num.min(delay, p.peer_delay) } else { delay }
+    } else {
+        0
+    }
     if newest && eliciting && newest_slot.epoch == p.epoch && newest_slot.time >= p.awake_from {
-        let held = if space is .App {
-            if p.confirmed { std.num.min(delay, p.peer_delay) } else { delay }
-        } else {
-            0
-        }
         p.rtt.on_sample(std.u64.saturating_sub(now, newest_slot.time), held, now)
         p.awake_from = 0
     }
     if a.has {
-        a.rtt = if best_time >= p.awake_from { std.u64.saturating_sub(now, best_time) } else { p.rtt.smoothed }
+        a.rtt = if best_time >= p.awake_from {
+            // Not in the draft: with the wait in it, BBR takes a line on which packets come alone for a longer one.
+            p.rtt.less(std.u64.saturating_sub(now, best_time), if best_time == newest_slot.time { held } else { 0 })
+        } else {
+            p.rtt.smoothed
+        }
         // The longer of the two, so that neither a burst nor ACKs that come in one lump look like speed.
         let span = std.num.max(std.u64.saturating_sub(best_time, best_first), std.u64.saturating_sub(now, best_delivered_at))
         p.first_sent = best_time
