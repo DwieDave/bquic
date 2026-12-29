@@ -1,6 +1,6 @@
 # What is proved, and what is not
 
-At 0.2.1.
+At 0.3.0.
 
 ## Proved
 
@@ -15,7 +15,8 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 | What noq 1.7.0 asks of itself | its 225 tests, read one by one: each is shown by one of ours, or what it asks for is listed under "Missing beside noq". Also up to 60 steps by chance on several paths (open, close, lose, move, change keys, say goodbye), 300 runs each time and 5,000 once |
 | Address discovery and NAT traversal | two connections in one test program again, behind simulated routers, with no loss and with 20 %. Both with iroh too, see the next row |
 | It speaks with iroh 1.7.0 | `interop_tests.blood`, over UDP on 127.0.0.1: a handshake and an echo, with either side calling, and a connection that goes on over twelve more paths, one after another, while keys change. Five runs of five passed at commit `9e84760`. NAT traversal, ten runs of ten: we start behind a socket that passes packets on, find the way to iroh without it and go on there; and iroh, which was told one address of ours, opens a path to the other. 0-RTT with a ticket of its server, five of five, and from iroh to us, taken and refused. iroh tells us the address it sees us at, and confirms our ECN marks. It takes packets of the length that we choose, and sends as much as a changing window allows, to the byte. It waits for a second while our application decides whether to talk to it, with either side calling, and stops at once when the answer is no. Asked for an ACK after 100 packets, it sends 8 to 10 where it sent 80 to 127, four runs of four; that it asks us was not tried |
-| Revoked certificates are refused | lists that openssl 4.1.0 made and signed with P-256: the client's certificate or the one above it on a list, a list that has run out, and two signed by another key. Our own tests make theirs too, with Ed25519. None from a public authority was tried |
+| Revoked certificates are refused | lists that openssl 4.1.0 made and signed with P-256: the client's certificate or the one above it on a list, a list that has run out, and two signed by another key. Our own tests make theirs too, with Ed25519. Damaged files too, with one list and with several: none of them let in a client that a list in it names, unless the file was cut between two lists and nobody had said how many there are. None from a public authority was tried |
+| Whoever is reached by a goodbye hears it, and nobody says it more than three times unasked | two connections in one test program, on lines that lose and break off, with programs that stop and sockets that refuse: 400 runs by chance in each test run. A client that closes while the server is not at work was tried over UDP on 127.0.0.1 |
 | The application's own check | two connections in one test program: yes, no, no answer, an answer too late, over bad lines, after a ticket. A server that waits holds 16 packets of a client that sends without end, and a client that is refused gets no ticket, no token and no address |
 | It speaks with ngtcp2 1.27.0 | `tools/interop/run.sh`, with biroh's package `quic` around ngtcp2, both ends in one program, on macOS and not in the CI. Either side calls: handshakes with and without Retry, streams over a bad line, long packets, datagrams, key updates, closing. Six tests of six. No 0-RTT |
 | It can stand in for the package `quic` around ngtcp2 that biroh has | that package's own tests, from biroh v0.2.1, in `pkg/bquic/from_quic` and `pkg/bquic/live`. What still differs is in [`CONTRACT.md`](../pkg/bquic/CONTRACT.md) |
@@ -28,6 +29,10 @@ BBR differs from its draft in ten places. Nine are marked "Not in the draft" in 
 BBR does not share a line evenly with CUBIC. In our simulation it takes most of it where the queue is short, and about half where the queue is deep. When a path becomes longer, BBR notices it after up to ten seconds, as in the draft, and is slow until then.
 
 Measured at 0.1.0 on a busy Mac, over UDP on loopback through `line.c`: a stream with BBR was 2.5 to 6.5 % slower than one of iroh 1.7.0 with its own default on six of seven lines. On the seventh, whose queue holds only 20 packets, it was faster. A key pressed beside the stream came back sooner on all seven, by up to 81 % in the median where the queue is long. CUBIC is what a connection uses unless told otherwise.
+
+## On macOS it makes two calls that Apple does not document
+
+`sendmsg_x` and `recvmsg_x` send and read many packets at once. Apple may refuse a program in the Mac App Store that uses them, and may take them away. If they are not there, bquic sends and reads packets one by one. There is no switch yet to build without them.
 
 ## Missing beside noq
 

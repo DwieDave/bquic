@@ -1,13 +1,12 @@
 # Changes
 
-## Not released yet
+## 0.3.0, 29 December 2026
 
 ### Look at your code
 
 - A `match` over events has a new case: `PeerToCheck`, from a connection and from `Server`. It comes only with `check_peer`.
 - A file in PEM with a damaged block is refused, also when others in it are whole: certificates, roots, keys. Before, a block whose first line was damaged was passed over without a word, so that a root or a certificate of the chain was missing. Comments between blocks may stay, unless a line of theirs begins with a dash, has exactly five of them in a row, or is 64 characters or more of nothing but base64; a checksum in hexadecimal may stay. A block has to hold one thing and nothing after it.
 - `tune` makes the system name the address that a packet came to only at a socket on 0.0.0.0 or [::]. At any other, `Burst.local` gives the `here` that you pass, so pass what the socket is bound to.
-
 - **Closing waits.** `Client.close` and `Server.close` return when the other end has heard the goodbye. That takes a round trip, or three timeouts when nobody answers: some 100 ms on a fast line, a minute at the very most. `destroy` goes at once, now for `Server` too. After `Server.close_conn` the connection counts until the client has heard it. With a connection of your own, go on driving it after `close` while `is_closing`; do not ask `is_closed`, which is true at once. `send_one` says whether the socket took the packet.
 
 ### New
