@@ -42,6 +42,7 @@ pub shareable extern service Native {
     pub fn pipe_free(pipe: std.ffi.MutPtr<u8>) = "bquic_pipe_free"
     pub fn pipe_open(pipe: std.ffi.MutPtr<u8>, data: [u8], mut used: std.ffi.CSize, mut out: [u8], mut opened: std.ffi.CSize, mut why: [u8]) -> i32 = "bquic_pipe_open"
     pub fn pipe_seal(pipe: std.ffi.MutPtr<u8>, data: [u8], mut taken: std.ffi.CSize, mut out: [u8], mut sealed: std.ffi.CSize) -> i32 = "bquic_pipe_seal"
+    pub fn pipe_export(pipe: std.ffi.MutPtr<u8>, label: [u8], context: [u8], mut out: [u8]) -> i32 = "bquic_pipe_export"
     pub fn pipe_rekey(pipe: std.ffi.MutPtr<u8>) -> i32 = "bquic_pipe_rekey"
 
     pub fn random(mut out: [u8]) -> i32 = "bquic_random"

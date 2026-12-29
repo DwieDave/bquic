@@ -70,6 +70,15 @@ pub fn TlsPipe.seal(mut p: TlsPipe, plain: [u8], mut sealed: std.bytes.Bytes) ->
     }
 }
 
+/// 32 bytes that both ends get alike and nobody else can know (RFC 8446, section 7.5). Each `label` and `context` gives others, and so
+/// does each connection. It fails until this end has completed the handshake, which a server has once the client's last word came.
+pub fn TlsPipe.export_keying_material(p: TlsPipe, label: str, context: [u8]) -> [u8; 32] needs { bquic.native.Native } fails { Error } {
+    if context.len > 65_535 || label.len() > 200 { fail .InvalidArgument { detail: "a label of at most 200 bytes and a context of at most 65535" } }
+    let out: [u8; 32] = [0; 32]
+    if bquic.native.Native.pipe_export(p.ptr, std.bytes.of_str(label).view_of(), context, mut out) != 0 { fail .InvalidState { detail: "the handshake is not complete" } }
+    out
+}
+
 /// Takes new keys and asks the peer to do the same, once the handshake is over. `seal` has the request. A peer that does
 /// this more than four times in a megabyte is given up: `open` fails.
 pub fn TlsPipe.rekey(mut p: TlsPipe) needs { bquic.native.Native } fails { Error } {

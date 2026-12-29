@@ -268,6 +268,45 @@ fn joined(mut c: TlsPipe, mut s: TlsPipe) needs { bquic.native.Native } fails { 
     }
 }
 
+test "both ends of a pipe export the same bytes, and none before their handshake is over" {
+    provide { bquic.native.Native } {
+        let (theirs, ours) = (server_for(Case { trusts: true })?, client_for(Case { trusts: true })?)
+        defer theirs.close()
+        defer ours.close()
+        let all: Vec<[u8; 32]> = []
+        for _ in 0..2u64 {
+            let s = TlsPipe.server(theirs)?
+            defer s.close()
+            let c = TlsPipe.client(ours, "localhost")?
+            defer c.close()
+            let (wire, none) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            assert (try c.export_keying_material("one", b"me")) is .Err(.InvalidState { .. })
+            let _ = c.seal(b"", mut wire)?
+            let _ = s.open(wire.view_of(), mut none)?
+            wire.clear()
+            let _ = s.seal(b"", mut wire)?
+            let _ = c.open(wire.view_of(), mut none)?
+            // The server has said all, and has not heard yet that the client got it.
+            assert (try s.export_keying_material("one", b"me")) is .Err(.InvalidState { .. })
+            let first = c.export_keying_material("one", b"me")?
+            wire.clear()
+            let _ = c.seal(b"", mut wire)?
+            let _ = s.open(wire.view_of(), mut none)?
+            for (label, context) in [("one", "me"), ("two", "me"), ("one", "you"), ("one", "")] {
+                let mine = c.export_keying_material(label, std.bytes.of_str(context))?
+                assert mine == s.export_keying_material(label, std.bytes.of_str(context))?
+                // Each label, each context and each connection has its own.
+                assert !all.contains(mine)
+                all.push(mine)
+            }
+            // It is the handshake's, whatever keys come later.
+            c.rekey()?
+            assert c.export_keying_material("one", b"me")? == first && all.contains(first)
+        }
+        assert all.len() == 8
+    }
+}
+
 test "a pipe gives up a peer that wants new keys all the time, and one that sends nonsense" {
     provide { bquic.native.Native } {
         let dice = std.rand.seeded(17)

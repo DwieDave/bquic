@@ -1105,6 +1105,14 @@ int32_t bquic_pipe_seal(void *pipe, const uint8_t *data, size_t len, size_t *tak
     return p->held != NULL;
 }
 
+/* As `bquic_tls_export`, for a pipe, and never after a resumed handshake: whoever signs this proves something about this one. */
+int32_t bquic_pipe_export(void *pipe, const uint8_t *label, size_t label_len, const uint8_t *context, size_t context_len, uint8_t *out, size_t len) {
+    struct pipe *p = pipe;
+    ERR_clear_error();
+    return SSL_is_init_finished(p->ssl) && !SSL_session_reused(p->ssl) &&
+        SSL_export_keying_material(p->ssl, out, len, (const char *)label, label_len, context, context_len, 1) == 1 ? 0 : -1;
+}
+
 /* New keys for both directions, once the handshake is over. `seal` has what tells the peer. 0 when it worked. */
 int32_t bquic_pipe_rekey(void *pipe) {
     struct pipe *p = pipe;

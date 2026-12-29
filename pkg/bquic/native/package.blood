@@ -32,6 +32,7 @@ Package {
             "bquic_pipe_open",
             "bquic_pipe_seal",
             "bquic_pipe_rekey",
+            "bquic_pipe_export",
             "bquic_random",
             "bquic_whole_udp_fd",
             "bquic_tune_udp_fd",
