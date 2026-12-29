@@ -110,3 +110,39 @@ test "new room is told after a tenth, and in small windows after an eighth" {
         assert w.next(step - 1, size, 1, 1) == .None && w.next(step, size, 1, 1) == .Some(size + step)
     }
 }
+
+test "a stream that has always more to send takes few buffers, and none beyond its limit" {
+    let (s, block) = (Sending.new(std.u64.MAX), std.bytes.Bytes.zeroed(65_536))
+    let sizes: Vec<u64> = []
+    for round in 0..2_000u64 {
+        while s.write(block.view_of(), 1_250_000) > 0 { if !sizes.contains(s.ring.bytes.len()) { sizes.push(s.ring.bytes.len()) } }
+        s.on_acked(round * 1_200, 1_200, false)
+    }
+    assert sizes == [65_536, 131_072, 262_144, 524_288, 1_250_000] && s.ring.bytes.len() == 1_250_000
+}
+
+test "a buffer whose limit moves on in small steps grows in few" {
+    let (s, block, sizes) = (Sending.new(std.u64.MAX), std.bytes.Bytes.zeroed(3_000), Set.new<u64>())
+    let room: u64 = 1_000_000
+    while room < 8_000_000 {
+        while s.write(block.view_of(), room) > 0 {}
+        let _ = sizes.insert(s.ring.bytes.len())
+        room += 3_000
+    }
+    assert s.held() > 7_990_000 && s.ring.bytes.len() < 9_100_000 && sizes.len() < 22
+}
+
+test "a receiver's buffer takes at most twice what a peer has sent and nobody has read" {
+    let block = std.bytes.Bytes.zeroed(1_200)
+    for whole in [true, false] {
+        let (r, came, most) = (Receiving.new(1_250_000, 1_250_000, 0), 0u64, 0u64)
+        while came + 1_200 <= 1_250_000 {
+            // All in order, or only the last byte of each packet: the others count too, as for flow control.
+            let skip: u64 = if whole { 0 } else { 1_199 }
+            let _ = r.on_data(came + skip, block.view_of()[skip..1_200], false)?
+            came += 1_200
+            most = std.num.max(most, r.ring.bytes.len() * 1_000 / came)
+        }
+        assert most <= 2_000
+    }
+}

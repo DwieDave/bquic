@@ -6,6 +6,10 @@
 
 - `own_addr` says at which address a socket is. `std.sys.Net` tells only the port. With a socket from `std.sys.dial_udp` a program learns from which of its addresses the system would send, without sending anything.
 
+### Less memory
+
+- A stream that has more than 512 KiB under way takes its buffer in fewer steps, and none much longer than what it may hold; before, it went to the next power of two. On a Mac a program that sends one stream without a stop needed 5.4 MB at its peak and not 7.1, and one that sends 1 MiB every 5 ms 5.1 and not 7.0, in the median of six runs each. Where less is under way nothing is won: 4.3 against 4.1 MB with 200 KB at a time, three runs lower and three higher.
+
 ## 0.3.2, 29 December 2026
 
 ### Look at your code

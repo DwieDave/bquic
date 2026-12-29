@@ -90,7 +90,8 @@ pub struct TransportConfig {
     /// within two round trips, so only while it is read. What a stream may hold to send grows as far. Up to the start:
     /// never.
     pub max_stream_window: u64 = 0,
-    /// The same for all streams together, which start with `initial_max_data`. This is the most that a peer can make us hold.
+    /// The same for all streams together, which start with `initial_max_data`. So much can a peer send that nobody has read. A
+    /// stream's buffer takes at most twice what lay unread in it at one time, or 2 KiB, and stays as long as the stream.
     pub max_connection_window: u64 = 0,
     /// What all streams together may hold to send or sent and not acknowledged, beside the limit each has of its own. 0: no limit.
     pub send_window: u64 = 0,
