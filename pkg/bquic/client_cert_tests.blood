@@ -944,10 +944,12 @@ test "a list that OpenSSL would pass over is refused when it is loaded, and nobo
             let mine = try ClientTlsCtx.new(ClientConfig { alpn: ["echo"], ca_pem: .Some(root_pem(ROOT_A)), revoked_pem: .Some(both(full, odd)) })
             if !(mine is .Err(.InvalidConfig { .. })) { wrong.push("$what: a client takes it") }
             if move mine is .Ok(c) { c.close() }
-            // At a server that runs, too, and then all is as before.
-            let p = meet_with(ServerConfig { client_revoked_pem: .Some(full.clone()), ..server_that_asks(false) }, shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()))?
-            defer p.part()
-            if !((try p.ctx.add_revoked(odd.view_of())) is .Err(.InvalidConfig { .. })) { wrong.push("$what: a server that runs takes it") } else { p.shake_hands()? }
+            // At a server that runs, too, also at one that needs no list, and then all is as before.
+            for without in [false, true] {
+                let p = meet_with(ServerConfig { client_revoked_pem: .Some(full.clone()), without_list_accepted: without, ..server_that_asks(false) }, shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()))?
+                defer p.part()
+                if !((try p.ctx.add_revoked(odd.view_of())) is .Err(.InvalidConfig { .. })) { wrong.push("$what: a server that runs takes it, ${without}") } else { p.shake_hands()? }
+            }
         }
         for w in wrong { let _ = dbg(w.clone()) }
         assert wrong.is_empty()
@@ -1187,6 +1189,34 @@ test "a server takes a certificate that nobody signed for only when it was told 
     }
 }
 
+test "a ticket does not turn a certificate that nobody checked into one that was" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        // Still good, so that its ticket is taken, and with the one that signed it, in this order.
+        let (own, above) = (cert(ME, ROOT_B, FOR_CLIENTS, DAY), cert(ROOT_B, ROOT_B, 0, 300 * DAY))
+        let me = shows(own.view_of())
+        me.cert_pem = both(me.cert_pem, pem("CERTIFICATE", above.view_of()))
+        let p = meet_with(ServerConfig { client_ca_pem: .None, client_cert_unchecked: true, ..server_that_asks(false) }, me)?
+        defer p.part()
+        p.config = TransportConfig { check_peer: true, ..early_config() }
+        for back in [false, true, true] {
+            if back {
+                p.run(300)?
+                p.again(me)?
+                assert p.ends[0].can_send_early()
+            }
+            p.await_word(1)?
+            let certs = p.ends[1].shown_certs()
+            assert p.ends[1].peer_certs().is_empty() && certs[0].view_of() == own.view_of()
+            // All that was sent, but after a ticket it may be the client's own alone.
+            assert certs.len() == 2 || back && certs.len() == 1
+            if certs.len() == 2 { assert certs[1].view_of() == above.view_of() }
+            p.ends[1].accept_peer(p.now)?
+            p.shake_hands()?
+            assert p.ends[1].peer_certs().is_empty() && (!back || p.ends[0].early_taken() == .Some(true))
+        }
+    }
+}
+
 test "a server that checks no certificate and has nobody to ask is a mistake" {
     provide { bquic.native.Native, std.sys.Clock.Live } {
         let server = ServerConfig { client_ca_pem: .None, client_cert_unchecked: true, ..server_that_asks(false) }
@@ -1229,5 +1259,188 @@ test "iroh's relay, whose authority gives no list, is taken only when we were to
             }
             assert c.is_handshake_completed() == taken && why.contains("unable to get certificate CRL") == !taken
         }
+    }
+}
+
+// Lists by chance, against what they have to come to.
+
+/// A list: by whom, naming whom, how many days old, and whether it is still good.
+@derive(Show, Copy, Eq)
+struct Slip { by: u8, whom: u8, age: i64, good: bool }
+
+/// The three choices about lists.
+@derive(Show, Copy)
+struct Care { unknown: bool, no_list: bool, own_only: bool }
+
+/// One list each.
+priv fn slips_pem(all: Vec<Slip>) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    for s in all { out.push_bytes(list_of(s.by, s.whom, s.age, if s.good { DAY } else { -60 }).view_of()) }
+    out
+}
+
+/// What has to come of it: 1 for a file that is not taken, 0 for in, or the code.
+priv fn right_answer(who: u8, below: u8, all: Vec<Slip>, care: Care) -> u64 {
+    if !care.unknown { for s in all { if s.by != ROOT_A { return 1 } } }
+    if all.is_empty() { return 0 }
+    let way: Vec<(u8, u8)> = [(who, below)]
+    if !care.own_only {
+        // The root itself is trusted because we say so, and nobody looks it up.
+        if below == MIDDLE { way.push((MIDDLE, ROOT_A)) }
+    }
+    for (one, by) in way {
+        let best: Option<Slip> = .None
+        for s in all {
+            if s.by != by { continue }
+            if best is .Some(b) && (b.good && !s.good || b.good == s.good && b.age <= s.age) { continue }
+            best = .Some(s)
+        }
+        match best {
+            .None => if !care.no_list { return 0x130 },
+            .Some(s) => {
+                if !s.good { return 0x12d }
+                if s.whom == one { return 0x12c }
+            },
+        }
+    }
+    0
+}
+
+/// The same from the two ends themselves: end `i` is the one that is looked up.
+priv fn Pair.came_out(mut p: Pair, i: u64) -> u64 needs { bquic.native.Native } {
+    for _ in 0..20u64 {
+        let _ = p.wait(20)
+        if i < p.ends.len_linear() && p.ends[i].close_info() is .Some(why) { return why.code }
+        if p.ends.len_linear() == 2 && p.ends[0].is_handshake_completed() && p.ends[1].is_handshake_completed() { return 0 }
+    }
+    2
+}
+
+priv fn some_slips(mut dice: Dice, who: u8, most: u64) -> Vec<Slip> {
+    let all: Vec<Slip> = []
+    let ages: Vec<i64> = [1, 2, 3, 4, 5, 6]
+    for i in 0..dice.below(most + 1) {
+        let _ = i
+        let at = dice.below(ages.len())
+        let age = ages[at]
+        ages = ages_but(ages, at)
+        all.push(Slip { by: [ROOT_A, ROOT_A, MIDDLE, MIDDLE, ROOT_B][dice.below(5)], whom: [NOBODY, NOBODY, who, MIDDLE, ROOT_A][dice.below(5)], age, good: dice.below(5) != 0 })
+    }
+    all
+}
+
+priv fn ages_but(all: Vec<i64>, at: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..all.len() { if i != at { out.push(all[i]) } }
+    out
+}
+
+priv fn care_of(mut dice: Dice) -> Care { Care { unknown: dice.below(3) != 0, no_list: dice.below(2) == 0, own_only: dice.below(2) == 0 } }
+
+priv fn client_with(all: Vec<Slip>, care: Care) -> ClientConfig needs { std.sys.Clock } {
+    ClientConfig { revoked_pem: if all.is_empty() { .None } else { .Some(slips_pem(all)) }, unknown_signers_unchecked: care.unknown, without_list_accepted: care.no_list, issuers_not_looked_up: care.own_only, ..shows_none() }
+}
+
+test "lists by chance come to what they say, with each choice, and a ticket spares nobody the newest ones" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let (root, seen): (std.bytes.Bytes, [u64; 3]) = (root_pem(ROOT_A), [0, 0, 0])
+        for round in 0..300u64 {
+            let dice = Dice { state: round * 7_951 + 11 }
+            let (at_server, below, care) = (round % 2 == 0, if dice.below(2) == 0 { ROOT_A } else { MIDDLE }, care_of(mut dice))
+            let (who, looked_up): (u8, u64) = if at_server { (ME, 0) } else { (SERVER, 1) }
+            let all = some_slips(mut dice, who, 4)
+            let own = pem("CERTIFICATE", cert(who, below, if at_server { FOR_CLIENTS } else { FOR_SERVERS }, DAY).view_of())
+            if below == MIDDLE { own = both(own, middle_pem(DAY)) }
+            let (s, c) = (server_that_asks(false), client_with(all, care))
+            if at_server {
+                let lists: Option<std.bytes.Bytes> = if all.is_empty() { .None } else { .Some(slips_pem(all)) }
+                c = ClientConfig { cert_pem: own.clone(), key_pem: key_pem(ME), ..shows_none() }
+                s = ServerConfig { client_revoked_pem: lists.clone(), unknown_signers_unchecked: care.unknown, without_list_accepted: care.no_list, issuers_not_looked_up: care.own_only, ..s.clone() }
+            } else {
+                s.client_ca_pem = .None
+                s.cert_pem = own.clone()
+            }
+            c.ca_pem = .Some(root.clone())
+            let (must, made) = (right_answer(who, below, all, care), try meet_with(s, c))
+            let .Ok(p) = move made else {
+                if must != 1 { dbg("round ${round} $care $all") }
+                assert must == 1
+                seen[0] += 1
+                continue
+            }
+            defer p.part()
+            let got = p.came_out(looked_up)
+            if got != must { dbg("round ${round}: $got, not $must. $care $all") }
+            assert got == must
+            if got != 0 {
+                seen[1] += 1
+                continue
+            }
+            // Once more with the ticket: newer lists at the server, or other lists and choices at the client.
+            p.run(300)?
+            let (more, other) = (some_slips(mut dice, who, 3), care_of(mut dice))
+            let then: u64 = 0
+            if at_server {
+                let joined = all.clone()
+                for m in more { joined.push(Slip { age: m.age * 10, ..m }) }
+                if !more.is_empty() {
+                    let taken = (try p.ctx.add_revoked(slips_pem(joined.slice(all.len(), joined.len())).view_of())).is_ok()
+                    then = right_answer(who, below, if taken { joined.clone() } else { all.clone() }, care)
+                }
+            } else {
+                then = right_answer(who, below, more, other)
+                if then == 1 { continue }
+                c = client_with(more, other)
+                c.ca_pem = .Some(root.clone())
+            }
+            p.again(c)?
+            let last = p.came_out(looked_up)
+            if last != then { dbg("round ${round}, with a ticket: $last, not $then. $care $all, $other $more") }
+            assert last == then
+            seen[2] += 1
+        }
+        assert seen[0] > 30 && seen[1] > 30 && seen[2] > 30
+    }
+}
+
+/// A list by the root that names `whom`, `age` days old, with an extension that is critical: its number and what is in it. With `inside`
+/// it belongs to the one entry, not to the list.
+priv fn odd_list(whom: u8, age: i64, id: u8, value: std.bytes.Bytes, inside: bool) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let (from, until) = (moment(now - age * DAY * 1_000_000_000), moment(now + DAY * 1_000_000_000))
+    let ext = der(48, [der(48, [der(6, [[85, 29, id]]).view_of(), der(1, [[255]]).view_of(), der(4, [value.view_of()]).view_of()]).view_of()])
+    let (none, whole) = (std.bytes.Bytes.new(), der(160, [ext.view_of()]))
+    let entry = der(48, [der(2, [[whom]]).view_of(), from.view_of(), if inside { ext.view_of() } else { none.view_of() }])
+    let body = der(48, [der(2, [[1]]).view_of(), der(48, [der(6, [[43, 101, 112]]).view_of()]).view_of(), name_of(ROOT_A).view_of(), from.view_of(), until.view_of(), der(48, [entry.view_of()]).view_of(), if inside { none.view_of() } else { whole.view_of() }])
+    pem("X509 CRL", signed_by(ROOT_A, body.view_of()).view_of())
+}
+
+test "a list of a kind that is never looked at is refused, and does not count for nobody without a word" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let me = shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of())
+        let (yes, one) = (der(129, [[255]]), der(2, [[1]]))
+        // Only for some reasons; made by one for others; for users only and for authorities only at once; only what changed since
+        // another; with something that nobody knows, for the list and for its entry.
+        let kinds: Vec<(u8, std.bytes.Bytes, bool)> = [
+            (28, der(48, [der(131, [[6, 64]]).view_of()]), false)
+            (28, der(48, [der(132, [[255]]).view_of()]), false)
+            (28, der(48, [yes.view_of(), der(130, [[255]]).view_of()]), false)
+            (27, one.clone(), false)
+            (99, one.clone(), false)
+            (99, one.clone(), true)
+        ]
+        let got_in: Vec<str> = []
+        for i in 0..kinds.len() {
+            let (id, value, inside) = kinds[i].clone()
+            let odd = odd_list(ME, 1, id, value, inside)
+            // With an older list of nobody, and alone where no list is needed.
+            let a = asks_in(ServerConfig { client_revoked_pem: .Some(both(list_of(ROOT_A, NOBODY, 3, DAY), odd)), ..server_that_asks(false) }, me, .None)?
+            let b = asks_in(ServerConfig { client_revoked_pem: .Some(odd.clone()), without_list_accepted: true, ..server_that_asks(false) }, me, .None)?
+            if a is .In { got_in.push("$i with an older one") }
+            if b is .In { got_in.push("$i alone, none needed") }
+        }
+        // For users only is what it is.
+        assert asks_in(ServerConfig { client_revoked_pem: .Some(odd_list(ME, 1, 28, der(48, [yes.view_of()]), false)), ..server_that_asks(false) }, me, .None)? == .Refused { code: 0x12c }
+        assert dbg(got_in).is_empty()
     }
 }
