@@ -1,5 +1,11 @@
 # Changes
 
+## Not released yet
+
+### New
+
+- **`RawKeyCtx`** is for clients with a raw key that call many peers. Make one for all calls; its `to` gives a `ClientTlsCtx` for one peer and the protocols of that call. Until now each call made OpenSSL's context anew. On loopback, 64 connections each in turns, a connection was up at the client after 1.04 ms in the median and not 1.19, and at the server after 1.32 and not 1.43. `ClientTlsCtx.with_raw_key` stays as it is, and costs what it did.
+
 ## 0.3.5, 29 December 2026
 
 Take it if you use `.Bbr` with a peer whose ACKs wait, such as noq. No program has to change for it.

@@ -83,7 +83,7 @@ The two that do not apply: one splits an array of C addresses into runs for `wri
 
 | Group | Functions |
 |---|---|
-| Contexts | `ClientTlsCtx.with_raw_key`, `.close`; `ServerTlsCtx.with_raw_key`, `.close` |
+| Contexts | `ClientTlsCtx.with_raw_key`, `.close`; `RawKeyCtx.new`, `.to`, `.close` (new: our key once, for clients that call many peers; each `to` names the peer, and only that one is taken); `ServerTlsCtx.with_raw_key`, `.close` |
 | Making one | `Connection.client_with_tls`, `.server_with_tls` (takes the client's first packet in by itself), `.server_marked` (the same with its ECN mark), `.server_after_retry`, `.destroy`; `write_retry`, `write_version_negotiation` |
 | Packets | `Connection.read_packet`, `.read_marked`, `.write_packet`, `.write_burst` |
 | Time | `Connection.next_expiry_ns`, `.handle_expiry` |

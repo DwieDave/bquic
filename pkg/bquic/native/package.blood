@@ -15,6 +15,7 @@ Package {
             "bquic_tls_ask",
             "bquic_tls_revoked",
             "bquic_tls_peer_certs",
+            "bquic_tls_ctx_share",
             "bquic_tls_ctx_free",
             "bquic_tls_new",
             "bquic_tls_early_taken",

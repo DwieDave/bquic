@@ -11,13 +11,13 @@ pub linear struct TlsPipe {
 /// Starts a connection to `server_name`, a host's name or an address without brackets.
 pub fn TlsPipe.client(tls: ClientTlsCtx, server_name: str) -> TlsPipe needs { bquic.native.Native } fails { Error } {
     let (name, is_ip) = wire_name(tls, server_name)?
-    let .Some(ptr) = bquic.native.Native.pipe_new(tls.ptr, 0, name.view_of(), is_ip) else { fail .TlsError { detail: "no TLS session" } }
+    let .Some(ptr) = bquic.native.Native.pipe_new(tls.ptr, 0, name.view_of(), is_ip, tls.peer.view_of(), tls.offer.view_of()) else { fail .TlsError { detail: "no TLS session" } }
     TlsPipe { ptr }
 }
 
 pub fn TlsPipe.server(tls: ServerTlsCtx) -> TlsPipe needs { bquic.native.Native } fails { Error } {
     if tls.takes_any { fail .InvalidConfig { detail: "client_cert_unchecked, but nobody is asked about a client here" } }
-    let .Some(ptr) = bquic.native.Native.pipe_new(tls.ptr, 1, b"", 0) else { fail .TlsError { detail: "no TLS session" } }
+    let .Some(ptr) = bquic.native.Native.pipe_new(tls.ptr, 1, b"", 0, b"", b"") else { fail .TlsError { detail: "no TLS session" } }
     TlsPipe { ptr }
 }
 

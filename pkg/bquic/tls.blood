@@ -49,7 +49,7 @@ linear struct Tls {
 fn Tls.client(ctx: ClientTlsCtx, server_name: str, params: [u8], ticket: [u8]) -> Tls needs { bquic.native.Native } fails { Error } {
     let (name, is_ip) = wire_name(ctx, server_name)?
     let bind = digest_of([ctx.mark, name.view_of()])
-    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 0, name.view_of(), is_ip, params, bind, 0, ticket) else { fail .TlsError { detail: "no TLS session" } }
+    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 0, name.view_of(), is_ip, params, bind, 0, ticket, ctx.peer.view_of(), ctx.offer.view_of()) else { fail .TlsError { detail: "no TLS session" } }
     Tls { ptr, news: std.bytes.Bytes.new(), at: 0 }
 }
 
@@ -57,7 +57,7 @@ fn Tls.client(ctx: ClientTlsCtx, server_name: str, params: [u8], ticket: [u8]) -
 /// 7.4.1). Each ticket counts once, and only for the `ctx` that gave it.
 fn Tls.server(ctx: ServerTlsCtx, params: [u8], limits: [u8]) -> Tls needs { bquic.native.Native } fails { Error } {
     let early: u32 = if limits.is_empty() { 0 } else { 1 }
-    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 1, b"", 0, params, digest_of([limits, ctx.lists]), early, b"") else { fail .TlsError { detail: "no TLS session" } }
+    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 1, b"", 0, params, digest_of([limits, ctx.lists]), early, b"", b"", b"") else { fail .TlsError { detail: "no TLS session" } }
     Tls { ptr, news: std.bytes.Bytes.new(), at: 0 }
 }
 
@@ -245,6 +245,19 @@ pub linear struct ClientTlsCtx {
     priv mark: [u8; 32],
     /// What we offer: OpenSSL does not check that the server chose one of these.
     priv alpn: Vec<str>,
+    /// With a raw key: whose the server's has to be, and `alpn` in TLS's form. Others may use the same `ptr` for other peers, so each
+    /// session is told. Empty with certificates, where `ptr` knows both.
+    priv peer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv offer: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Our raw key, for clients that call many peers: making this takes the most of a `ClientTlsCtx`, and once is enough.
+///
+/// Linear: release it with `close`. What was made with it may live on.
+pub linear struct RawKeyCtx {
+    priv ptr: std.ffi.MutPtr<u8>,
+    /// Stands for our key.
+    priv mark: [u8; 32],
 }
 
 /// Linear: release it with `close`. Connections made with it may live on.
@@ -284,11 +297,10 @@ priv fn alpn_wire(names: Vec<str>) -> std.bytes.Bytes fails { Error } {
     out
 }
 
-priv fn raw_ctx(config: RawKeyConfig, peer: [u8], is_server: u32) -> std.ffi.MutPtr<u8> needs { bquic.native.Native } fails { Error } {
-    let alpn = alpn_wire(config.alpn)?
-    let groups = std.bytes.of_str(config.groups)
-    if groups.contains(0) { fail .InvalidConfig { detail: "a zero byte in the groups" } }
-    let .Some(ptr) = bquic.native.Native.tls_ctx_raw(is_server, config.seed, peer, alpn.view_of(), groups.view_of()) else {
+priv fn raw_ctx(is_server: u32, seed: [u8; 32], alpn: [u8], groups: str) -> std.ffi.MutPtr<u8> needs { bquic.native.Native } fails { Error } {
+    let names = std.bytes.of_str(groups)
+    if names.contains(0) { fail .InvalidConfig { detail: "a zero byte in the groups" } }
+    let .Some(ptr) = bquic.native.Native.tls_ctx_raw(is_server, seed, alpn, names.view_of()) else {
         fail .TlsError { detail: "OpenSSL refuses this key or these groups" }
     }
     ptr
@@ -296,13 +308,33 @@ priv fn raw_ctx(config: RawKeyConfig, peer: [u8], is_server: u32) -> std.ffi.Mut
 
 /// A client that completes a handshake only with the holder of `peer`.
 pub fn ClientTlsCtx.with_raw_key(config: RawKeyConfig, peer: [u8; 32]) -> ClientTlsCtx needs { bquic.native.Native } fails { Error } {
-    let mark = digest_of([b"key", config.seed, peer, alpn_wire(config.alpn)?.view_of()])
-    ClientTlsCtx { ptr: raw_ctx(config, peer, 0)?, verify: false, mark, alpn: config.alpn.clone() }
+    let own = RawKeyCtx.new(config.seed, config.groups)?
+    defer own.close()
+    own.to(peer, config.alpn)?
+}
+
+/// `groups`: as in `RawKeyConfig`.
+pub fn RawKeyCtx.new(seed: [u8; 32], groups: str) -> RawKeyCtx needs { bquic.native.Native } fails { Error } {
+    RawKeyCtx { ptr: raw_ctx(0, seed, b"", groups)?, mark: digest_of([b"key", seed]) }
+}
+
+/// A client that completes a handshake only with the holder of `peer`, as from `ClientTlsCtx.with_raw_key`.
+pub fn RawKeyCtx.to(k: RawKeyCtx, peer: [u8; 32], alpn: Vec<str>) -> ClientTlsCtx needs { bquic.native.Native } fails { Error } {
+    let (offer, whose) = (alpn_wire(alpn)?, std.bytes.Bytes.new())
+    whose.push_bytes(peer)
+    let mark = digest_of([k.mark, peer, offer.view_of()])
+    if bquic.native.Native.tls_ctx_share(k.ptr) != 0 { fail .TlsError { detail: "too many contexts" } }
+    ClientTlsCtx { ptr: k.ptr, verify: false, mark, alpn: alpn.clone(), peer: move whose, offer: move offer }
+}
+
+pub fn RawKeyCtx.close(move k: RawKeyCtx) needs { bquic.native.Native } {
+    let RawKeyCtx { ptr, .. } = move k
+    bquic.native.Native.tls_ctx_free(ptr)
 }
 
 /// A server that takes any client that proves an Ed25519 key.
 pub fn ServerTlsCtx.with_raw_key(config: RawKeyConfig) -> ServerTlsCtx needs { bquic.native.Native } fails { Error } {
-    ServerTlsCtx { ptr: raw_ctx(config, b"", 1)? }
+    ServerTlsCtx { ptr: raw_ctx(1, config.seed, alpn_wire(config.alpn)?.view_of(), config.groups)? }
 }
 
 priv fn cert_ctx(is_server: u32, verify: u32, certs: [u8], key: [u8], alpn: Vec<str>) -> std.ffi.MutPtr<u8> needs { bquic.native.Native } fails { Error } {

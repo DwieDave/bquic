@@ -156,6 +156,69 @@ test "a server refuses a protocol it does not speak, and groups have to meet" {
     }
 }
 
+/// Two clients with one key, for these two peers. The context they come from is gone by then.
+fn two_from_one(first: u8, second: u8) -> (ClientTlsCtx, ClientTlsCtx) needs { bquic.native.Native } fails { Error } {
+    let own = RawKeyCtx.new([0x19; 32], "")?
+    defer own.close()
+    let a = own.to(std.crypto.ed25519_public([first; 32]), ["raw/1"])?
+    errdefer a.close()
+    let b = own.to(std.crypto.ed25519_public([second; 32]), ["raw/1"])?
+    (move a, move b)
+}
+
+test "clients from one key context each take only their own peer, also side by side" {
+    provide { bquic.native.Native } {
+        for (seeds, fine) in [((0x42u8, 0x43u8), true), ((0x43, 0x42), false)] {
+            let (a, b) = two_from_one(0x42, 0x43)?
+            defer a.close()
+            defer b.close()
+            let (one, two) = (ServerTlsCtx.with_raw_key(config(seeds.0, "raw/1", ""))?, ServerTlsCtx.with_raw_key(config(seeds.1, "raw/1", ""))?)
+            defer one.close()
+            defer two.close()
+            // Both have begun before either goes on.
+            let (c, d) = (Tls.client(a, "", b"", b"")?, Tls.client(b, "", b"", b"")?)
+            defer c.close()
+            defer d.close()
+            let (s, t) = (Tls.server(one, b"", b"")?, Tls.server(two, b"", b"")?)
+            defer s.close()
+            defer t.close()
+            let (at_c, at_d, at_s, at_t) = (Side.new(), Side.new(), Side.new(), Side.new())
+            let (from_c, from_d): (Vec<(Level, std.bytes.Bytes)>, Vec<(Level, std.bytes.Bytes)>) = ([], [])
+            turn(mut c, mut at_c, b"", mut from_c)
+            turn(mut d, mut at_d, b"", mut from_d)
+            let (from_s, from_t) = (feed(mut s, mut at_s, from_c, 100_000), feed(mut t, mut at_t, from_d, 100_000))
+            let _ = feed(mut c, mut at_c, from_s, 100_000)
+            let _ = feed(mut d, mut at_d, from_t, 100_000)
+            for side in [move at_c, move at_d] {
+                assert side.state == if fine { .Done } else { .Failed }
+                assert fine || side.trouble.contains("holds another key")
+            }
+            assert !fine || (c.peer_key() == key_of(0x42) && d.peer_key() == key_of(0x43))
+        }
+    }
+}
+
+test "a client's session that nobody told a peer takes no server" {
+    provide { bquic.native.Native } {
+        let server = ServerTlsCtx.with_raw_key(config(0x42, "raw/1", ""))?
+        defer server.close()
+        let own = RawKeyCtx.new([0x19; 32], "")?
+        defer own.close()
+        // Nothing public makes one.
+        let lost = ClientTlsCtx { ptr: own.ptr, verify: false, mark: own.mark, alpn: [] }
+        assert bquic.native.Native.tls_ctx_share(own.ptr) == 0
+        defer lost.close()
+        let c = Tls.client(lost, "", b"", b"")?
+        defer c.close()
+        let s = Tls.server(server, b"", b"")?
+        defer s.close()
+        let (near, far, up) = (Side.new(), Side.new(), Vec.new<(Level, std.bytes.Bytes)>())
+        turn(mut c, mut near, b"", mut up)
+        let _ = feed(mut c, mut near, feed(mut s, mut far, up, 100_000), 100_000)
+        assert near.state != .Done
+    }
+}
+
 test "noise instead of a handshake fails" {
     provide { bquic.native.Native } {
         let server = ServerTlsCtx.with_raw_key(config(0x42, "raw/1", ""))?
@@ -251,6 +314,32 @@ test "a ticket counts only for the same limits, server, client and protocols" {
         defer visitor.close()
         let (b, _, server_key, _, _) = meet_again(visitor, stranger, 100_000, "", ticket.view_of(), b"limits")?
         assert b.state == .Done && b.early.is_empty() && server_key == key_of(0x43)
+    }
+}
+
+test "no ticket gets from one peer to another through the key context they share" {
+    provide { bquic.native.Native } {
+        let own = RawKeyCtx.new([0x19; 32], "")?
+        defer own.close()
+        let (one, two) = (ServerTlsCtx.with_raw_key(config(0x42, "raw/1", ""))?, ServerTlsCtx.with_raw_key(config(0x43, "raw/1", ""))?)
+        defer one.close()
+        defer two.close()
+        let a = own.to(std.crypto.ed25519_public([0x42; 32]), ["raw/1"])?
+        defer a.close()
+        let (first, _, _, _, _) = meet_again(a, one, 100_000, "", b"", b"limits")?
+        let ticket = first.tickets[0].clone()
+
+        // Not to another peer, though it is handed over, and to the same one only when it is.
+        let b = own.to(std.crypto.ed25519_public([0x43; 32]), ["raw/1"])?
+        defer b.close()
+        let (other, _, server_key, _, _) = meet_again(b, two, 100_000, "", ticket.view_of(), b"limits")?
+        assert other.state == .Done && other.early.is_empty() && other.remembered.is_empty() && !other.taken && server_key == key_of(0x43)
+        let again = own.to(std.crypto.ed25519_public([0x42; 32]), ["raw/1"])?
+        defer again.close()
+        for (given, some) in [(std.bytes.Bytes.new(), false), (ticket.clone(), true)] {
+            let (near, _, _, _, _) = meet_again(again, one, 100_000, "", given.view_of(), b"limits")?
+            assert near.state == .Done && near.taken == some && near.remembered.is_empty() != some
+        }
     }
 }
 

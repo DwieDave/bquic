@@ -34,8 +34,7 @@ enum { MESSAGE = 1, READ_SECRET = 2, WRITE_SECRET = 3, PARAMS = 4, ALERT = 5, TR
 
 /* What a context needs beside OpenSSL's own. It goes when OpenSSL frees the context, which every session keeps alive. */
 struct extra {
-    uint8_t peer[32]; /* the raw key a client takes, or the SHA-256 of the only root it trusts */
-    int has_peer;
+    uint8_t root[32]; /* the SHA-256 of the only root a client trusts, see `bquic_tls_pin` */
     int verify; /* a client that wants a certificate for the server's name */
     int passes; /* whoever no list of revoked certificates covers */
     size_t alpn_len;
@@ -60,7 +59,7 @@ struct tls {
     int done;
 };
 
-static int extra_index = -1;
+static int extra_index = -1, peer_index = -1;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 static void extra_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int idx, long argl, void *argp) {
@@ -68,7 +67,10 @@ static void extra_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int idx, lon
     free(ptr);
 }
 
-static void make_index(void) { extra_index = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, extra_free); }
+static void make_index(void) {
+    extra_index = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, extra_free);
+    peer_index = SSL_get_ex_new_index(0, NULL, NULL, NULL, extra_free);
+}
 
 static int choose_alpn(SSL *ssl, const uint8_t **out, uint8_t *out_len, const uint8_t *in, unsigned in_len, void *arg) {
     const struct extra *x = arg;
@@ -80,19 +82,38 @@ static int choose_alpn(SSL *ssl, const uint8_t **out, uint8_t *out_len, const ui
     return SSL_TLSEXT_ERR_OK;
 }
 
-/* OpenSSL has checked that the peer holds the key. Here: is it one we want? */
+/* OpenSSL has checked that the peer holds the key. Here: is it the one that `aim` named? A server takes any, a client without one none. */
 static int check_raw_key(X509_STORE_CTX *store, void *arg) {
-    const struct extra *x = arg;
+    (void)arg;
+    const SSL *ssl = X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx());
+    const uint8_t *want = ssl ? SSL_get_ex_data(ssl, peer_index) : NULL;
     EVP_PKEY *peer = X509_STORE_CTX_get0_rpk(store);
     uint8_t key[32];
     size_t len = sizeof key;
     int fine = peer && EVP_PKEY_get_id(peer) == EVP_PKEY_ED25519 && EVP_PKEY_get_raw_public_key(peer, key, &len) == 1 &&
-        len == sizeof key && (!x->has_peer || CRYPTO_memcmp(key, x->peer, sizeof key) == 0);
+        len == sizeof key && (want ? CRYPTO_memcmp(key, want, sizeof key) == 0 : ssl && SSL_is_server(ssl));
     X509_STORE_CTX_set_error(store, fine ? X509_V_OK : X509_V_ERR_RPK_UNTRUSTED);
     return fine;
 }
 
+/* For a client with a raw key: the only key it takes, 32 bytes, and the protocols it offers. Both are empty for all others. */
+static int aim(SSL *ssl, const uint8_t *peer, size_t peer_len, const uint8_t *alpn, size_t alpn_len) {
+    if (!peer_len && !alpn_len) return 1;
+    if (peer_len != 32 || !alpn_len || alpn_len > 65535) return 0;
+    uint8_t *own = malloc(32);
+    if (!own) return 0;
+    memcpy(own, peer, 32);
+    if (SSL_set_ex_data(ssl, peer_index, own) != 1) {
+        free(own);
+        return 0;
+    }
+    return SSL_set_alpn_protos(ssl, alpn, (unsigned)alpn_len) == 0;
+}
+
 void bquic_tls_ctx_free(void *ctx) { SSL_CTX_free(ctx); }
+
+/* One more owner, who frees it too. 0 when it worked. */
+int32_t bquic_tls_ctx_share(void *ctx) { return SSL_CTX_up_ref(ctx) == 1 ? 0 : -1; }
 
 static int on_ticket(SSL *s, SSL_SESSION *session);
 
@@ -100,7 +121,7 @@ static int on_ticket(SSL *s, SSL_SESSION *session);
  * `bquic_tls_new` says so, and remembers here to whom it gave some: each counts once. A client's go to the caller. */
 static SSL_CTX *new_ctx(uint32_t is_server, const uint8_t *alpn, size_t alpn_len, struct extra **out) {
     ERR_clear_error();
-    if (pthread_once(&once, make_index) != 0 || extra_index < 0 || alpn_len == 0 || alpn_len > 65535) return NULL;
+    if (pthread_once(&once, make_index) != 0 || extra_index < 0 || peer_index < 0 || (is_server && !alpn_len) || alpn_len > 65535) return NULL;
     struct extra *x = calloc(1, sizeof *x + alpn_len);
     SSL_CTX *ctx = SSL_CTX_new(is_server ? TLS_server_method() : TLS_client_method());
     if (!x || !ctx || SSL_CTX_set_ex_data(ctx, extra_index, x) != 1) {
@@ -108,11 +129,11 @@ static SSL_CTX *new_ctx(uint32_t is_server, const uint8_t *alpn, size_t alpn_len
         SSL_CTX_free(ctx);
         return NULL;
     }
-    memcpy(x->alpn, alpn, x->alpn_len = alpn_len);
+    if (alpn_len) memcpy(x->alpn, alpn, x->alpn_len = alpn_len);
     if (SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1 || SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1 ||
         /* The quickest first. */
         SSL_CTX_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256") != 1 ||
-        (!is_server && SSL_CTX_set_alpn_protos(ctx, alpn, (unsigned)alpn_len) != 0)) {
+        (!is_server && alpn_len && SSL_CTX_set_alpn_protos(ctx, alpn, (unsigned)alpn_len) != 0)) {
         SSL_CTX_free(ctx);
         return NULL;
     }
@@ -124,18 +145,16 @@ static SSL_CTX *new_ctx(uint32_t is_server, const uint8_t *alpn, size_t alpn_len
     return ctx;
 }
 
-/* Raw Ed25519 keys on both sides (RFC 7250), always both proven. `peer`: the one key a client takes, 32 bytes; empty
- * for a server, which takes any and tells which. */
-void *bquic_tls_ctx_raw(uint32_t is_server, const uint8_t *seed, size_t seed_len, const uint8_t *peer, size_t peer_len,
-                        const uint8_t *alpn, size_t alpn_len, const uint8_t *groups, size_t groups_len) {
+/* Raw Ed25519 keys on both sides (RFC 7250), always both proven. A server takes any and tells which. A client's context is for all
+ * peers: each session has its own by `aim`, and its protocols too, so `alpn` is empty here. */
+void *bquic_tls_ctx_raw(uint32_t is_server, const uint8_t *seed, size_t seed_len, const uint8_t *alpn, size_t alpn_len,
+                        const uint8_t *groups, size_t groups_len) {
     static const uint8_t rpk[] = {TLSEXT_cert_type_rpk};
     char names[256];
     struct extra *x;
-    if (seed_len != 32 || peer_len != (is_server ? 0 : 32) || groups_len >= sizeof names) return NULL;
+    if (seed_len != 32 || groups_len >= sizeof names) return NULL;
     SSL_CTX *ctx = new_ctx(is_server, alpn, alpn_len, &x);
     if (!ctx) return NULL;
-    if (!is_server) memcpy(x->peer, peer, 32);
-    x->has_peer = !is_server;
     if (groups_len) memcpy(names, groups, groups_len);
     names[groups_len] = 0;
     EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, seed_len);
@@ -148,7 +167,7 @@ void *bquic_tls_ctx_raw(uint32_t is_server, const uint8_t *seed, size_t seed_len
         return NULL;
     }
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
-    SSL_CTX_set_cert_verify_callback(ctx, check_raw_key, x);
+    SSL_CTX_set_cert_verify_callback(ctx, check_raw_key, NULL);
     return ctx;
 }
 
@@ -551,7 +570,7 @@ static int check_pinned(X509_STORE_CTX *store, void *arg) {
     uint8_t hash[EVP_MAX_MD_SIZE];
     unsigned len = 0;
     X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_UNTRUSTED);
-    if (ca && roots && X509_digest(ca, EVP_sha256(), hash, &len) == 1 && len == 32 && CRYPTO_memcmp(hash, x->peer, 32) == 0 &&
+    if (ca && roots && X509_digest(ca, EVP_sha256(), hash, &len) == 1 && len == 32 && CRYPTO_memcmp(hash, x->root, 32) == 0 &&
         sk_X509_push(roots, ca) > 0) {
         X509_STORE_CTX_set_error(store, X509_V_OK);
         X509_STORE_CTX_set0_trusted_stack(store, roots);
@@ -569,8 +588,7 @@ static int check_pinned(X509_STORE_CTX *store, void *arg) {
 int32_t bquic_tls_pin(void *ctx, const uint8_t *sha256, size_t len) {
     struct extra *x = SSL_CTX_get_ex_data(ctx, extra_index);
     if (!x || !x->verify || len != 32) return -1;
-    memcpy(x->peer, sha256, 32);
-    x->has_peer = 1;
+    memcpy(x->root, sha256, 32);
     SSL_CTX_set_cert_verify_callback(ctx, check_pinned, x);
     return 0;
 }
@@ -742,7 +760,8 @@ void bquic_tls_free(void *tls) {
 /* `params`: our transport parameters, encoded. `name`: the server's, for a client; see `set_name`. `bind`: 32 bytes for all
  * that has to be the same for a ticket to count. `early`: a server gives tickets and takes 0-RTT. `ticket`: a client's. */
 void *bquic_tls_new(void *ctx, uint32_t is_server, const uint8_t *name, size_t name_len, uint32_t is_ip, const uint8_t *params, size_t params_len,
-                    const uint8_t *bind, size_t bind_len, uint32_t early, const uint8_t *ticket, size_t ticket_len) {
+                    const uint8_t *bind, size_t bind_len, uint32_t early, const uint8_t *ticket, size_t ticket_len,
+                    const uint8_t *peer, size_t peer_len, const uint8_t *alpn, size_t alpn_len) {
     static const OSSL_DISPATCH calls[] = {
         {OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_SEND, (void (*)(void))on_send},
         {OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RECV_RCD, (void (*)(void))on_receive},
@@ -763,7 +782,7 @@ void *bquic_tls_new(void *ctx, uint32_t is_server, const uint8_t *name, size_t n
     if (SSL_set_quic_tls_cbs(t->ssl, calls, t) != 1 ||
         SSL_set_quic_tls_transport_params(t->ssl, t->params, params_len) != 1)
         goto fail;
-    if (!is_server && !set_name(t->ssl, name, name_len, is_ip)) goto fail;
+    if (!is_server && (!set_name(t->ssl, name, name_len, is_ip) || !aim(t->ssl, peer, peer_len, alpn, alpn_len))) goto fail;
     if (is_server) SSL_set_accept_state(t->ssl); else SSL_set_connect_state(t->ssl);
     SSL_set_app_data(t->ssl, t);
     if (bind_len != 32 || SSL_set_session_id_context(t->ssl, bind, 32) != 1) goto fail;
@@ -988,7 +1007,8 @@ void bquic_pipe_free(void *pipe) {
 }
 
 /* `name`: the server's, for a client; see `set_name`. The client's first words wait for `seal` then. */
-void *bquic_pipe_new(void *ctx, uint32_t is_server, const uint8_t *name, size_t name_len, uint32_t is_ip) {
+void *bquic_pipe_new(void *ctx, uint32_t is_server, const uint8_t *name, size_t name_len, uint32_t is_ip,
+                     const uint8_t *peer, size_t peer_len, const uint8_t *alpn, size_t alpn_len) {
     ERR_clear_error();
     struct pipe *p = calloc(1, sizeof *p);
     if (!p) return NULL;
@@ -1008,7 +1028,7 @@ void *bquic_pipe_new(void *ctx, uint32_t is_server, const uint8_t *name, size_t 
         SSL_set_accept_state(p->ssl);
         return p;
     }
-    if (!set_name(p->ssl, name, name_len, is_ip)) goto fail;
+    if (!set_name(p->ssl, name, name_len, is_ip) || !aim(p->ssl, peer, peer_len, alpn, alpn_len)) goto fail;
     SSL_set_connect_state(p->ssl);
     int rc = SSL_do_handshake(p->ssl);
     if (rc == 1 || SSL_get_error(p->ssl, rc) == SSL_ERROR_WANT_READ) return p;
