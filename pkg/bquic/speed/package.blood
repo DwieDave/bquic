@@ -1,7 +1,7 @@
 /// What `iroh_speed` of biroh does with `keys` and `take`, on bquic alone.
 Package {
     name: "bquic.speed"
-    version: "0.3.4"
+    version: "0.3.5"
     entry: "bquic.speed.main"
     deps: [
         Dep { name: "bquic", caps: [], allow_ffi: true }
