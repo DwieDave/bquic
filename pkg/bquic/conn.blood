@@ -475,6 +475,7 @@ fn serve(
 ) -> Connection needs { bquic.native.Native } fails { Error } {
     check_config(transport)?
     if transport.empty_cid { fail .InvalidConfig { detail: "a server needs connection ids" } }
+    if tls.takes_any && !transport.check_peer { fail .InvalidConfig { detail: "client_cert_unchecked, but no check_peer" } }
     let (me, second) = (new_mine(transport.reset_key, 0), new_mine(transport.reset_key, 1))
     let prefers = transport.preferred_v4 is .Some(_) || transport.preferred_v6 is .Some(_)
     let params = std.bytes.Bytes.new()
@@ -1006,9 +1007,9 @@ pub fn Connection.peer_raw_key(c: Connection) -> Option<[u8; 32]> needs { bquic.
 /// `InsecureSkipVerify`, and for a client that showed none with `client_cert_optional`. After a ticket there may be only the peer's own.
 pub fn Connection.peer_certs(c: Connection) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } { if c.knows_peer() { c.tls.peer_certs(0) } else { [] } }
 
-/// Client: the certificates as the server sent them, checked or not. For `check_peer` with `InsecureSkipVerify`, where the application
-/// alone decides: the server has the key of the first, and nothing else about them is proven, neither its name nor who signed.
-/// After a ticket there may be only the first. Empty at a server.
+/// The certificates as the peer sent them, checked or not. For `check_peer` with `InsecureSkipVerify` or `client_cert_unchecked`, where
+/// the application alone decides: the peer has the key of the first, and nothing else about them is proven, neither its name nor who
+/// signed. After a ticket there may be only the first.
 pub fn Connection.shown_certs(c: Connection) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } { if c.knows_peer() { c.tls.peer_certs(1) } else { [] } }
 
 pub fn Connection.remote_addr(c: Connection) -> Option<std.sys.SocketAddr> { .Some(c.ways[c.chief()].remote) }

@@ -75,6 +75,7 @@ pub linear struct Server {
 /// Port 0 in `local` takes a free one.
 pub fn Server.bind(local: std.sys.SocketAddr, config: bquic.ServerConfig) -> Server needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     if config.max_connections == 0 { fail .InvalidConfig { detail: "max_connections has to be 1 at least" } }
+    if config.client_cert_unchecked && !config.transport.check_peer { fail .InvalidConfig { detail: "client_cert_unchecked, but no check_peer" } }
     let tls = bquic.ServerTlsCtx.new(config)?
     errdefer tls.close()
     let (secret, seal): ([u8; 16], [u8; 32]) = ([0; 16], [0; 32])
@@ -357,6 +358,8 @@ pub fn Server.recv_datagram(mut s: Server, conn_id: u64, mut out: std.bytes.Byte
 pub fn Server.negotiated_alpn(s: Server, conn_id: u64) -> Option<str> needs { bquic.native.Native } fails { bquic.Error } { s.peers[s.find(conn_id)?].conn.negotiated_alpn() }
 /// See `bquic.Connection.peer_certs`.
 pub fn Server.peer_certs(s: Server, conn_id: u64) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } fails { bquic.Error } { s.peers[s.find(conn_id)?].conn.peer_certs() }
+/// See `bquic.Connection.shown_certs`.
+pub fn Server.shown_certs(s: Server, conn_id: u64) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } fails { bquic.Error } { s.peers[s.find(conn_id)?].conn.shown_certs() }
 pub fn Server.conn_stats(s: Server, conn_id: u64) -> bquic.ConnStats fails { bquic.Error } { s.peers[s.find(conn_id)?].conn.stats() }
 
 /// See `bquic.Connection.accept_peer`.

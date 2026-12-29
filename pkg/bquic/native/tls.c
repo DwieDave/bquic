@@ -37,6 +37,7 @@ struct extra {
     uint8_t peer[32]; /* the raw key a client takes, or the SHA-256 of the only root it trusts */
     int has_peer;
     int verify; /* a client that wants a certificate for the server's name */
+    int passes; /* whoever no list of revoked certificates covers */
     size_t alpn_len;
     uint8_t alpn[];
 };
@@ -376,13 +377,23 @@ static int is_signed(X509_STORE *store, X509_CRL *list) {
     return ok;
 }
 
+static int pass_unlisted(int ok, X509_STORE_CTX *store) {
+    if (ok || X509_STORE_CTX_get_error(store) != X509_V_ERR_UNABLE_TO_GET_CRL) return ok;
+    X509_STORE_CTX_set_error(store, X509_V_OK);
+    return 1;
+}
+
+/* What of the check of lists an application gave up. */
+enum { UNCHECKED = 1, PASS_UNLISTED = 2, OWN_ONLY = 4 };
+
 /* Certificates that were taken back: lists (CRLs) in PEM. From then on everybody on the way from a certificate to the root has
  * to be on a list of whoever signed for it, as one that is still good: without such a list, or with one that has run out, the
  * peer is refused. At any time, for the handshakes after it. 0 when it worked. If not, nothing has changed: -2 for a list that was
- * not signed by the one of `ctx`'s roots that it names, -3 for one that names none of them, unless `unchecked`, -4 when there are not
- * `count` lists (0: however many), -5 for one that OpenSSL would not go by, see `is_plain`, -1 for all else, such as a file with
- * anything but whole lists in it. */
-int32_t bquic_tls_revoked(void *ctx, const uint8_t *lists, size_t len, uint64_t count, uint32_t unchecked) {
+ * not signed by the one of `ctx`'s roots that it names, -3 for one that names none of them, unless `loose` has UNCHECKED, -4 when there
+ * are not `count` lists (0: however many), -5 for one that OpenSSL would not go by, see `is_plain`, -1 for all else, such as a file
+ * with anything but whole lists in it. With PASS_UNLISTED whoever there is no list for is taken, with OWN_ONLY only the peer's own
+ * certificate is looked up. */
+int32_t bquic_tls_revoked(void *ctx, const uint8_t *lists, size_t len, uint64_t count, uint32_t loose) {
     ERR_clear_error();
     X509_STORE *store = SSL_CTX_get_cert_store(ctx);
     BIO *pem = pem_of(lists, len);
@@ -394,29 +405,46 @@ int32_t bquic_tls_revoked(void *ctx, const uint8_t *lists, size_t len, uint64_t 
             rc = -1;
         } else {
             int by = is_signed(store, list);
-            if (!is_plain(list)) rc = -5; else if (by == 0) rc = -2; else if (by < 0 && !unchecked) rc = -3;
+            if (!is_plain(list)) rc = -5; else if (by == 0) rc = -2; else if (by < 0 && !(loose & UNCHECKED)) rc = -3;
         }
     }
     if (!rc && sk_X509_CRL_num(all) != blocks_of(lists, len)) rc = -1;
     if (!rc && count && (uint64_t)sk_X509_CRL_num(all) != count) rc = -4;
     for (int i = 0; !rc && i < sk_X509_CRL_num(all); i++)
         if (X509_STORE_add_crl(store, sk_X509_CRL_value(all, i)) != 1) rc = -1; /* only without memory */
-    if (!rc && X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL) != 1) rc = -1;
+    if (!rc && X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | (loose & OWN_ONLY ? 0 : X509_V_FLAG_CRL_CHECK_ALL)) != 1) rc = -1;
+    struct extra *x = SSL_CTX_get_ex_data(ctx, extra_index);
+    if (!rc && x && loose & PASS_UNLISTED) {
+        x->passes = 1;
+        X509_STORE_set_verify_cb(store, pass_unlisted);
+    }
     sk_X509_CRL_pop_free(all, X509_CRL_free);
     BIO_free(pem);
     ERR_clear_error();
     return rc;
 }
 
-/* Has a server ask clients for a certificate that leads to one of `roots`, PEM. `optional`: whoever has none may come too.
- * Before its first connection. 0 when it worked. */
-int32_t bquic_tls_ask(void *ctx, const uint8_t *roots, size_t len, uint32_t optional) {
-    ERR_clear_error();
-    BIO *a = pem_of(roots, len);
-    int ok = a && use_roots(ctx, a);
-    BIO_free(a);
-    ERR_clear_error();
-    if (!ok) return -1;
+/* The client has the key of its certificate, which OpenSSL checks elsewhere. The rest is for the application, and nobody is to
+ * take the certificate for a proven one. */
+static int take_any(X509_STORE_CTX *store, void *arg) {
+    (void)arg;
+    X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_UNTRUSTED);
+    return 1;
+}
+
+/* Has a server ask clients for a certificate that leads to one of `roots`, PEM, or with `any` for one that nobody checks.
+ * `optional`: whoever has none may come too. Before its first connection. 0 when it worked. */
+int32_t bquic_tls_ask(void *ctx, const uint8_t *roots, size_t len, uint32_t optional, uint32_t any) {
+    if (any) {
+        SSL_CTX_set_cert_verify_callback(ctx, take_any, NULL);
+    } else {
+        ERR_clear_error();
+        BIO *a = pem_of(roots, len);
+        int ok = a && use_roots(ctx, a);
+        BIO_free(a);
+        ERR_clear_error();
+        if (!ok) return -1;
+    }
     SSL_CTX_set_mode(ctx, SSL_MODE_NO_AUTO_CHAIN);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | (optional ? 0 : SSL_VERIFY_FAIL_IF_NO_PEER_CERT), NULL);
     return SSL_CTX_set_session_ticket_cb(ctx, shorten_ticket, NULL, NULL) == 1 ? 0 : -1;
@@ -437,6 +465,8 @@ static int spare_the_pinned(int ok, X509_STORE_CTX *store) {
     return 0;
 }
 
+static int spare_both(int ok, X509_STORE_CTX *store) { return spare_the_pinned(pass_unlisted(ok, store), store); }
+
 /* The last certificate that the server sent has to be the one we know, and is then the only root. The chain to it, the
  * dates and the name are checked as ever. */
 static int check_pinned(X509_STORE_CTX *store, void *arg) {
@@ -453,7 +483,7 @@ static int check_pinned(X509_STORE_CTX *store, void *arg) {
         X509_STORE_CTX_set0_trusted_stack(store, roots);
         /* It need not have signed itself. */
         X509_STORE_CTX_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN);
-        X509_STORE_CTX_set_verify_cb(store, spare_the_pinned);
+        X509_STORE_CTX_set_verify_cb(store, x->passes ? spare_both : spare_the_pinned);
         ok = X509_verify_cert(store) == 1;
         X509_STORE_CTX_set0_trusted_stack(store, NULL);
     }
@@ -779,16 +809,18 @@ int32_t bquic_tls_peer_key(void *tls, uint8_t *out, size_t cap) {
 
 /* The certificates that prove the peer, once the handshake is complete: its own, then those up to the root that we trust, or
  * after a ticket only its own. DER, each with its length before it, 4 bytes, the lowest first. Gives the length of all and
- * writes them if there is room. 0: there are none, or nobody checked. With `shown`, at a client: those that the server sent, checked or
- * not. It has the key of the first; nothing else is proven. */
+ * writes them if there is room. 0: there are none, or nobody checked. With `shown`: those that the peer sent, checked or not. It
+ * has the key of the first; nothing else is proven. */
 size_t bquic_tls_peer_certs(void *tls, uint32_t shown, uint8_t *out, size_t cap) {
     struct tls *t = tls;
-    int fine = shown ? !SSL_is_server(t->ssl) : SSL_get_verify_mode(t->ssl) != SSL_VERIFY_NONE && SSL_get_verify_result(t->ssl) == X509_V_OK;
+    int fine = shown || SSL_get_verify_mode(t->ssl) != SSL_VERIFY_NONE && SSL_get_verify_result(t->ssl) == X509_V_OK;
     X509 *own = t->done && fine ? SSL_get0_peer_certificate(t->ssl) : NULL;
     STACK_OF(X509) *chain = !own ? NULL : shown ? SSL_get_peer_cert_chain(t->ssl) : SSL_get0_verified_chain(t->ssl);
+    /* OpenSSL leaves the client's own out of what it sent. */
+    int apart = !chain || (shown && SSL_is_server(t->ssl));
     size_t need = 0;
-    for (int i = 0; own && i < (chain ? sk_X509_num(chain) : 1); i++) {
-        X509 *cert = chain ? sk_X509_value(chain, i) : own;
+    for (int i = -apart; own && i < (chain ? sk_X509_num(chain) : 0); i++) {
+        X509 *cert = i < 0 ? own : sk_X509_value(chain, i);
         int len = i2d_X509(cert, NULL);
         if (len <= 0) return 0;
         if (cap >= need + 4 + (size_t)len) {

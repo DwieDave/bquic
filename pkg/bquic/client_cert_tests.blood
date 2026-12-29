@@ -1050,3 +1050,153 @@ test "a list whose dates OpenSSL cannot read is not taken" {
         assert dbg(wrong).is_empty()
     }
 }
+
+// What noq lets an application choose, and what is off here unless somebody asks for it by a name that says what is lost.
+
+/// What the server makes of `me`: 0 when both are connected, or the code that the client hears.
+priv fn verdict(server: ServerConfig, me: ClientConfig, later: Option<std.bytes.Bytes>) -> u64 needs { bquic.native.Native } fails { Error } {
+    let p = meet_with(server, me)?
+    defer p.part()
+    if later is .Some(lists) { p.ctx.add_revoked(lists.view_of())? }
+    let code = p.end_code(0)
+    if code == 0 { p.shake_hands()? } else { assert !p.ends[1].is_handshake_completed() }
+    code
+}
+
+priv fn below_the_middle() -> ClientConfig needs { std.sys.Clock } {
+    let me = shows(cert(ME, MIDDLE, FOR_CLIENTS, DAY).view_of())
+    me.cert_pem = both(me.cert_pem, middle_pem(DAY))
+    me
+}
+
+test "whom no list covers is refused, unless the server was told to let them pass" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let me = below_the_middle()
+        // Lists, and what comes of them without and with the choice. The middle has none, except in the last.
+        let cases: Vec<(std.bytes.Bytes, u64, u64)> = [
+            (list_pem(ROOT_A, NOBODY, DAY), 0x130, 0)
+            (list_pem(ROOT_A, MIDDLE, DAY), 0x130, 0x12c)
+            (list_pem(ROOT_A, NOBODY, -60), 0x130, 0x12d)
+            (both(list_pem(ROOT_A, NOBODY, DAY), list_pem(MIDDLE, ME, DAY)), 0x12c, 0x12c)
+        ]
+        for (lists, strict, loose) in cases {
+            for later in [false, true] {
+                let server = ServerConfig { unknown_signers_unchecked: true, ..server_that_asks(false) }
+                if !later { server.client_revoked_pem = .Some(lists.clone()) }
+                let then: Option<std.bytes.Bytes> = if later { .Some(lists.clone()) } else { .None }
+                let a = verdict(server, me, then)?
+                let b = verdict(ServerConfig { without_list_accepted: true, ..server.clone() }, me, then)?
+                assert a == strict && b == loose
+            }
+        }
+    }
+}
+
+test "everybody on the way to the root is looked up, unless the server was told to look up only the client" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let me = below_the_middle()
+        let cases: Vec<(std.bytes.Bytes, u64, u64)> = [
+            (list_pem(MIDDLE, NOBODY, DAY), 0x130, 0)
+            (both(list_pem(ROOT_A, MIDDLE, DAY), list_pem(MIDDLE, NOBODY, DAY)), 0x12c, 0)
+            (list_pem(MIDDLE, ME, DAY), 0x12c, 0x12c)
+            (list_pem(ROOT_A, NOBODY, DAY), 0x130, 0x130)
+        ]
+        for (lists, strict, loose) in cases {
+            let server = ServerConfig { unknown_signers_unchecked: true, client_revoked_pem: .Some(lists.clone()), ..server_that_asks(false) }
+            let a = verdict(server, me, .None)?
+            let b = verdict(ServerConfig { issuers_not_looked_up: true, ..server.clone() }, me, .None)?
+            assert a == strict && b == loose
+        }
+    }
+}
+
+test "a client has the same two choices, with a pinned root too, and a ticket from a time of less care does not count" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let root = cert(ROOT_A, ROOT_A, 0, 300 * DAY)
+        let server = server_that_asks(true)
+        server.cert_pem = both(both(pem("CERTIFICATE", cert(SERVER, MIDDLE, FOR_SERVERS, DAY).view_of()), middle_pem(DAY)), pem("CERTIFICATE", root.view_of()))
+        for (by, no_list, only_own) in [(ROOT_A, true, false), (MIDDLE, false, true)] {
+            let strict = ClientConfig { revoked_pem: .Some(list_pem(by, NOBODY, DAY)), unknown_signers_unchecked: true, ..shows_none() }
+            let loose = ClientConfig { without_list_accepted: no_list, issuers_not_looked_up: only_own, ..strict.clone() }
+            for (client, fine) in [(strict.clone(), false), (loose.clone(), true)] {
+                for pinned in [false, true] {
+                    let p = meet_with(server, client)?
+                    defer p.part()
+                    if pinned {
+                        let ctx = ClientTlsCtx.new(client)?
+                        defer ctx.close()
+                        ctx.pin_ca(std.crypto.sha256(root.view_of()))?
+                        let c = Connection.client_with_tls(ctx, "localhost", early_config(), end_at(0), end_at(1), p.now)?
+                        std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+                        p.ends.push_linear(move c)
+                    }
+                    if fine { p.shake_hands()? } else {
+                        // With a pinned root the root's own list may be missing, but not the middle's.
+                        let code = p.end_code(1)
+                        assert code == 0x130 || code == 0 && pinned && by == MIDDLE
+                    }
+                }
+            }
+            let p = meet_with(server, loose)?
+            defer p.part()
+            p.shake_hands()?
+            p.run(300)?
+            p.again(strict)?
+            assert !p.ends[0].can_send_early() && p.end_code(1) == 0x130
+        }
+    }
+}
+
+test "a server takes a certificate that nobody signed for only when it was told so, and then its application decides" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        // By a root that the server does not know, for servers, and run out.
+        let odd = cert(ME, ROOT_B, FOR_SERVERS, -60)
+        let me = shows(odd.view_of())
+        assert verdict(server_that_asks(false), me, .None)? != 0
+        for optional in [false, true] {
+            for (client, taken) in [(me.clone(), true), (me.clone(), false), (shows_none(), true)] {
+                let p = meet_with(ServerConfig { client_ca_pem: .None, client_cert_unchecked: true, client_cert_optional: optional, ..server_that_asks(false) }, client)?
+                defer p.part()
+                p.config = TransportConfig { check_peer: true, ..early_config() }
+                let shown = !client.cert_pem.is_empty()
+                if !shown && !optional {
+                    let got = p.refusal()
+                    assert got == 0x174
+                    continue
+                }
+                p.await_word(1)?
+                let certs = p.ends[1].shown_certs()
+                assert p.ends[1].peer_certs().is_empty() && certs.len() == (if shown { 1u64 } else { 0 })
+                if shown { assert certs[0].view_of() == odd.view_of() }
+                if !taken {
+                    p.ends[1].refuse_peer(p.now)?
+                    let got = p.refusal()
+                    assert got == 0x131
+                    continue
+                }
+                p.ends[1].accept_peer(p.now)?
+                p.shake_hands()?
+                p.run(300)?
+                assert p.ends[1].peer_certs().is_empty()
+                // Whoever comes back is asked about again.
+                p.again(client)?
+                p.await_word(1)?
+                assert p.ends[1].peer_certs().is_empty() && p.ends[1].shown_certs().len() == certs.len()
+            }
+        }
+    }
+}
+
+test "a server that checks no certificate and has nobody to ask is a mistake" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let server = ServerConfig { client_ca_pem: .None, client_cert_unchecked: true, ..server_that_asks(false) }
+        let p = meet_with(server, shows(cert(ME, ROOT_B, FOR_CLIENTS, DAY).view_of()))?
+        defer p.part()
+        let first = std.bytes.Bytes.new()
+        let _ = p.ends[0].write_packet(mut first, p.now)?
+        match try Connection.server_with_tls(p.ctx, first.view_of(), early_config(), end_at(1), end_at(0), p.now) { .Ok(c) => { c.destroy(); assert false }, .Err(e) => assert e is .InvalidConfig { .. } }
+        assert (try p.ctx.add_revoked(list_pem(ROOT_A, NOBODY, DAY).view_of())) is .Err(.InvalidConfig { .. })
+        match try TlsPipe.server(p.ctx) { .Ok(pipe) => { pipe.close(); assert false }, .Err(e) => assert e is .InvalidConfig { .. } }
+        match try ServerTlsCtx.new(ServerConfig { client_ca_pem: .Some(root_pem(ROOT_A)), ..server.clone() }) { .Ok(c) => { c.close(); assert false }, .Err(e) => assert e is .InvalidConfig { .. } }
+    }
+}

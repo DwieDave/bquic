@@ -16,6 +16,7 @@ pub fn TlsPipe.client(tls: ClientTlsCtx, server_name: str) -> TlsPipe needs { bq
 }
 
 pub fn TlsPipe.server(tls: ServerTlsCtx) -> TlsPipe needs { bquic.native.Native } fails { Error } {
+    if tls.takes_any { fail .InvalidConfig { detail: "client_cert_unchecked, but nobody is asked about a client here" } }
     let .Some(ptr) = bquic.native.Native.pipe_new(tls.ptr, 1, b"", 0) else { fail .TlsError { detail: "no TLS session" } }
     TlsPipe { ptr }
 }

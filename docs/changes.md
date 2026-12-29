@@ -1,5 +1,12 @@
 # Changes
 
+## Next
+
+### New
+
+- **Three choices that noq has too**, each off unless you ask for it: `ServerConfig.client_cert_unchecked` takes any certificate from a client and leaves it to your application, which then has to answer `PeerToCheck`. With lists of certificates that were taken back, `without_list_accepted` lets pass whom no list covers, and `issuers_not_looked_up` looks up only the peer's own certificate. [`CONTRACT.md`](../pkg/bquic/CONTRACT.md) says what each gives up.
+- `Connection.shown_certs` answers at a server too, and `live.Client` and `live.Server` have it.
+
 ## 0.3.1, 29 December 2026
 
 ### New

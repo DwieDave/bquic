@@ -181,6 +181,11 @@ pub struct ClientConfig {
     /// Takes lists by somebody who is not among the roots too. Nobody can check those before the handshake, and a damaged list of a
     /// root's can look like one: then it counts for nobody, without a word. Rather put that somebody's certificate among the roots.
     pub unknown_signers_unchecked: bool = false,
+    /// Takes a certificate, too, of whose signer there is no list. That gives up to notice when a list is missing: whoever it names
+    /// gets in, without a word. A list that has run out still refuses.
+    pub without_list_accepted: bool = false,
+    /// Looks up only the server's own certificate. When one above it was taken back, nobody notices.
+    pub issuers_not_looked_up: bool = false,
     /// Whose certificate it has to be. This and the next only for `bquic.live.Client`: a `Connection` gets them itself.
     pub server_name: str = "",
     pub transport: TransportConfig = TransportConfig {},
@@ -221,8 +226,14 @@ pub struct ServerConfig {
     pub client_revoked_pem: Option<std.bytes.Bytes> = .None,
     /// As `ClientConfig.revoked_lists`, for `client_revoked_pem`.
     pub client_revoked_lists: u64 = 0,
-    /// As `ClientConfig.unknown_signers_unchecked`, for `client_revoked_pem` and for `add_revoked` later.
+    /// Takes any certificate from a client, whoever signed it, for whatever, and also when it has run out: the client has its key, and
+    /// nothing else is proven. Your application decides, so it needs `TransportConfig.check_peer`, and finds what the client showed
+    /// in `Connection.shown_certs`; `peer_certs` stays empty. Instead of `client_ca_pem`, and not for a `TlsPipe`.
+    pub client_cert_unchecked: bool = false,
+    /// As in `ClientConfig`, for `client_revoked_pem` and for `add_revoked` later.
     pub unknown_signers_unchecked: bool = false,
+    pub without_list_accepted: bool = false,
+    pub issuers_not_looked_up: bool = false,
 }
 
 /// Linear: release it with `close`. Connections made with it may live on.
@@ -242,7 +253,10 @@ pub linear struct ServerTlsCtx {
     /// Which lists of revoked certificates it has. A ticket from before others does not count: it would spare the client the check.
     priv lists: [u8; 32] = [0; 32],
     priv asks: bool = false,
-    priv unchecked: bool = false,
+    /// See `loose_of`.
+    priv loose: u32 = 0,
+    /// It takes any certificate, so somebody else has to decide.
+    priv takes_any: bool = false,
 }
 
 /// SHA-256 of all parts, each with its length before it.
@@ -306,12 +320,13 @@ pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { bquic.nati
     let roots = if config.ca_pem is .Some(pem) { pem.clone() } else { move none }
     let mark = digest_of([if verify { b"roots" } else { b"anybody" }, roots.view_of(), alpn_wire(config.alpn)?.view_of(), config.cert_pem.view_of(), config.key_pem.view_of()])
     // A ticket from before the lists would spare the server the check.
-    if config.revoked_pem is .Some(lists) { mark = digest_of([b"revoked", mark, lists.view_of()]) }
+    let loose = loose_of(config.unknown_signers_unchecked, config.without_list_accepted, config.issuers_not_looked_up)
+    if config.revoked_pem is .Some(lists) { mark = digest_of([b"revoked", mark, lists.view_of(), [loose.to_u8()]]) }
     let c = ClientTlsCtx { ptr: cert_ctx(0, if verify { 1 } else { 0 }, roots.view_of(), b"", config.alpn)?, verify, mark, alpn: config.alpn.clone() }
     errdefer c.close()
     if config.revoked_pem is .Some(lists) {
         if !verify { fail .InvalidConfig { detail: "revoked_pem, but nobody checks" } }
-        add_lists(c.ptr, lists.view_of(), config.revoked_lists, config.unknown_signers_unchecked)?
+        add_lists(c.ptr, lists.view_of(), config.revoked_lists, loose)?
     } else if config.revoked_lists > 0 { fail .InvalidConfig { detail: "revoked_lists, but no revoked_pem" } }
     if !config.cert_pem.is_empty() || !config.key_pem.is_empty() {
         let why = std.bytes.Bytes.zeroed(WHY)
@@ -322,19 +337,30 @@ pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { bquic.nati
 
 pub fn ServerTlsCtx.new(config: ServerConfig) -> ServerTlsCtx needs { bquic.native.Native } fails { Error } {
     check_config(config.transport)?
-    let c = ServerTlsCtx { ptr: cert_ctx(1, 0, config.cert_pem.view_of(), config.key_pem.view_of(), config.alpn)?, asks: config.client_ca_pem is .Some(_), unchecked: config.unknown_signers_unchecked }
+    if config.client_cert_unchecked && config.client_ca_pem is .Some(_) { fail .InvalidConfig { detail: "client_ca_pem, but client_cert_unchecked" } }
+    let c = ServerTlsCtx {
+        ptr: cert_ctx(1, 0, config.cert_pem.view_of(), config.key_pem.view_of(), config.alpn)?, asks: config.client_ca_pem is .Some(_), takes_any: config.client_cert_unchecked
+        loose: loose_of(config.unknown_signers_unchecked, config.without_list_accepted, config.issuers_not_looked_up)
+    }
     errdefer c.close()
-    if config.client_ca_pem is .Some(roots) && bquic.native.Native.tls_ask(c.ptr, roots.view_of(), if config.client_cert_optional { 1 } else { 0 }) != 0 {
+    let optional: u32 = if config.client_cert_optional { 1 } else { 0 }
+    if config.client_ca_pem is .Some(roots) && bquic.native.Native.tls_ask(c.ptr, roots.view_of(), optional, 0) != 0 {
         fail .InvalidConfig { detail: "no usable certificate in client_ca_pem" }
     }
+    if config.client_cert_unchecked && bquic.native.Native.tls_ask(c.ptr, b"", optional, 1) != 0 { fail .TlsError { detail: "OpenSSL does not ask clients" } }
     if config.client_revoked_pem is .Some(lists) { c.add_revoked(lists.view_of(), config.client_revoked_lists)? } else if config.client_revoked_lists > 0 {
         fail .InvalidConfig { detail: "client_revoked_lists, but no client_revoked_pem" }
     }
     c
 }
 
-priv fn add_lists(ctx: std.ffi.MutPtr<u8>, pem: [u8], count: u64, unchecked: bool) needs { bquic.native.Native } fails { Error } {
-    match bquic.native.Native.tls_revoked(ctx, pem, count, if unchecked { 1 } else { 0 }) {
+/// What the application gave up, as `tls_revoked` takes it.
+priv fn loose_of(unknown_signers: bool, without_list: bool, own_only: bool) -> u32 {
+    (if unknown_signers { 1u32 } else { 0 }) + (if without_list { 2u32 } else { 0 }) + (if own_only { 4u32 } else { 0 })
+}
+
+priv fn add_lists(ctx: std.ffi.MutPtr<u8>, pem: [u8], count: u64, loose: u32) needs { bquic.native.Native } fails { Error } {
+    match bquic.native.Native.tls_revoked(ctx, pem, count, loose) {
         0 => {},
         -2 => fail .InvalidConfig { detail: "a list of revoked certificates that was not signed by whom it names, or that means another certificate of its signer than you gave" },
         -3 => fail .InvalidConfig { detail: "a list of revoked certificates by somebody who is not among the roots, or a damaged one" },
@@ -351,7 +377,7 @@ priv fn add_lists(ctx: std.ffi.MutPtr<u8>, pem: [u8], count: u64, unchecked: boo
 pub fn ServerTlsCtx.add_revoked(mut c: ServerTlsCtx, pem: [u8], lists: u64 = 0) needs { bquic.native.Native } fails { Error } {
     // note: OpenSSL keeps the old lists too, until the context goes.
     if !c.asks { fail .InvalidConfig { detail: "lists of revoked certificates, but no client_ca_pem to ask clients for any" } }
-    add_lists(c.ptr, pem, lists, c.unchecked)?
+    add_lists(c.ptr, pem, lists, c.loose)?
     c.lists = digest_of([c.lists, pem])
 }
 

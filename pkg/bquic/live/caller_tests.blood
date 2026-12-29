@@ -336,6 +336,34 @@ test "a server reads the certificate of its client" {
     }
 }
 
+test "each end's application sees certificates that nobody checked" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let config = test_server_cfg(bquic.TransportConfig {}, ["h3"])
+        config.client_cert_unchecked = true
+        match try Server.bind(std.sys.SocketAddr.localhost(0), config) { .Ok(s) => { s.close(); assert false }, .Err(e) => assert e is .InvalidConfig { .. } }
+        config.transport.check_peer = true
+        let s = Server.bind(std.sys.SocketAddr.localhost(0), config)?
+        defer s.close()
+        let mine = test_client_cfg(bquic.TransportConfig { check_peer: true }, ["h3"])
+        mine.cert_pem = bytes_from_str(CLIENT_CERT)
+        mine.key_pem = bytes_from_str(CLIENT_KEY)
+        mine.verify = .InsecureSkipVerify
+        let c = begin(s.local_addr(), mine)?
+        defer c.destroy()
+        let until = std.sys.Clock.now() + 5_000 * MS
+        while !c.conn.awaits_word() && std.sys.Clock.now() < until {
+            c.drive_once(0)?
+            s.drive_once(1)?
+        }
+        assert c.peer_certs().is_empty() && !c.shown_certs().is_empty()
+        c.accept_peer()?
+        let .PeerToCheck { conn_id } = next_of(mut s, mut c)? else { fail bquic.Error.InvalidState { detail: "something else" } }
+        assert s.peer_certs(conn_id)?.is_empty() && s.shown_certs(conn_id)?.len() == 1
+        s.accept_peer(conn_id)?
+        assert next_of(mut s, mut c)? is .PeerConnected { .. }
+    }
+}
+
 test "each end's application may look at the other's certificates first" {
     provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         for takes in [true, false] {
