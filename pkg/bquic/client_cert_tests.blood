@@ -908,6 +908,7 @@ priv fn odd_lists() -> Vec<(str, std.bytes.Bytes)> needs { std.sys.Clock } {
     let reasons = scope_of([0x83, 2, 6, 0x40])
     let two = scope_of([0x81, 1, 255, 0x82, 1, 255])
     let attributes = scope_of([0x85, 1, 255])
+    let nothing = scope_of([])
     let junk = extension([85, 29, 28], true, b"junk")
     let unknown = extension([42, 3, 4], true, der(5, []).view_of())
     // Signed with the key of root a, but it says that another certificate of that holder has it.
@@ -921,6 +922,7 @@ priv fn odd_lists() -> Vec<(str, std.bytes.Bytes)> needs { std.sys.Clock } {
         ("for some reasons", list_with(reasons.view_of(), b""))
         ("only for two kinds", list_with(two.view_of(), b""))
         ("only for attributes", list_with(attributes.view_of(), b""))
+        ("for what it does not say", list_with(nothing.view_of(), b""))
         ("for nobody knows what", list_with(junk.view_of(), b""))
         ("with something unknown", list_with(unknown.view_of(), b""))
         ("by another certificate", list_with(other.view_of(), b""))
@@ -959,5 +961,73 @@ test "a list with a number, or for certificates of clients and servers only, cou
             let got = named_in(both(list_of(ROOT_A, NOBODY, 3, DAY), list_with(all.view_of(), reason.view_of())))?
             assert got is .Refused
         }
+    }
+}
+
+/// A certificate with its own number, and names for keys: `mine` for its own, `theirs` for its signer's. Empty: none.
+priv fn cert_named(who: u8, by: u8, use_for: u8, serial: u8, days: i64, mine: [u8], theirs: [u8]) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let algorithm = der(48, [der(6, [[43, 101, 112]]).view_of()])
+    let dates = der(48, [moment(now - 30 * DAY * 1_000_000_000).view_of(), moment(now + days * DAY * 1_000_000_000).view_of()])
+    let key = der(48, [algorithm.view_of(), der(3, [[0], std.crypto.ed25519_public([who; 32])]).view_of()])
+    let more = std.bytes.Bytes.new()
+    more.push_bytes(if use_for == 0 { extension([85, 29, 19], true, der(48, [der(1, [[255]]).view_of()]).view_of()) } else { extension([85, 29, 37], false, der(48, [der(6, [[43, 6, 1, 5, 5, 7, 3, use_for]]).view_of()]).view_of()) }.view_of())
+    if mine.len() > 0 { more.push_bytes(extension([85, 29, 14], false, der(4, [mine]).view_of()).view_of()) }
+    if theirs.len() > 0 { more.push_bytes(extension([85, 29, 35], false, der(48, [der(128, [theirs]).view_of()]).view_of()).view_of()) }
+    let body = der(48, [der(160, [der(2, [[2]]).view_of()]).view_of(), der(2, [[serial]]).view_of(), algorithm.view_of(), name_of(by).view_of(), dates.view_of(), name_of(who).view_of(), key.view_of(), der(163, [der(48, [more.view_of()]).view_of()]).view_of()])
+    pem("CERTIFICATE", signed_by(by, body.view_of()).view_of())
+}
+
+/// A list by `by` with a name for the signer's key: by `key`, and by the name and number of its certificate.
+priv fn list_signed(by: u8, whom: u8, key: [u8], cert_by: u8, serial: u8) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let (from, until, signer) = (moment(now - DAY * 1_000_000_000), moment(now + DAY * 1_000_000_000), std.bytes.Bytes.new())
+    if key.len() > 0 { signer.push_bytes(der(128, [key]).view_of()) }
+    if serial > 0 {
+        signer.push_bytes(der(161, [der(164, [name_of(cert_by).view_of()]).view_of()]).view_of())
+        signer.push_bytes(der(130, [[serial]]).view_of())
+    }
+    let ours = extension([85, 29, 20], false, der(2, [[7]]).view_of())
+    if !signer.is_empty() { ours.push_bytes(extension([85, 29, 35], false, der(48, [signer.view_of()]).view_of()).view_of()) }
+    let body = der(48, [der(2, [[1]]).view_of(), der(48, [der(6, [[43, 101, 112]]).view_of()]).view_of(), name_of(by).view_of(), from.view_of(), until.view_of(), der(48, [der(48, [der(2, [[whom]]).view_of(), from.view_of()]).view_of()]).view_of(), der(160, [der(48, [ours.view_of()]).view_of()]).view_of()])
+    pem("X509 CRL", signed_by(by, body.view_of()).view_of())
+}
+
+priv fn some_bytes(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b)
+    out
+}
+
+test "a list that says for whom it is, but names no kind and no place, is not taken" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let wrong: Vec<str> = []
+        for (what, all) in [("nobody", scope_of(b"")), ("not for users only", scope_of([0x81, 1, 0]))] {
+            let got = named_in(both(list_of(ROOT_A, NOBODY, 3, DAY), list_with(all.view_of(), b"")))?
+            if !(got is .Unusable) { wrong.push("$what: $got") }
+        }
+        assert dbg(wrong).is_empty()
+    }
+}
+
+test "whoever a list names is refused, whichever certificate of its signer the list means" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        // The root before and after it was renewed: the same name and key, another number.
+        let (key, other): ([u8; 4], [u8; 4]) = ([1, 1, 1, 1], [9, 9, 9, 9])
+        let (before, after) = (cert_named(ROOT_A, ROOT_A, 0, 1, 100, key, b""), cert_named(ROOT_A, ROOT_A, 0, 2, 300, key, b""))
+        let me = ClientConfig { key_pem: key_pem(ME), cert_pem: cert_named(ME, ROOT_A, FOR_CLIENTS, ME, 1, b"", key), ..shows_none() }
+        let (older, wrong): (std.bytes.Bytes, Vec<str>) = (list_of(ROOT_A, NOBODY, 3, DAY), [])
+        for (which, roots) in [("before", before.clone()), ("after", after.clone()), ("before, after", both(before, after)), ("after, before", both(after, before))] {
+            let server = ServerConfig { client_ca_pem: .Some(roots.clone()), ..server_that_asks(false) }
+            // By the key, by the key of another, by the number, by both, and not at all.
+            for (id, number) in [(some_bytes(key), 0u8), (some_bytes(other), 0), (text(""), 1), (text(""), 2), (some_bytes(key), 1), (some_bytes(key), 2), (text(""), 0)] {
+                let list = list_signed(ROOT_A, ME, id.view_of(), ROOT_A, number)
+                let got = asks_in(ServerConfig { client_revoked_pem: .Some(both(older, list)), ..server.clone() }, me, .None)?
+                if got is .In { wrong.push("roots $which, key ${id.len()}, number $number") }
+                // By the key alone, or without a word of it, every one of them counts.
+                if number == 0 && id.view_of() != other { assert got == .Refused { code: 0x12c } }
+            }
+        }
+        assert dbg(wrong).is_empty()
     }
 }

@@ -328,7 +328,9 @@ static int shorten_ticket(SSL *ssl, void *arg) {
 static int is_plain(X509_CRL *list) {
     int crit = -1, at = -1;
     ISSUING_DIST_POINT *of = X509_CRL_get_ext_d2i(list, NID_issuing_distribution_point, &crit, NULL);
-    int fine = of ? of->indirectCRL <= 0 && !of->onlysomereasons && of->onlyattr <= 0 && (of->onlyuser <= 0 || of->onlyCA <= 0) : crit == -1;
+    int kinds = of ? (of->onlyuser > 0) + (of->onlyCA > 0) : 0;
+    /* It has to say something, too. */
+    int fine = of ? of->indirectCRL <= 0 && !of->onlysomereasons && of->onlyattr <= 0 && kinds <= 1 && (kinds || of->distpoint) : crit == -1;
     ISSUING_DIST_POINT_free(of);
     if (X509_CRL_get_ext_by_NID(list, NID_delta_crl, -1) >= 0) return 0;
     while (fine && (at = X509_CRL_get_ext_by_critical(list, 1, at)) >= 0) {
@@ -352,14 +354,19 @@ static int is_signed(X509_STORE *store, X509_CRL *list) {
     X509_STORE_CTX *look = X509_STORE_CTX_new();
     int ok = look && X509_STORE_CTX_init(look, store, NULL, NULL) == 1;
     STACK_OF(X509) *by = ok ? X509_STORE_CTX_get1_certs(look, X509_CRL_get_issuer(list)) : NULL;
-    int n = by ? sk_X509_num(by) : 0, crit = -1;
-    /* It may say which of several certificates of that name has the key. OpenSSL passes over it when that is another one. */
+    int n = by ? sk_X509_num(by) : 0, crit = -1, fits = 1;
+    /* It may say which certificate of that name it means. OpenSSL looks only at the first one it finds, and passes over the list when
+     * another is meant. So all that have the key must fit. */
     AUTHORITY_KEYID *which = X509_CRL_get_ext_d2i(list, NID_authority_key_identifier, &crit, NULL);
     if (ok) ok = n > 0 ? 0 : -1;
-    for (int i = 0; i < n && ok != 1; i++) {
+    for (int i = 0; i < n; i++) {
         X509 *one = sk_X509_value(by, i);
-        ok = (which || crit == -1) && X509_check_akid(one, which) == X509_V_OK && X509_CRL_verify(list, X509_get0_pubkey(one)) == 1;
+        if (X509_CRL_verify(list, X509_get0_pubkey(one)) != 1) continue;
+        ok = 1;
+        /* Only then has OpenSSL read the name of its key. */
+        fits = fits && (which || crit == -1) && X509_check_purpose(one, -1, 0) == 1 && X509_check_akid(one, which) == X509_V_OK;
     }
+    if (!fits) ok = 0;
     AUTHORITY_KEYID_free(which);
     sk_X509_pop_free(by, X509_free);
     X509_STORE_CTX_free(look);
