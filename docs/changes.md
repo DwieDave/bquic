@@ -53,6 +53,10 @@
 
 - Packets cost a little less work: those that go out are not read a second time to count their frames, and `tune(fd, false)` spares a client on 0.0.0.0 or [::] the question at which address each packet came. For a key press alone we counted about 2 % fewer instructions at each end. 0.2.0 had added about 5.5 %. About two thirds of that remain, spread over many steps.
 
+### Measured
+
+- Level with 0.2.1 in every row, on a busy Mac on 29 December, over 40 s, 20 pairs of runs on each of two simulated lines, both with CUBIC ([`pairs-bquic-0.3.0.json`](bench/pairs-bquic-0.3.0.json)). Beside iroh 1.7.0, with a round trip of 100 ms: a stream 3.6 % ahead, the median key press level, and for the slowest one no verdict, for it swings too much. At 20 Mbit/s with a deep queue: the median key press 2.7 % and the slowest 6.6 % sooner, the stream level. Without a line between, 20 rounds in turns, it is level with 0.2.1 too. BBR was not measured again. In 600 runs that said goodbye behind a full stream, 300 of each version, the other end was gone in time in every one, with 0.2.1 as well, so this shows no harm, and not the mend above.
+
 ## 0.2.1, 27 December 2026
 
 No program has to change for it.

@@ -254,11 +254,10 @@ test "a path that takes only shorter packets from now on does not hold the conne
             // It holds nothing up again.
             p.long_relay = 0
             assert beside_keys(mut c, mut s, id, keys, 300_000, mut p, mut now)? < 1_000 && p.long_relay == 1_200
-            // Ethernet's length is tried after a minute, and at most costs as much again.
+            // What the path takes is searched for after a minute, and found to within 20 bytes.
             ten_minutes(mut c, mut s, mut p, mut now)?
             let took = beside_keys(mut c, mut s, id, keys, 300_000, mut p, mut now)?
-            assert took < if after == 1_452 { 1_000 } else { 3_000 }
-            assert p.long_relay == if after == 1_452 { 1_452 } else { 1_200 }
+            assert took < 1_000 && p.long_relay <= after && p.long_relay > after - 20
 
             // Later the path takes long ones again.
             p.relay_most = before
