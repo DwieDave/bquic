@@ -435,7 +435,9 @@ static int put_beside(X509_STORE *store, STACK_OF(X509_CRL) *all, X509_CRL *list
         if (counts == SECOND) late = 1;
     }
     if (!rc && !late && now && X509_STORE_add_crl(store, list) != 1) rc = -1; /* only without memory */
-    if (!rc && !late && X509_STORE_lock(store)) {
+    if (!rc && !late && X509_STORE_lock(store) != 1) {
+        rc = -1;
+    } else if (!rc && !late) {
         STACK_OF(X509_OBJECT) *held = X509_STORE_get0_objects(store);
         int bad = 0;
         for (int i = sk_X509_OBJECT_num(held) - 1; i >= 0; i--) {
@@ -444,6 +446,7 @@ static int put_beside(X509_STORE *store, STACK_OF(X509_CRL) *all, X509_CRL *list
             int counts = which_counts(list, other, key);
             if (!X509_CRL_match(list, other)) there = 1;
             if (counts == NEITHER || counts == SECOND) bad = 1;
+            /* A handshake under way has references of its own. X509_STORE_CTX_get_by_subject would not: do not ask it for a list. */
             if (now && counts == FIRST) X509_OBJECT_free(sk_X509_OBJECT_delete(held, i));
         }
         X509_STORE_unlock(store);
