@@ -336,6 +336,50 @@ test "a server reads the certificate of its client" {
     }
 }
 
+test "a server takes a new certificate while it runs, and who is there keeps the old one" {
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = server_with(true, std.u64.MAX)?
+        defer s.close()
+        let blind = test_client_cfg(bquic.TransportConfig {}, ["h3"])
+        blind.verify = .InsecureSkipVerify
+        let (a, b, d) = (begin(s.local_addr(), blind)?, begin(s.local_addr(), blind)?, begin(s.local_addr(), blind)?)
+        defer a.destroy()
+        defer b.destroy()
+        defer d.destroy()
+        // One is connected, one has begun, one waits for a word.
+        s.accept(call_at(mut s, mut a)?)?
+        let .PeerConnected { conn_id: first, .. } = next_of(mut s, mut a)? else { fail bquic.Error.InvalidState { detail: "something else" } }
+        s.accept(call_at(mut s, mut b)?)?
+        let waits = call_at(mut s, mut d)?
+
+        let config = test_server_cfg(bquic.TransportConfig {}, ["h3"])
+        config.cert_pem = bytes_from_str(CLIENT_CERT)
+        config.key_pem = bytes_from_str(CLIENT_KEY)
+        s.set_tls(bquic.ServerTlsCtx.new(config)?)?
+        // One that does not go with the server's transport changes nothing.
+        config.client_cert_unchecked = true
+        config.cert_pem = bytes_from_str(TEST_SERVER_CERT_PEM)
+        config.key_pem = bytes_from_str(TEST_SERVER_KEY_PEM)
+        assert (try s.set_tls(bquic.ServerTlsCtx.new(config)?)) is .Err(.InvalidConfig { .. })
+
+        assert next_of(mut s, mut b)? is .PeerConnected { .. }
+        s.accept(waits)?
+        assert next_of(mut s, mut d)? is .PeerConnected { conn_id, .. } && conn_id == waits
+        let (old, new) = (a.shown_certs(), d.shown_certs())
+        assert b.shown_certs()[0].view_of() == old[0].view_of() && new[0].view_of() != old[0].view_of()
+        // The first goes on as before.
+        let id = a.open_bidi_stream()?
+        let _ = a.stream_write(id, b"still here", true)?
+        let (got, until) = (std.bytes.Bytes.new(), std.sys.Clock.now() + 5_000 * MS)
+        while got.len() < 10 && std.sys.Clock.now() < until {
+            a.drive_once(0)?
+            s.drive_once(1)?
+            let _ = try s.stream_read(first, id, mut got, 100)
+        }
+        assert got.view_of() == b"still here"
+    }
+}
+
 test "a client whose socket takes nothing knows why" {
     provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         // Nobody has allowed this socket to speak to all. Each system has its own number for that: a plain send says which.

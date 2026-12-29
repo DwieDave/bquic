@@ -372,6 +372,17 @@ pub fn Server.refuse_peer(mut s: Server, conn_id: u64, alert: u8 = 49) needs { s
 /// See `bquic.ServerTlsCtx.add_revoked`. A server refuses all clients once a list has run out: give it the next one before.
 pub fn Server.add_revoked(mut s: Server, pem: [u8], lists: u64 = 0) needs { bquic.native.Native } fails { bquic.Error } { s.tls.add_revoked(pem, lists)? }
 
+/// From now on whoever comes gets this one, such as for a new certificate, and so does a caller that still waits for your word.
+/// Connections keep theirs, also those whose handshake is not complete. All that the old one had is gone with it: its tickets, and the
+/// lists from `add_revoked`, so give the new one newer lists. When this fails the server goes on with the old one, and `tls` is closed.
+pub fn Server.set_tls(mut s: Server, move tls: bquic.ServerTlsCtx) needs { bquic.native.Native } fails { bquic.Error } {
+    if (try tls.check_with(s.transport)) is .Err(e) {
+        tls.close()
+        fail e
+    }
+    std.mem.replace(mut s.tls, move tls).close()
+}
+
 /// Says goodbye to one client. The connection counts until the client has heard it, or for three timeouts; `drive_once` sees to that.
 pub fn Server.close_conn(mut s: Server, conn_id: u64, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     let i = s.place(conn_id)?

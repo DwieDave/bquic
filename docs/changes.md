@@ -6,6 +6,7 @@
 
 - **`RawKeyCtx`** is for clients with a raw key that call many peers. Make one for all calls; its `to` gives a `ClientTlsCtx` for one peer and the protocols of that call. Until now each call made OpenSSL's context anew. On loopback, 64 connections each in turns, a connection was up at the client after 1.04 ms in the median and not 1.19, and at the server after 1.32 and not 1.43. `ClientTlsCtx.with_raw_key` stays as it is, and costs what it did. A ticket for a raw key that a program saved with an older version no longer counts; that costs one full handshake.
 - **`TlsPipe.export_keying_material`** gives 32 bytes that only the two ends of this TLS connection know, for a label and a context of your own (RFC 8446, section 7.5). Whoever signs them has proven its key for this connection without a question first. It fails until the handshake is over.
+- **`live.Server.set_tls`** gives a server another `ServerTlsCtx` while it runs, such as for a new certificate. Whoever comes from then on gets it, and connections keep theirs, also those whose handshake is not complete. The old one's tickets no longer count, and lists that came by `add_revoked` have to be given to the new one.
 
 ## 0.3.5, 29 December 2026
 

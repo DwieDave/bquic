@@ -97,7 +97,7 @@ The two that do not apply: one splits an array of C addresses into runs for `wri
 
 Types: `TransportConfig`, `RawKeyConfig`, `Error`, `Event`, `CloseInfo`, `ConnStats`, `RemoteParams`, `StreamState`, `StreamRead`.
 
-`bquic.live` has `Client` and `Server` for programs without sockets of their own, with all the functions of `quic`'s.
+`bquic.live` has `Client` and `Server` for programs without sockets of their own, with all the functions of `quic`'s. New: `Server.set_tls` for a new certificate while it runs.
 
 New, for whoever wants a connection, before there is one: `Caller`. It needs no server and no socket, only the packets.
 
