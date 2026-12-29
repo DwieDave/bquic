@@ -94,20 +94,25 @@ test "a word that takes its time does no harm, on a bad line either" {
     }
 }
 
+/// Has both get to know each other, and the client begin anew with a ticket.
+fn Pair.ask_again(mut p: Pair) needs { bquic.native.Native } fails { Error } {
+    p.accept_both()?
+    if p.wait(500) is .Some(e) { fail e }
+    let ticket = p.ends[0].next_ticket() ?? std.bytes.Bytes.new()
+    let client = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
+    defer client.close()
+    let c = Connection.client_with_ticket(client, "", p.config, end_at(0), end_at(1), p.now, ticket.view_of())?
+    std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+    p.ends.push_linear(move c)
+    p.ways = [[], []]
+    assert p.ends[0].can_send_early()
+}
+
 test "after a ticket the application is asked again" {
     provide { bquic.native.Native } {
         let p = asked(Line {}, 1)?
         defer p.part()
-        p.accept_both()?
-        assert p.wait(500) is .None
-        let ticket = p.ends[0].next_ticket() ?? std.bytes.Bytes.new()
-        let client = ClientTlsCtx.with_raw_key(raw_key(1, "echo"), std.crypto.ed25519_public([2; 32]))?
-        defer client.close()
-        let c = Connection.client_with_ticket(client, "", p.config, end_at(0), end_at(1), p.now, ticket.view_of())?
-        std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
-        p.ends.push_linear(move c)
-        p.ways = [[], []]
-        assert p.ends[0].can_send_early()
+        p.ask_again()?
         for i in 0..2u64 {
             p.await_word(i)?
             assert p.ends[i].peer_raw_key() == .Some(std.crypto.ed25519_public([(2 - i).to_u8(); 32]))
@@ -225,6 +230,31 @@ test "the time that the application thinks is no round trip" {
             worst = std.num.max(worst, p.ends[0].stats().smoothed_rtt_ns / before)
         }
         assert dbg(worst) < 2
+    }
+}
+
+test "the ACK says how long a packet has waited, also when the server looked at it again and again" {
+    provide { bquic.native.Native } {
+        // With a ticket the server has the keys for 0-RTT, and tries what waits after every packet.
+        for again in [false, true] {
+            let p = asked(Line {}, 1)?
+            defer p.part()
+            if again { p.ask_again()? }
+            p.await_word(0)?
+            p.ends[0].accept_peer(p.now)?
+            let id = p.ends[0].open_bidi_stream()?
+            let _ = p.ends[0].stream_write(id, b"a word", false)?
+            p.await_word(1)?
+            assert p.wait(20) is .None
+            for _ in 0..250u64 {
+                p.now += 20 * MS
+                p.ends[1].handle_expiry(p.now)?
+                p.ends[1].read_packet(b"somebody else's packet", end_at(1), end_at(0), p.now)?
+            }
+            assert p.ends[1].held.len() > 0
+            p.ends[1].accept_peer(p.now)?
+            assert p.ends[1].ways[0].nums.got.delay(p.now) >= 5_000 * MS
+        }
     }
 }
 

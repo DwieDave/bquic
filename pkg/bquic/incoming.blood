@@ -139,7 +139,8 @@ priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], w
         if soon && c.held.len() < HELD_MOST {
             let p = std.bytes.Bytes.with_capacity(pkt.len())
             p.push_bytes(pkt)
-            c.held.push(Parked { at: now, bytes: move p })
+            // It may have waited already.
+            c.held.push(Parked { at: c.came_at, bytes: move p })
         }
         return
     }

@@ -666,6 +666,9 @@ fn Connection.write_bye(mut c: Connection, mut out: std.bytes.Bytes, now: u64) -
         if l == INITIAL && c.role is .Client { c.scraps[l].resize(bquic.wire.MIN_INITIAL_DATAGRAM - c.around(w, l), 0) }
         if out.len() - start + c.around(w, l) + c.scraps[l].len() > room { continue }
         if l == APP { c.seal_app(w, .None, mut out, now) } else { c.seal_early(w, l, mut out, now) }
+        // No note names it.
+        c.frames_sent.connection_close += 1
+        c.ways[w].frames_sent.connection_close += 1
     }
     let n = out.len() - start
     if n > 0 { c.count_sent(w, n) }

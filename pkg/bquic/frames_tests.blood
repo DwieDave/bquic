@@ -35,6 +35,26 @@ test "each side counts the frames that the other sent" {
     }
 }
 
+test "a goodbye counts as a frame, at the end that says it, at the one that hears it, and for its answer" {
+    provide { bquic.native.Native } {
+        for by_app in [true, false] {
+            let p = at_rest(TransportConfig {})?
+            defer p.part()
+            let out = std.bytes.Bytes.new()
+            if by_app { let _ = p.ends[0].close(7, "done", mut out, p.now)? } else {
+                p.ends[0].fault(Violation { code: 0x0a, why: "a test" }, 0, p.now)
+                let _ = p.ends[0].write_packet(mut out, p.now)?
+            }
+            p.put(1, out)
+            while p.ends[0].is_closing() { let _ = p.step()? }
+            for i in 0..2u64 {
+                let (all, .Some(way)) = (p.ends[i].stats(), p.ends[i].path_stats(0)) else { assert false; return }
+                assert all.frames_sent.connection_close == 1 && all.frames_recv.connection_close == 1 && way.frames_sent.connection_close == 1
+            }
+        }
+    }
+}
+
 test "what was lost and counted on a path still counts when the path is gone" {
     provide { bquic.native.Native } {
         let p = web(several())?
