@@ -17,7 +17,7 @@
 ### Mended
 
 - A client that had sent something and waited for the server to confirm the handshake asked again about every round trip, for as long as the server took. In our simulation, with a round trip of 10 ms, it sent 478 packets in 5 s. Now it waits twice as long each time, up to two seconds: 20 packets in 8 s. All versions before this one have the fault. Where packets are lost and the client's own application takes time over its check, a handshake can in turn end later than before, by up to 0.7 s in our simulation with four of ten packets lost.
-- A goodbye was sent once, and nobody asked whether the socket took it. When it was lost, the other end waited until its idle time was over, 30 s as a rule: with biroh, which closed the same way, that was so in 3 of 108 runs that ended right after a full stream. Now the connection says it again after each timeout, three times in all, until it is answered. All versions before this one have the fault.
+- A goodbye was sent once, and nobody asked whether the socket took it. When it was lost, the other end waited until its idle time was over, 30 s as a rule. Now the connection says it again after each timeout, three times in all, until it is answered. All versions before this one have the fault.
 - A handshake could still end well after `handshake_timeout_ms`: when a program had been stopped for longer than that and then read what had come before it asked the clock. Keys and certificates were checked all the same. All versions before this one have the fault.
 - Packets that came before their keys were acknowledged as if they had just arrived. The time they waited then counted as part of the round trip at the sender. Since 0.1.0.
 
