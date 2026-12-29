@@ -42,7 +42,7 @@ Take it if you use direct paths, that is `max_peer_addresses` above 0. No progra
 
 ### Known
 
-- With BBR a program takes 0.1 MB more memory at its peak than with 0.3.0, at each end: 7.0 MB where it sends, 4.1 where it receives. Why is not found yet. With CUBIC it is level.
+- With BBR a program that sends takes 0.1 MB more memory at its peak than with 0.3.0: 6.99 MB and not 6.91, more in 15 of 20 rounds, and in 11 of 12 before that. Where it receives, it was 0.1 MB more in those 12 rounds and level in the 20. Why is not found yet. With CUBIC it is level. 0.3.3 has the same code there.
 - **BBR's stream is behind iroh's at 20 Mbit/s:** by 3 % where the queue is deep, 5 % in an hour when the Mac was busier, and by 1.8 % where it is short. That was so with 0.3.0 too.
 - **Only with direct paths, that is with `max_peer_addresses` above 0; it is 0 by default:** a client could make a server send short packets to addresses of the client's choice, also inside the server's own network, and as often as it liked. The client had to finish the handshake first, and it did not learn what came back to the server. Mended in 0.3.3. All versions before that have it. Until you have 0.3.3, set `max_peer_addresses` to 0 on a server that strangers can call.
 
