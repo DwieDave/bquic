@@ -292,6 +292,25 @@ test "when long packets stop arriving, short ones are sent" {
     assert p.packet_size() == LEAST_PACKET
 }
 
+test "a minute after long packets stopped arriving they are tried again, unless told otherwise" {
+    let (p, news) = (Path.new(Config { client: false, packet: 1_200, packet_most: 1_452, seed: 1 }, 0), News {})
+    p.confirmed()
+    assert p.packet_probe(0) == .Some(1_452)
+    p.on_sent(.App, Packet { pn: 0, bytes: 1_452, eliciting: true, in_flight: true, mtu_probe: true }, 0)
+    p.on_ack(.App, [Range { first: 0, last: 0 }], 0, .None, 10 * MS, mut news)?
+    assert p.packet_size() == 1_452
+    p.on_sent(.App, Packet { pn: 1, bytes: 1_452, eliciting: true, in_flight: true }, 10 * MS)
+    let now: u64 = 0
+    for _ in 0..3u64 {
+        now = p.timer()
+        p.on_timer(now, mut news)
+    }
+    assert p.packet_size() == LEAST_PACKET && p.stats().black_holes == 1
+    p.on_sent(.App, data(2), now)
+    p.on_ack(.App, [Range { first: 2, last: 2 }], 0, .None, now + MS, mut news)?
+    assert p.packet_probe(now + 59_900 * MS) == .None && p.packet_probe(now + 60_000 * MS) == .Some(1_452)
+}
+
 test "long packets come back when it was only the answer that was late" {
     // After timeouts, and after losses that were none.
     for given_up in [false, true] {

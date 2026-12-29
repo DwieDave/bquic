@@ -16,7 +16,7 @@ pub struct Search {
     pub step: u64 = 20
     /// How long after a search the next begins, and how long after long packets stopped arriving.
     pub again: u64 = 600_000_000_000
-    pub after_black_hole: u64 = 600_000_000_000
+    pub after_black_hole: u64 = 60_000_000_000
 }
 
 /// The search for the longest packet a path carries (RFC 8899), by the caller's probes.

@@ -52,7 +52,7 @@ pub struct TransportConfig {
     pub packet_size_step: u64 = 20,
     /// How long after a search the next begins, and how long after long packets stopped arriving. From 1,000.
     pub packet_size_again_ms: u64 = 600_000,
-    pub packet_size_black_hole_ms: u64 = 600_000,
+    pub packet_size_black_hole_ms: u64 = 60_000,
     /// The round trip until one is measured: it says when what was sent first is sent again.
     pub initial_rtt_ms: u64 = 333,
     /// When a packet counts as lost: when one so many later has arrived, or after so many round trips. More is for lines that mix
