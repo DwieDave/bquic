@@ -1,6 +1,6 @@
 # Changes
 
-## 0.3.1
+## 0.3.1, 29 December 2026
 
 ### New
 
