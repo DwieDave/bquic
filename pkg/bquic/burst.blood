@@ -176,6 +176,13 @@ pub fn peer_of(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { bquic.native
     if bquic.native.Native.peer_of_fd(fd.borrow().raw_fd(), mut raw) == 0 { addr_of_raw(raw) } else { .None }
 }
 
+/// At which address and port the socket `fd` is itself, UDP or TCP. `std.sys.Net` tells only the port. One that was bound to 0.0.0.0 or
+/// [::] says just that. One from `std.sys.dial_udp` says from which of our addresses the system would send there, though nothing was sent.
+pub fn own_addr(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { bquic.native.Native } {
+    let raw = NOWHERE
+    if bquic.native.Native.own_of_fd(fd.borrow().raw_fd(), mut raw) == 0 { addr_of_raw(raw) } else { .None }
+}
+
 /// Fills `b` with what the UDP socket `fd` has, without waiting. `fd` has to be the system's own:
 /// `std.sys.Net.native_fd` says so.
 pub fn Burst.receive(mut b: Burst, fd: std.os.Fd) needs { bquic.native.Native } fails { Error } {

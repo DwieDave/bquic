@@ -99,16 +99,20 @@ static void bq_sockaddr_to_addr(const struct sockaddr *sa, socklen_t salen, bq_a
     }
 }
 
-/* Who is at the other end of a TCP connection. */
-int32_t bquic_peer_of_fd(int32_t fd, bq_addr *out) {
+static int32_t end_of_fd(int32_t fd, int own, bq_addr *out) {
     if (!out) return BQ_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
     struct sockaddr_storage ss;
     socklen_t len = sizeof(ss);
-    if (getpeername(fd, (struct sockaddr *)&ss, &len) != 0) return BQ_ERR_INVALID_STATE;
+    if ((own ? getsockname(fd, (struct sockaddr *)&ss, &len) : getpeername(fd, (struct sockaddr *)&ss, &len)) != 0) return BQ_ERR_INVALID_STATE;
     bq_sockaddr_to_addr((const struct sockaddr *)&ss, len, out);
     return out->family != 0 ? BQ_OK : BQ_ERR_INVALID_STATE;
 }
+
+/* Who is at the other end of a connection. */
+int32_t bquic_peer_of_fd(int32_t fd, bq_addr *out) { return end_of_fd(fd, 0, out); }
+/* At which address a socket is itself. */
+int32_t bquic_own_of_fd(int32_t fd, bq_addr *out) { return end_of_fd(fd, 1, out); }
 
 /* No packet is cut in pieces on its way, so that a long one arrives only where the path takes it whole. As far as
  * the system can: without it packets still arrive, in pieces. */

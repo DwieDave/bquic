@@ -200,6 +200,24 @@ test "a socket beside another gets the packets of its one peer, the other those 
     }
 }
 
+test "a socket says at which address it is, and from which the system would send" {
+    provide { bquic.native.Native, std.sys.Host } {
+        for at in [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0)] {
+            let fd = std.sys.bind_udp(at)?
+            defer close(move fd)
+            let here = at.with_port(std.sys.Net.local_port(fd)?)
+            assert here.port() != 0 && own_addr(fd) == .Some(here)
+            // Nothing is sent, and yet it is no longer at "any".
+            let way = std.sys.dial_udp(here)?
+            defer close(move way)
+            assert own_addr(way) == .Some(at.with_port(std.sys.Net.local_port(way)?))
+        }
+        let any = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+        defer close(move any)
+        assert own_addr(any) == .Some(std.sys.SocketAddr.unspecified(std.sys.Net.local_port(any)?))
+    }
+}
+
 test "without a way to the peer there is no socket beside another" {
     provide { std.sys.Host, bquic.native.Native } {
         let shared = udp()?

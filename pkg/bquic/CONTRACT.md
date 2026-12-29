@@ -92,7 +92,7 @@ The two that do not apply: one splits an array of C addresses into runs for `wri
 | Datagrams | `Connection.send_datagram`, `.recv_datagram`, `.max_datagram_size` |
 | Paths | `Connection.migrate`, `.remote_addr`, `.local_scids`, `.initiate_key_update`, `.seen_at` |
 | Events and ending | `Connection.next_event`, `.close` |
-| Sockets | `Burst.new`, `.len`, `.is_full` (ask it and not `len` whether there may be more: on Linux one `receive` can bring over a thousand packets), `.packet`, `.addr`, `.local`, `.ecn`, `.alike`, `.piece`, `.receive`, `.send`, `.send_told` (says how many packets the socket did not take, and the system's number for why), `.send_on`; `tune`, `beside`, `send_one`, `send_error`, `peer_of` |
+| Sockets | `Burst.new`, `.len`, `.is_full` (ask it and not `len` whether there may be more: on Linux one `receive` can bring over a thousand packets), `.packet`, `.addr`, `.local`, `.ecn`, `.alike`, `.piece`, `.receive`, `.send`, `.send_told` (says how many packets the socket did not take, and the system's number for why), `.send_on`; `tune`, `beside`, `send_one`, `send_error`, `peer_of`, `own_addr` (a socket's own address; one from `std.sys.dial_udp` says from which of ours the system would send) |
 
 Types: `TransportConfig`, `RawKeyConfig`, `Error`, `Event`, `CloseInfo`, `ConnStats`, `RemoteParams`, `StreamState`, `StreamRead`.
 

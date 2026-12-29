@@ -1,5 +1,11 @@
 # Changes
 
+## 0.3.3, not released yet
+
+### New
+
+- `own_addr` says at which address a socket is. `std.sys.Net` tells only the port. With a socket from `std.sys.dial_udp` a program learns from which of its addresses the system would send, without sending anything.
+
 ## 0.3.2, 29 December 2026
 
 ### Look at your code

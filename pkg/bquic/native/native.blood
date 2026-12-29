@@ -52,6 +52,7 @@ pub shareable extern service Native {
     /// A socket on the port of `fd` for `remote` alone, or -1.
     pub fn udp_beside(fd: i32, mut remote: Addr) -> i32 = "bquic_udp_beside"
     pub fn peer_of_fd(fd: i32, mut out: Addr) -> i32 = "bquic_peer_of_fd"
+    pub fn own_of_fd(fd: i32, mut out: Addr) -> i32 = "bquic_own_of_fd"
     /// `local`: from which of our addresses. Family 0: the system chooses.
     pub fn udp_send_batch(fd: i32, mut remote: Addr, mut local: Addr, @ptr buf: [u8], @ptr lens: [u32], count: std.ffi.CSize, mut sent: std.ffi.CSize) -> i32 = "bquic_udp_send_batch"
     pub fn udp_send_error() -> i32 = "bquic_udp_send_error"
