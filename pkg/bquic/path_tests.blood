@@ -310,6 +310,58 @@ test "both ends find a direct path through their routers" {
     }
 }
 
+test "an address of the server that comes while a round is under way is asked in that round" {
+    provide { bquic.native.Native } {
+        // The client's router lets nothing in until the client asks, so the server's questions alone do not find the path.
+        for known in [false, true] {
+            let p = web(TransportConfig { max_peer_addresses: 8, ..several() })?
+            defer p.part()
+            p.run(1_000)?
+            if known { p.ends[1].add_address(end_at(9))? }
+            p.run(500)?
+            p.ends[0].add_address(end_at(2))?
+            p.ends[0].reach_out(p.now)?
+            p.run(1_000)?
+            assert !p.told.contains(.PathOpened { id: 1 })
+            p.ends[1].add_address(end_at(40))?
+            p.run(1_500)?
+            assert p.told.contains(.AddressAdded { addr: end_at(40) }) && p.told.contains(.PathOpened { id: 1 })
+        }
+        // A round is over at some time, and then the application begins the next.
+        let p = web(TransportConfig { max_peer_addresses: 8, ..several() })?
+        defer p.part()
+        p.run(1_000)?
+        p.ends[0].add_address(end_at(2))?
+        p.ends[0].reach_out(p.now)?
+        p.run(6_000)?
+        assert p.ends[0].nat.at == NEVER
+        p.ends[1].add_address(end_at(40))?
+        p.run(3_000)?
+        assert !p.told.contains(.PathOpened { id: 1 })
+        p.ends[0].reach_out(p.now)?
+        p.run(200)?
+        assert p.told.contains(.PathOpened { id: 1 })
+    }
+}
+
+test "a server that names ever more addresses makes the client ask no faster" {
+    let n = Nat.new()
+    n.on = true
+    let (now, asked) = (0u64, 0u64)
+    n.tick(now)
+    for i in 0..60_000u64 {
+        // Each ms another address takes the place of the one before.
+        n.candidates.clear()
+        n.candidates.push(Candidate { seq: i, addr: end_at(2 + i % 60_000), left: n.joins() })
+        if now >= n.at { n.tick(now) }
+        asked += n.todo.len()
+        n.todo.clear()
+        now += MS
+    }
+    // One for each time the round comes round, which soon is every 2 s.
+    assert asked < 45
+}
+
 test "a client that gets no path says once what keeps it" {
     provide { bquic.native.Native } {
         let p = web(several())?

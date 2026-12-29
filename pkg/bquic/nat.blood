@@ -64,7 +64,8 @@ fn Nat.tick(mut n: Nat, now: u64) {
     // They double from the second on.
     let pause = std.num.min(FIRST_PAUSE << std.u64.saturating_sub(std.num.min(n.attempt, 8), 1), LONGEST_PAUSE)
     n.attempt += 1
-    n.at = if more { now + pause } else { NEVER }
+    // Without an address to ask the round goes on as long, for one that comes late.
+    n.at = if more || (n.candidates.is_empty() && n.attempt < QUESTIONS) { now + pause } else { NEVER }
 }
 
 priv fn Nat.begin(mut n: Nat, round: u64) {
@@ -73,6 +74,10 @@ priv fn Nat.begin(mut n: Nat, round: u64) {
     n.todo.clear()
     n.asked.clear()
 }
+
+/// How many questions an address gets that is new: it joins the round under way, at that round's pace, or a peer could make us send
+/// to ever more strangers. Else it waits for the next, which is for the application to begin.
+fn Nat.joins(n: Nat) -> u64 { if n.at == NEVER { 0 } else { QUESTIONS } }
 
 /// Whether this answers a question of ours, from where it was asked.
 fn Nat.on_answer(mut n: Nat, data: u64, here: std.sys.SocketAddr, there: std.sys.SocketAddr, client: bool) -> bool {
@@ -100,14 +105,13 @@ fn Connection.on_add_address(mut c: Connection, seq: u64, addr: std.sys.SocketAd
     for i in 0..c.nat.candidates.len() {
         if c.nat.candidates[i].seq != seq { continue }
         if c.nat.candidates[i].addr != addr {
-            c.nat.candidates[i] = Candidate { seq, addr, left: 0 }
+            c.nat.candidates[i] = Candidate { seq, addr, left: c.nat.joins() }
             c.streams.events.push_back(.AddressAdded { addr })
         }
         return
     }
     if c.nat.candidates.len() >= c.config.max_peer_addresses { return }
-    // It is asked in the next round, which is for the application to begin.
-    c.nat.candidates.push(Candidate { seq, addr, left: 0 })
+    c.nat.candidates.push(Candidate { seq, addr, left: c.nat.joins() })
     c.streams.events.push_back(.AddressAdded { addr })
 }
 

@@ -6,6 +6,10 @@
 
 - `own_addr` says at which address a socket is. `std.sys.Net` tells only the port. With a socket from `std.sys.dial_udp` a program learns from which of its addresses the system would send, without sending anything.
 
+### Mended
+
+- **Direct paths:** when the server's address reached the client only after `reach_out`, because packets were lost or the server learned it late, that round did not ask it, and no path was found until the application began another. Now it joins the round under way, as with noq, also when the client knew no address at all before.
+
 ### Less memory
 
 - A stream that has more than 512 KiB under way takes its buffer in fewer steps, and none much longer than what it may hold; before, it went to the next power of two. On a Mac a program that sends one stream without a stop needed 10.2 MB at its peak and not 11.3 with the default limit of 4 MiB, and 5.4 and not 7.1 with iroh's of 1.25 MB, lower in all six pairs of runs with each. Where less is under way nothing is won: with 200 KB at a time three pairs were lower and three higher, with both limits.
