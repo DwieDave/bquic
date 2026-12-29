@@ -124,7 +124,7 @@ test "after the client's address changed the server searches anew, and sends not
 /// sent_packets_stats_snapshot_test.
 test "one packet is answered with one after a while, which the ACK says, and one after a gap is answered at once" {
     provide { bquic.native.Native } {
-        for (gap, end, wait) in [(false, false, 6 * MS), (false, true, 5 * MS), (true, false, 0u64)] {
+        for gap in [false, true] {
             let t = tap()
             let p = at_ease(TransportConfig {}, mut t)?
             defer p.part()
@@ -139,14 +139,14 @@ test "one packet is answered with one after a while, which the ACK says, and one
                 t = tap()
             }
             let start = p.now
-            let _ = p.ends[0].stream_write(id, "x", end)?
+            let _ = p.ends[0].stream_write(id, "x", false)?
             // What was lost goes again after 45 ms.
             p.go(mut t, 44)?
             assert t.packets == 2 && t.said.len() == 2 && t.said[0].frame is .Stream { .. }
             let .Ack(a) = t.said[1].frame else { fail Error.InvalidState { detail: "no ACK" } }
-            // The way there takes 20 ms. One alone waits 6 ms, and at the end of a stream no longer than an eighth of the round trip.
+            // The way there takes 20 ms, and an eighth of the round trip is 5.
             let waited = t.said[1].at - (start + 20 * MS)
-            assert waited == wait
+            assert waited == if gap { 0 } else { 5 * MS }
             assert a.delay * 8_000 == waited
         }
     }

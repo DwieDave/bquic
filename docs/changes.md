@@ -2,18 +2,15 @@
 
 ## Not released yet
 
-### Changed
-
-- **The ACK for one packet that comes alone waits up to 6 ms** for something to go with. Before it left after an eighth of the round trip, and so mostly as a packet of its own: whoever pressed a key sent two packets for it. From the second packet on, for a gap and for the end of a stream nothing changes, and on a line with a round trip of 48 ms or more neither. A peer that asks for its ACKs in another way gets them as it asks.
+Take it if you use `.Bbr` with a peer whose ACKs wait, such as noq. No program has to change for it.
 
 ### Mended
 
-- **BBR:** the time that a peer waited with its ACK no longer counts as part of the line. When packets came alone for more than 10 s, as from keys, BBR took the line for longer than it is by that wait, and when a stream began it kept too much on the way at once. In our simulation of a line with a round trip of 0.3 ms and an ACK that waits 1 to 25 ms, a key in the first 200 ms of the stream then took 2.2 to 2.3 ms in the median and not 1.7. Now it is as without the wait. That touches whoever uses `.Bbr` with a peer whose ACKs wait: by its default noq lets a single packet wait 25 ms.
+- **BBR:** the time that a peer waited with its ACK no longer counts as part of the line. When packets came alone for more than 10 s, as from keys, BBR took the line for longer than it is by that wait, and when a stream began it kept too much on the way at once. In our simulation of a line with a round trip of 0.3 ms and an ACK that waits 1 to 25 ms, a key in the first 200 ms of the stream then took 2.2 to 2.3 ms in the median and not 1.7. With the mend the simulation shows no difference any more. Between real programs one was left, see below. By its default noq lets a single packet wait 25 ms.
 
-### Known
+### Tried, and not in it
 
-- noq waits longer than we do, up to 25 ms. We stay at 6 because bquic up to 0.3.4 with `.Bbr` takes the wait for part of the line, and that is then wrong by 6 ms at most.
-- On a machine that wakes its programs late a sender asks a little more often though nothing was lost: 317 times and not 245 for some 527,000 single packets, in a simulation of 60 lines. In time it never did.
+- **An ACK that waits up to 6 ms when one packet came alone,** for something to go with. It would save much: with keys alone three system calls for each in both programs and six in a relay between them, and 19 to 33 % of the instructions. But when a stream began beside the keys, a key was slower, with the mend above too: in the stream's first second the median went from 0.283 to 0.298 ms directly and from 0.490 to 0.555 ms over the relay, and the slowest hundredth from 0.458 to 0.525 ms directly. Measured on one Mac with `.Bbr` in 12 rounds, 10 or 11 of them worse. We do not know the reason yet. So an ACK leaves after an eighth of the round trip as before, and [`status.md`](status.md) has the rest.
 
 ## 0.3.4, 29 December 2026
 

@@ -382,11 +382,7 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.F
             // Bytes of a level that is over came again.
             let _ = c.crypto[l].into.on_data(offset, plain[at..at + len], false) catch { _ => fail Violation { code: 0x0d, why: "too much of the handshake at once" } }
         },
-        .Stream { id, offset, fin, at, len } => {
-            // Whoever wrote the end may wait until all is here.
-            if fin && l == APP { c.ways[w].nums.got.soon(now) }
-            c.streams.on_stream(id, offset, plain[at..at + len], fin, now)?
-        },
+        .Stream { id, offset, fin, at, len } => c.streams.on_stream(id, offset, plain[at..at + len], fin, now)?,
         .ResetStream { id, code, final_size } => c.streams.on_reset(id, code, final_size, now)?,
         .StopSending { id, code } => c.streams.on_stop(id, code, now)?,
         .MaxData { max } => c.streams.on_max_data(max),
