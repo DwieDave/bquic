@@ -10,6 +10,9 @@ namespace bquic
 priv const QUESTIONS: u64 = 9
 priv const FIRST_PAUSE: u64 = bquic.recovery.INITIAL_RTT / 10
 priv const LONGEST_PAUSE: u64 = 2_000_000_000
+/// So many rounds of a client the server asks at once, then one each time this goes by.
+const ROUNDS_AT_ONCE: u64 = 5
+const ROUND_EVERY: u64 = 5_000_000_000
 /// Questions we remember, in case the peer makes us send ever more.
 priv const ASKED_MOST: u64 = 1_024
 
@@ -42,6 +45,9 @@ struct Nat {
     attempt: u64,
     /// When the next questions are due.
     at: u64,
+    /// Server: each round takes `ROUND_EVERY` of this, and it may be `ROUNDS_AT_ONCE` ahead. `held`: the last round waits for that.
+    paid_until: u64,
+    held: bool,
     candidates: Vec<Candidate>,
     todo: Vec<std.sys.SocketAddr>,
     asked: Vec<Asked>,
@@ -49,11 +55,13 @@ struct Nat {
     found: Vec<Found>,
 }
 
-fn Nat.new() -> Nat { Nat { on: false, most: 0, own: [], next_seq: 0, round: 0, attempt: 0, at: NEVER, candidates: [], todo: [], asked: [], found: [] } }
+fn Nat.new() -> Nat { Nat { on: false, most: 0, own: [], next_seq: 0, round: 0, attempt: 0, at: NEVER, paid_until: 0, held: false, candidates: [], todo: [], asked: [], found: [] } }
 
 /// Puts a question to every address that has not answered on the list, and sets the time for the next.
 fn Nat.tick(mut n: Nat, now: u64) {
     let more = false
+    // What could not be asked since the last time is still among the candidates, or the peer took it back.
+    n.todo.clear()
     for i in 0..n.candidates.len() {
         if n.candidates[i].left == 0 { continue }
         n.candidates[i].left -= 1
@@ -61,12 +69,18 @@ fn Nat.tick(mut n: Nat, now: u64) {
         let addr = n.candidates[i].addr
         if !n.todo.contains(addr) { n.todo.push(addr) }
     }
+    if n.held {
+        n.held = false
+        n.pay(now)
+    }
     // They double from the second on.
     let pause = std.num.min(FIRST_PAUSE << std.u64.saturating_sub(std.num.min(n.attempt, 8), 1), LONGEST_PAUSE)
     n.attempt += 1
     // Without an address to ask the round goes on as long, for one that comes late.
     n.at = if more || (n.candidates.is_empty() && n.attempt < QUESTIONS) { now + pause } else { NEVER }
 }
+
+priv fn Nat.pay(mut n: Nat, now: u64) { n.paid_until = std.num.max(n.paid_until, now) + ROUND_EVERY }
 
 priv fn Nat.begin(mut n: Nat, round: u64) {
     n.round = round
@@ -133,11 +147,19 @@ fn Connection.on_reach_out(mut c: Connection, round: u64, addr: std.sys.SocketAd
     if round > c.nat.round {
         c.nat.begin(round)
         c.nat.candidates.clear()
+        // One that comes too soon waits, and a newer one takes its place.
+        let due = std.u64.saturating_sub(c.nat.paid_until, (ROUNDS_AT_ONCE - 1) * ROUND_EVERY)
+        c.nat.held = due > now
+        if c.nat.held { c.nat.at = due } else {
+            c.nat.pay(now)
+            c.nat.at = now + FIRST_PAUSE
+        }
     }
     for x in c.nat.candidates { if x.addr == addr { return } }
     if c.nat.candidates.len() >= c.config.max_peer_addresses { fail Violation { code: 0x0a, why: "more addresses than we keep" } }
-    c.nat.candidates.push(Candidate { seq: 0, addr, left: QUESTIONS - 1 })
-    c.nat.todo.push(addr)
+    // `tick` asks what waits.
+    c.nat.candidates.push(Candidate { seq: 0, addr, left: if c.nat.held { QUESTIONS } else { QUESTIONS - 1 } })
+    if !c.nat.held { c.nat.todo.push(addr) }
     if c.nat.at == NEVER { c.nat.at = now + FIRST_PAUSE }
 }
 

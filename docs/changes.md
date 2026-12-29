@@ -9,6 +9,7 @@
 ### Mended
 
 - **Direct paths:** when the server's address reached the client only after `reach_out`, because packets were lost or the server learned it late, that round did not ask it, and no path was found until the application began another. Now it joins the round under way, as with noq, also when the client knew no address at all before.
+- **Direct paths:** a server keeps its own pace when it asks the addresses of a client: five rounds at once, then one every 5 s. A round that comes sooner waits for its turn. For a client's application [`CONTRACT.md`](../pkg/bquic/CONTRACT.md) says how often to call `reach_out`.
 
 ### Less memory
 

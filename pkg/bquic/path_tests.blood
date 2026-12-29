@@ -360,6 +360,95 @@ test "a server that names ever more addresses makes the client ask no faster" {
     }
     // One for each time the round comes round, which soon is every 2 s.
     assert asked < 45
+    // While nothing can be asked, those that are gone do not pile up.
+    for i in 0..100u64 {
+        n.candidates.clear()
+        n.candidates.push(Candidate { seq: i, addr: end_at(2 + i), left: n.joins() })
+        n.tick(n.at)
+        assert n.todo.len() == 1
+    }
+}
+
+test "the server keeps its own pace when it asks a client's addresses" {
+    provide { bquic.native.Native } {
+        let p = web(TransportConfig { max_peer_addresses: 8, ..several() })?
+        defer p.part()
+        p.run(1_000)?
+        // Without questions a few rounds are asked at once, whenever they come.
+        let (now, round) = (p.now, 0u64)
+        for _ in 0..2u64 {
+            for _ in 0..ROUNDS_AT_ONCE {
+                round += 1
+                now += MS
+                for i in 0..8u64 { p.ends[1].on_reach_out(round, end_at(100 + i), now)? }
+                assert p.ends[1].nat.todo.len() == 8 && !p.ends[1].nat.held
+            }
+            now += ROUNDS_AT_ONCE * ROUND_EVERY
+        }
+        // Then a new one each ms for a minute, with other addresses, and after a rest one each 50 ms, which is time for a second question.
+        for (gap, questions) in [(1u64, 1u64), (50, 2)] {
+            let asked = 0u64
+            p.ends[1].nat.todo.clear()
+            for k in 0..60_000u64 {
+                now += MS
+                if now >= p.ends[1].nat.at { p.ends[1].nat.tick(now) }
+                asked += p.ends[1].nat.todo.len()
+                p.ends[1].nat.todo.clear()
+                if k % gap == 0 {
+                    round += 1
+                    for i in 0..8u64 { p.ends[1].on_reach_out(round, end_at(200 + (k * 8 + i) % 60_000), now)? }
+                }
+                asked += p.ends[1].nat.todo.len()
+                p.ends[1].nat.todo.clear()
+            }
+            assert asked >= 8 * (ROUNDS_AT_ONCE + 10) && asked <= 8 * questions * (ROUNDS_AT_ONCE + 12)
+            if gap == 1 { now += ROUNDS_AT_ONCE * ROUND_EVERY }
+        }
+        // The last one still gets its turn.
+        now = p.ends[1].nat.at
+        p.ends[1].nat.tick(now)
+        assert p.ends[1].nat.round == round && p.ends[1].nat.todo.len() == 8 && !p.ends[1].nat.held
+    }
+}
+
+test "a round that waits for its turn finds the path when it comes" {
+    provide { bquic.native.Native } {
+        let p = web(TransportConfig { max_peer_addresses: 8, ..several() })?
+        defer p.part()
+        p.run(1_000)?
+        p.ends[1].add_address(end_at(40))?
+        p.ends[0].add_address(end_at(3))?
+        for _ in 0..ROUNDS_AT_ONCE {
+            p.ends[0].reach_out(p.now)?
+            p.run(30)?
+        }
+        // Only now the client names the address where a path can be found.
+        p.ends[0].add_address(end_at(2))?
+        p.ends[0].reach_out(p.now)?
+        p.run(1_000)?
+        assert p.ends[1].nat.held && !p.told.contains(.PathOpened { id: 1 })
+        p.run(5_000)?
+        assert p.told.contains(.PathOpened { id: 1 })
+    }
+}
+
+test "no address of a client is asked before the client's own is proven" {
+    provide { bquic.native.Native } {
+        for proven in [true, false] {
+            let p = web(TransportConfig { max_peer_addresses: 8, ..several() })?
+            defer p.part()
+            p.run(1_000)?
+            p.ends[1].ways[0].proven = proven
+            p.ends[1].on_reach_out(1, end_at(100), p.now)?
+            let (out, asked) = (std.bytes.Bytes.new(), false)
+            for _ in 0..20u64 {
+                out.clear()
+                if p.ends[1].write_packet(mut out, p.now)? == 0 { break }
+                if p.ends[1].addressed().1 == end_at(100) { asked = true }
+            }
+            assert asked == proven
+        }
+    }
 }
 
 test "a client that gets no path says once what keeps it" {
