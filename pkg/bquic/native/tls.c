@@ -333,6 +333,9 @@ static int is_plain(X509_CRL *list) {
     int fine = of ? of->indirectCRL <= 0 && !of->onlysomereasons && of->onlyattr <= 0 && kinds <= 1 && (kinds || of->distpoint) : crit == -1;
     ISSUING_DIST_POINT_free(of);
     if (X509_CRL_get_ext_by_NID(list, NID_delta_crl, -1) >= 0) return 0;
+    /* 0: a date that it cannot read. */
+    const ASN1_TIME *until = X509_CRL_get0_nextUpdate(list);
+    if (!X509_cmp_current_time(X509_CRL_get0_lastUpdate(list)) || (until && !X509_cmp_current_time(until))) return 0;
     while (fine && (at = X509_CRL_get_ext_by_critical(list, 1, at)) >= 0) {
         int nid = OBJ_obj2nid(X509_EXTENSION_get_object(X509_CRL_get_ext(list, at)));
         fine = nid == NID_issuing_distribution_point || nid == NID_authority_key_identifier;

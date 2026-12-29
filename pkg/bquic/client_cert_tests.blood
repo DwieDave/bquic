@@ -1031,3 +1031,22 @@ test "whoever a list names is refused, whichever certificate of its signer the l
         assert dbg(wrong).is_empty()
     }
 }
+
+test "a list whose dates OpenSSL cannot read is not taken" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let now = std.sys.Clock.wall().ns
+        let (yesterday, tomorrow) = (moment(now - DAY * 1_000_000_000), moment(now + DAY * 1_000_000_000))
+        let wrong: Vec<str> = []
+        // Without seconds, with another time zone, and no date at all: all signed.
+        for (what, date) in [("short", der(23, [b"2601010000Z"])), ("zone", der(23, [b"260101000000+0100"])), ("words", der(23, [b"some other day"]))] {
+            for first in [true, false] {
+                let (from, until) = (if first { date.clone() } else { yesterday.clone() }, if first { tomorrow.clone() } else { date.clone() })
+                let listed = der(48, [der(48, [der(2, [[ME]]).view_of(), yesterday.view_of()]).view_of()])
+                let body = der(48, [der(48, [der(6, [[43, 101, 112]]).view_of()]).view_of(), name_of(ROOT_A).view_of(), from.view_of(), until.view_of(), listed.view_of()])
+                let got = named_in(both(list_of(ROOT_A, NOBODY, 3, DAY), pem("X509 CRL", signed_by(ROOT_A, body.view_of()).view_of())))?
+                if !(got is .Unusable) { wrong.push("$what, first ${first}: $got") }
+            }
+        }
+        assert dbg(wrong).is_empty()
+    }
+}
