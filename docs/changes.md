@@ -1,6 +1,8 @@
 # Changes
 
-## Not released yet
+## 0.3.7, 29 December 2026
+
+Take it if your program looks by the clock whether its network changed. No program has to change for it.
 
 ### New
 

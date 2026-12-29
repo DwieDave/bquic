@@ -1,6 +1,6 @@
 # What is proved, and what is not
 
-At 0.3.6.
+At 0.3.7.
 
 ## Proved
 
@@ -20,6 +20,7 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 | Whoever is reached by a goodbye hears it, and nobody says it more than three times unasked | two connections in one test program, on lines that lose and break off, with programs that stop and sockets that refuse: 400 runs by chance in each test run. A client that closes while the server is not at work was tried over UDP on 127.0.0.1 |
 | The application's own check | two connections in one test program: yes, no, no answer, an answer too late, over bad lines, after a ticket. A server that waits holds 16 packets of a client that sends without end, and a client that is refused gets no ticket, no token and no address |
 | It works in the simulator of an iPhone | [`examples/ios`](../examples/ios/ios.blood) in an iPhone 17 Pro with iOS 27.3, simulated: a handshake with a certificate and 4 MB there and back between two sockets on 127.0.0.1, a root that did not sign it, and a connection with keys alone. `blood test` cannot run there, so the tests themselves did not |
+| `network_news` has something to read when it should | a small C program around `udp.c`: on Linux on arm64 a new address on the loopback interface came through as two messages, one for the address and one for its route. On macOS and in the iPhone's simulator we changed nothing, but asked the system for a route, which it tells every such socket, and that came through. Nothing else did, in 25 s on a Mac that was left alone |
 | It speaks with ngtcp2 1.27.0 | `tools/interop/run.sh`, with biroh's package `quic` around ngtcp2, both ends in one program, on macOS and not in the CI. Either side calls: handshakes with and without Retry, streams over a bad line, long packets, datagrams, key updates, closing. Six tests of six. No 0-RTT |
 | It can stand in for the package `quic` around ngtcp2 that biroh has | that package's own tests, from biroh v0.2.1, in `pkg/bquic/from_quic` and `pkg/bquic/live`. What still differs is in [`CONTRACT.md`](../pkg/bquic/CONTRACT.md) |
 | It carries a stream and key presses together, with bquic at both ends and with iroh at either | `bquic.speed` through biroh's `line.c`, which delays packets between two programs on one Mac. One run of each, so it says that it works and not how well |
@@ -58,7 +59,7 @@ Found by reading noq's tests and its functions. It waits for a decision:
 
 - **Speed:** measured at 0.1.0, and on one Mac only: from memory to memory, one stream without sockets, against biroh's binding of ngtcp2 (`tools/interop/run.sh … speed`), and over UDP on loopback through `line.c`, against iroh 1.7.0 and that binding. Beside iroh 1.7.0, both with their default, CUBIC, on seven simulated lines and on a busy Mac: of 21 rows, which are the stream, the median and the slowest key press on each line, bquic was ahead in 10, level in 11 and behind in none. Each row is 18 to 30 pairs run at the same moment. Ahead or behind takes a clear sign over the pairs and a median difference of at least 0.5 %; that least difference was added after the first rows, when a stream had been behind by 0.00 %. On a quiet Mac 0.1.2 was measured once, over UDP on loopback with no line between and through biroh, in ten rounds. Beside iroh 1.7.0 it was ahead in all ten on every row: a key beside a stream came back in 0.32 ms in the median, with iroh in 2.8, and the stream carried 1,078 MB/s, with iroh 310. Beside biroh v0.2.2, which has ngtcp2, that key was 14 % sooner in all ten, and the stream 4 to 5 % slower in all ten: bquic looks at what came in after every burst of 64 packets, so that a key does not wait. The seven simulated lines are still to be measured on a quiet Mac. Nothing was measured over a real network. The numbers in the tests come from a simulation.
 - **Certificates of the system:** when no roots are given, the system's are taken. That they refuse a certificate of ours is tested, that they take a real server's is not.
-- **A real iPhone:** nothing ran on one. The example is built and linked for it, no more. No app was sent to Apple.
+- **A real iPhone:** nothing ran on one. The example is built and linked for it, no more. Whether an app gets a socket from `network_news` there is not known. No app was sent to Apple.
 - **Real networks:** every packet so far stayed on one machine. No real router and no real relay was in between.
 - **Other peers:** it has met iroh 1.7.0, ngtcp2 (`tools/interop`) and itself, no other QUIC implementation.
 - **Congestion marks** (ECN): `bquic.recovery` has the rules, tested by themselves, between two sockets on one machine each packet kept its mark, and iroh counted ours rightly. No router has set one.
