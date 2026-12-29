@@ -156,5 +156,20 @@ test "a buffer whose limit moves on in small steps grows in few" {
         let _ = sizes.insert(s.ring.bytes.len())
         room += 3_000
     }
-    assert s.held() > 7_990_000 && s.ring.bytes.len() < 13_000_000 && sizes.len() < 10
+    assert s.held() > 7_990_000 && s.ring.bytes.len() < 9_100_000 && sizes.len() < 22
+}
+
+test "a receiver's buffer takes at most twice what a peer has sent and nobody has read" {
+    let block = std.bytes.Bytes.zeroed(1_200)
+    for whole in [true, false] {
+        let (r, came, most) = (Receiving.new(1_250_000, 1_250_000, 0), 0u64, 0u64)
+        while came + 1_200 <= 1_250_000 {
+            // All in order, or only the last byte of each packet: the others count too, as for flow control.
+            let skip: u64 = if whole { 0 } else { 1_199 }
+            let _ = r.on_data(came + skip, block.view_of()[skip..1_200], false)?
+            came += 1_200
+            most = std.num.max(most, r.ring.bytes.len() * 1_000 / came)
+        }
+        assert most <= 2_000
+    }
 }

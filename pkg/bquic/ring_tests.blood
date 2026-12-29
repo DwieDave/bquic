@@ -45,7 +45,7 @@ test "a ring gives back what was put in, over its end and when it grows" {
     let end: u64 = 0
     while end < all.len() {
         let n = std.num.min(dice.below(5_000), all.len() - end)
-        ring.hold(end + n, 1 << 20)
+        ring.hold(end + n, 1 << 20, 8)
         ring.put(end, all.view_of()[end..end + n])
         end += n
         let at = ring.base + dice.below(end - ring.base + 1)
