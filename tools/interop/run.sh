@@ -7,7 +7,9 @@ set -eu
 quic=$(cd "$1" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# A cache of its own: a fetch with a lock this short may take packages of other projects out of the shared one.
+export BLOOD_CACHE_DIR=$(mktemp -d)
+trap 'rm -rf "$work" "$BLOOD_CACHE_DIR"' EXIT
 mkdir "$work/pkg"
 cp -R "$here/../../pkg/bquic" "$work/pkg/bquic"
 cp -R "$here/mixed" "$work/pkg/mixed"
