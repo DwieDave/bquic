@@ -18,6 +18,16 @@
 - **Packets that the own socket does not take** were lost without a word. `Burst.send_told` says how many, with the system's number for why, and so do `live.Client.unsent` and `live.Server.unsent`, which count no goodbyes and none of the short answers to strangers; `send_error` has that number after `send_one` or `send_on`.
 - `Connection.shown_certs` answers at a server too, and `live.Client` and `live.Server` have it.
 
+### Measured
+
+- Not behind 0.3.0 in any row but the one under Known, on one Mac on 29 December: with BBR over 40 s on three simulated lines, 20 pairs of runs on each; the instructions and cycles for a kilobyte, with BBR and CUBIC; and without a line between, 20 rounds with each. There BBR spreads widely: the medians were 410 MB/s against 492 of 0.3.0, and yet neither was ahead over the rounds, 8 to 11. So this shows no loss, and not that both are equally fast to the per cent. In 300 runs that said goodbye behind a full stream the other end was gone in time in every one.
+- Beside iroh 1.7.0, BBR on the same three lines: the median key press beside a stream came back sooner on all three, at 20 Mbit/s with a deep queue in 98 ms against 475. With a round trip of 100 ms the stream was 2.2 % ahead.
+
+### Known
+
+- With BBR a program takes 0.1 MB more memory at its peak than with 0.3.0, at each end: 7.0 MB where it sends, 4.1 where it receives. Why is not found yet. With CUBIC it is level.
+- **BBR's stream is behind iroh's at 20 Mbit/s:** by 3 % where the queue is deep, 5 % in an hour when the Mac was busier, and by 1.8 % where it is short. That was so with 0.3.0 too.
+
 ## 0.3.1, 29 December 2026
 
 ### New
