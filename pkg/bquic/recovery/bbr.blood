@@ -35,6 +35,8 @@ const ROOMY: f64 = 2.0
 const EMPTY_ROUNDS: u64 = 10
 /// So many packets waiting are no queue, and so many lost without one are no sign of too much.
 const FEW_PACKETS: f64 = 4.0
+/// So many packets leave in a round trip however slow the line seems.
+const LEAST_PACED: f64 = 2.0
 
 @derive(Copy, Eq, Show)
 enum Phase { Startup, Drain, Down, Cruise, Refill, Up, ProbeRtt }
@@ -343,7 +345,7 @@ fn Bbr.on_ack(mut b: Bbr, a: Ack, mut o: Orders) {
     let hurry = b.may_hurry(a.packet)
     let calm = b.bw_short == std.f64.INFINITY && !a.recovering
     let behind = calm && a.in_flight < b.pipe(b.bw, 1.0) && (b.phase is .Cruise || hurry && b.phase is .Refill | .Up)
-    b.set_rate(if !behind { b.pace } else if hurry { STARTUP_GAIN } else { UP_GAIN }, mut o)
+    b.set_rate(if !behind { b.pace } else if hurry { STARTUP_GAIN } else { UP_GAIN }, a, mut o)
     o.quantum = quantum(o.rate, a.packet)
     b.set_window(a, mut o)
 }
@@ -572,10 +574,13 @@ priv fn Bbr.check_probe_rtt_done(mut b: Bbr, a: Ack, mut o: Orders) {
 fn Bbr.wants_app_limited(b: Bbr) -> bool { b.phase is .ProbeRtt }
 
 /// [SetPacingRateWithGain]
-priv fn Bbr.set_rate(b: Bbr, gain: f64, mut o: Orders) {
+priv fn Bbr.set_rate(b: Bbr, gain: f64, a: Ack, mut o: Orders) {
     // The margin is there to drain a queue. Not in the draft: without a queue it goes.
     let rate = gain * b.bw * if b.empty { 1.0 } else { MARGIN }
-    if b.filled || rate > o.rate { o.rate = std.f64.max(rate, 1.0) }
+    // Not in the draft: two packets in a round trip always go, which is half of the least window. When all beside a single key was lost,
+    // that key passed for the speed of the line, and what the pacer then booked was waited for up to 1.7 s, though ACKs came.
+    let least = if a.smoothed > 0 { LEAST_PACED * a.packet.to_f64() * 1.0e9 / a.smoothed.to_f64() } else { 1.0 }
+    if b.filled || rate > o.rate { o.rate = std.f64.max(rate, least) }
 }
 
 /// [SetCwnd]
@@ -688,7 +693,7 @@ fn Bbr.on_restart(mut b: Bbr, a: Ack, mut o: Orders) {
     b.extra_from = a.now
     b.extra_delivered = 0
     if b.probing_bw() {
-        b.set_rate(1.0, mut o)
+        b.set_rate(1.0, a, mut o)
     } else if b.phase is .ProbeRtt {
         b.check_probe_rtt_done(a, mut o)
     }

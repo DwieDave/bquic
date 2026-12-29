@@ -323,6 +323,31 @@ test "a queue of 12 ms on a line of 100 ms is not flooded at the start" {
     assert o.bytes > 9_500_000
 }
 
+test "a key that alone gets through is not taken for the speed of the line" {
+    let p = Path.new(Config { client: true, congestion: .Bbr, seed: 11 }, 0)
+    let news = News {}
+    p.on_sent(.Initial, Packet { pn: 0, bytes: 1_200, eliciting: true, in_flight: true }, 0)
+    let now = 40 * MS
+    p.on_ack(.Initial, [Range { first: 0, last: 0 }], 0, .None, now, mut news)?
+    p.discard(.Initial, now)
+    p.confirmed()
+    let (pn, longest): (u64, u64) = (0, 0)
+    for _ in 0..40u64 {
+        // As much as may go, all of it lost, and a key behind it.
+        while p.may_send(1_200, .Bulk, now) is .Now {
+            p.on_sent(.App, Packet { pn, bytes: 1_200, eliciting: true, in_flight: true }, now)
+            pn += 1
+        }
+        p.on_sent(.App, Packet { pn, bytes: SHORT, eliciting: true, in_flight: true }, now)
+        now += 40 * MS
+        p.on_ack(.App, [Range { first: pn, last: pn }], 0, .None, now, mut news)?
+        pn += 1
+        if p.may_send(1_200, .Bulk, now) is .At { time } { longest = std.num.max(longest, time - now) }
+    }
+    // At the speed of the key alone this was 1.6 s, and it was waited for even when the rate had risen again.
+    assert longest < 80 * MS
+}
+
 test "one packet in a hundred lost: BBR keeps the line in use" {
     let bbr = run(Trial { lose: 10 })?
     let cubic = run(Trial { lose: 10, congestion: .Cubic })?
