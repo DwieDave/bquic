@@ -364,7 +364,7 @@ priv fn add_lists(ctx: std.ffi.MutPtr<u8>, pem: [u8], count: u64, loose: u32) ne
         0 => {},
         -2 => fail .InvalidConfig { detail: "a list of revoked certificates that was not signed by whom it names, or that means another certificate of its signer than you gave" },
         -3 => fail .InvalidConfig { detail: "a list of revoked certificates by somebody who is not among the roots, or a damaged one" },
-        -6 => fail .InvalidConfig { detail: "a list of revoked certificates that is not newer than another by its signer, or whose date lies ahead and that ends before the other one" },
+        -6 => fail .InvalidConfig { detail: "a list of revoked certificates that is not newer than another by its signer, or that ends before an older one which would count again then" },
         -5 => fail .InvalidConfig { detail: "a list of revoked certificates that says only a part, as a delta list does, or has something in it that nobody here knows" },
         -4 => fail .InvalidConfig { detail: "more or fewer lists of revoked certificates than there have to be" },
         _ => fail .InvalidConfig { detail: "no list of revoked certificates, a damaged one, or something else in the same file" },

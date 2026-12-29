@@ -411,14 +411,17 @@ enum { BOTH, FIRST, SECOND, NEITHER };
 
 /* Which of two lists counts. BOTH when they have nothing to do with each other, or while the newer one's date lies ahead. NEITHER when
  * nobody can say, or when the older one would count again after that. `key` signed `a`; without one, for nobody here knows the
- * signer, go by what the lists say of it. */
+ * signer, go by what the lists say of it. When only one says something they may be by the same: then no list goes.
+ * note: a signature is checked for each two lists, so 100 by one signer in a file take a second. */
 static int which_counts(X509_CRL *a, X509_CRL *b, EVP_PKEY *key) {
     if (!X509_CRL_match(a, b) || X509_CRL_cmp(a, b) || !says_the_same(a, b, NID_issuing_distribution_point)) return BOTH;
-    if (key ? X509_CRL_verify(b, key) != 1 : !says_the_same(a, b, NID_authority_key_identifier)) return BOTH;
+    int says_a = X509_CRL_get_ext_by_NID(a, NID_authority_key_identifier, -1) >= 0;
+    int doubt = !key && says_a != (X509_CRL_get_ext_by_NID(b, NID_authority_key_identifier, -1) >= 0);
+    if (key ? X509_CRL_verify(b, key) != 1 : !doubt && !says_the_same(a, b, NID_authority_key_identifier)) return BOTH;
     int newer = ASN1_TIME_compare(X509_CRL_get0_lastUpdate(a), X509_CRL_get0_lastUpdate(b));
     if (newer != 1 && newer != -1) return NEITHER;
     X509_CRL *last = newer == 1 ? a : b, *first = newer == 1 ? b : a;
-    if (X509_cmp_current_time(X509_CRL_get0_lastUpdate(last)) < 0) return newer == 1 ? FIRST : SECOND;
+    if (!doubt && X509_cmp_current_time(X509_CRL_get0_lastUpdate(last)) < 0) return newer == 1 ? FIRST : SECOND;
     const ASN1_TIME *end = X509_CRL_get0_nextUpdate(last), *before = X509_CRL_get0_nextUpdate(first);
     return end && (!before || ASN1_TIME_compare(end, before) < 0) ? NEITHER : BOTH;
 }

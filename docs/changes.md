@@ -4,7 +4,7 @@
 
 ### Look at your code
 
-- More lists of revoked certificates are refused, also in `revoked_pem` and `client_revoked_pem`, so a program that started with 0.3.1 may fail with `InvalidConfig` at its start: two different lists by the same signer with the same date, and a list whose date lies ahead and that ends before an older one. `add_revoked` also refuses a list that is older than the one that counts; before, it took such a list, which then counted for nobody. The same list may come again.
+- More lists of revoked certificates are refused, also in `revoked_pem` and `client_revoked_pem`, so a program that started with 0.3.1 may fail with `InvalidConfig` at its start: two different lists by the same signer with the same date, and a list whose date lies ahead and that ends before an older one; with `unknown_signers_unchecked` also one that ends before an older one when only one of the two names its signer's key. `add_revoked` also refuses a list that is older than the one that counts; before, it took such a list, which then counted for nobody. The same list may come again.
 
 ### Mended
 
