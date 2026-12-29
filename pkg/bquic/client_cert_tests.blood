@@ -1200,3 +1200,34 @@ test "a server that checks no certificate and has nobody to ask is a mistake" {
         match try ServerTlsCtx.new(ServerConfig { client_ca_pem: .Some(root_pem(ROOT_A)), ..server.clone() }) { .Ok(c) => { c.close(); assert false }, .Err(e) => assert e is .InvalidConfig { .. } }
     }
 }
+
+test "iroh's relay, whose authority gives no list, is taken only when we were told so" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let named = peer_path()
+        assert is_there(named)
+        let .Some(path) = named else { return }
+        // iroh's endpoints have keys and no certificates. Its relay has one, for QUIC too.
+        let child = start(path, ["serve", "--relay", "--tls"])?
+        defer child.abort()
+        let (seen, pin): (std.bytes.Bytes, [u8; 32]) = (std.bytes.Bytes.new(), [0; 32])
+        let _ = std.enc.hex_decode(said(mut child, mut seen, "pin")?, mut pin)?
+        let to = std.sys.SocketAddr.localhost(std.num.parse_u64(said(mut child, mut seen, "quic")?)?.to_u16())
+        for (lists, without, own_only, taken) in [(false, false, false, true), (true, false, false, false), (true, false, true, false), (true, true, false, true)] {
+            let fd = udp()?
+            defer close(move fd)
+            tune(fd)
+            let config = ClientConfig { alpn: ["/iroh-qad/0"], ca_pem: .Some(root_pem(ROOT_A)), without_list_accepted: without, issuers_not_looked_up: own_only }
+            if lists { config.revoked_pem = .Some(list_pem(ROOT_A, NOBODY, DAY)) }
+            let ctx = ClientTlsCtx.new(config)?
+            defer ctx.close()
+            ctx.pin_ca(pin)?
+            let c = Connection.client_with_tls(ctx, "127.0.0.1", TransportConfig {}, place(fd)?, to, std.sys.Clock.now())?
+            defer c.destroy()
+            let (b, until, why) = (Burst.new(), std.sys.Clock.now() + 5_000_000_000, "")
+            while !c.is_handshake_completed() && why == "" && std.sys.Clock.now() < until {
+                pump(mut c, fd, fd, mut b) catch { Error.TlsError { detail } => why = detail, e => fail e }
+            }
+            assert c.is_handshake_completed() == taken && why.contains("unable to get certificate CRL") == !taken
+        }
+    }
+}

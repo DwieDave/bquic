@@ -1,0 +1,11 @@
+/// bquic's end of the comparison with noq, see run.sh beside.
+Package {
+    name: "noq_end"
+    entry: "noq_end.main"
+    deps: [
+        Dep { name: "bquic", caps: [], allow_ffi: true }
+        Dep { name: "bquic.wire", caps: [], allow_ffi: true }
+        Dep { name: "bquic.live", caps: [.Clock, .Net], allow_ffi: true }
+        Dep { name: "bquic.native", caps: [], allow_ffi: true }
+    ]
+}

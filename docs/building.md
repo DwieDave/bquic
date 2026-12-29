@@ -42,4 +42,4 @@ IROH_INTEROP=…/biroh/pkg/iroh/interop/target/release/iroh-interop blood test
 
 Build it from the commit that `PEER_COMMIT` in [`ci.yml`](../.github/workflows/ci.yml) names, or a later one.
 
-`tools/interop/run.sh` tests bquic against ngtcp2, on macOS.
+`tools/interop/run.sh` tests bquic against ngtcp2, on macOS. `tools/interop/noq/run.sh` compares whom bquic and noq let in by certificates and by lists of those that were taken back. It needs Rust and is not in the CI.

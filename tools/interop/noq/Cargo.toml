@@ -1,0 +1,14 @@
+# A tool for tests, no part of the packages: noq 1.7.0, the QUIC of iroh 1.7.0, with certificates. iroh's own endpoints use keys only.
+[package]
+name = "noq-certs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+noq = { version = "=1.7.0", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
