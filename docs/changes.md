@@ -1,6 +1,8 @@
 # Changes
 
-## 0.3.3, not released yet
+## 0.3.3, 29 December 2026
+
+Take it if you use direct paths, that is `max_peer_addresses` above 0. No program has to change for it.
 
 ### New
 
@@ -10,6 +12,10 @@
 
 - **Direct paths:** when the server's address reached the client only after `reach_out`, because packets were lost or the server learned it late, that round did not ask it, and no path was found until the application began another. Now it joins the round under way, as with noq, also when the client knew no address at all before.
 - **Direct paths:** a server keeps its own pace when it asks the addresses of a client: five rounds at once, then one every 5 s. A round that comes sooner waits for its turn. For a client's application [`CONTRACT.md`](../pkg/bquic/CONTRACT.md) says how often to call `reach_out`.
+
+### Measured
+
+- Nothing again: what a stream or a key press runs through is as in 0.3.2, so its numbers stand.
 
 ## 0.3.2, 29 December 2026
 
@@ -38,6 +44,7 @@
 
 - With BBR a program takes 0.1 MB more memory at its peak than with 0.3.0, at each end: 7.0 MB where it sends, 4.1 where it receives. Why is not found yet. With CUBIC it is level.
 - **BBR's stream is behind iroh's at 20 Mbit/s:** by 3 % where the queue is deep, 5 % in an hour when the Mac was busier, and by 1.8 % where it is short. That was so with 0.3.0 too.
+- **Only with direct paths, that is with `max_peer_addresses` above 0; it is 0 by default:** a client could make a server send short packets to addresses of the client's choice, also inside the server's own network, and as often as it liked. The client had to finish the handshake first, and it did not learn what came back to the server. Mended in 0.3.3. All versions before that have it. Until you have 0.3.3, set `max_peer_addresses` to 0 on a server that strangers can call.
 
 ## 0.3.1, 29 December 2026
 
