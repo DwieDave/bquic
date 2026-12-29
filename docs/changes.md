@@ -21,7 +21,7 @@
 ### Measured
 
 - Not behind 0.3.0 in any row but the one under Known, on one Mac on 29 December: with BBR over 40 s on three simulated lines, 20 pairs of runs on each; the instructions and cycles for a kilobyte, with BBR and CUBIC; and without a line between, 20 rounds with each. There BBR spreads widely: the medians were 410 MB/s against 492 of 0.3.0, and yet neither was ahead over the rounds, 8 to 11. So this shows no loss, and not that both are equally fast to the per cent. In 300 runs that said goodbye behind a full stream the other end was gone in time in every one.
-- Beside iroh 1.7.0, BBR on the same three lines: the median key press beside a stream came back sooner on all three, at 20 Mbit/s with a deep queue in 98 ms against 475. With a round trip of 100 ms the stream was 2.2 % ahead.
+- Beside iroh 1.7.0 with its default, CUBIC, our BBR on the same three lines: the median key press beside a stream came back sooner on all three, at 20 Mbit/s with a deep queue in 98 ms against 475. With a round trip of 100 ms the stream was 2.2 % ahead.
 
 ### Known
 
