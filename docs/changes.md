@@ -1,10 +1,17 @@
 # Changes
 
-## Not released yet
+## 0.3.4, 29 December 2026
+
+Take it on macOS and iOS if you use `beside`; biroh does. No program has to change for it.
 
 ### Mended
 
+- **macOS and iOS:** a socket from `beside` could end the whole program. Once it takes nothing more, because somebody shut it down for writing, the next packet sent on it raised SIGPIPE. Now that send fails like any other, and `send_on` says false. All versions before have it. Whether iOS shuts down the sockets of an app that sleeps, we have not seen.
 - **Direct paths:** the first address that a round gets is asked at once. In 0.3.3 one that came after `reach_out` waited for the round's next turn, 33 ms at first and up to 2 s later on, also when that round had asked nobody yet. Later ones still wait for the turn, for the server is not to set the pace.
+
+### Measured
+
+- Nothing again: what a stream or a key press runs through is as in 0.3.3, so its numbers stand.
 
 ## 0.3.3, 29 December 2026
 

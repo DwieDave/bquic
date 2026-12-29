@@ -200,6 +200,24 @@ test "a socket beside another gets the packets of its one peer, the other those 
     }
 }
 
+test "a socket beside another that takes nothing more says so, and does not end the program" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (shared, p) = (udp()?, udp()?)
+        defer {
+            close(move shared)
+            close(move p)
+        }
+        // On Linux there is none.
+        let .Some(own) = move beside(shared, place(p)?) else { return }
+        defer close(move own)
+        std.sys.Net.shutdown_write(own)?
+        assert !packets([5], place(p)?).send_on(own, 0, 1)
+        assert !packets([5, 5, 3], place(p)?).send_on(own, 0, 3)
+        let sent = try std.sys.Net.send_to(own, place(p)?, "x")
+        assert sent.is_err()
+    }
+}
+
 test "a socket says at which address it is, and from which the system would send" {
     provide { bquic.native.Native, std.sys.Host } {
         for at in [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0)] {

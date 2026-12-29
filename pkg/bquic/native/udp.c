@@ -194,7 +194,9 @@ int32_t bquic_udp_beside(int32_t fd, const bq_addr *remote) {
     }
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return -1;
+    /* Without SO_NOSIGPIPE, sending on a socket that takes nothing more ends the program. */
     int ok = fcntl(s, F_SETFD, FD_CLOEXEC) == 0 && fcntl(s, F_SETFL, O_NONBLOCK) == 0
+        && setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) == 0
         && setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) == 0
         && (all || setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) == 0);
     ok = ok && bind(s, (struct sockaddr *)&at, sizeof(at)) == 0;
