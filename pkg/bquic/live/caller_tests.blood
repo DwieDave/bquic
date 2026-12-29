@@ -338,11 +338,16 @@ test "a server reads the certificate of its client" {
 
 test "a client whose socket takes nothing knows why" {
     provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
-        // Nobody has allowed this socket to speak to all: EACCES.
-        let c = begin(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([255, 255, 255, 255]), 9), test_client_cfg(bquic.TransportConfig {}, ["h3"]))?
+        // Nobody has allowed this socket to speak to all. Each system has its own number for that: a plain send says which.
+        let all = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([255, 255, 255, 255]), 9)
+        let c = begin(all, test_client_cfg(bquic.TransportConfig {}, ["h3"]))?
         defer c.destroy()
+        let why = match try std.sys.Net.send_to(c.port.fd, all, b"x") {
+            .Ok(_) => 0i32
+            .Err(e) => match e.kind { .Denied => 13i32, .Other { code } => code, _ => 0i32 }
+        }
         c.drive_once(0)?
-        assert c.unsent().packets > 0 && c.unsent().error == 13
+        assert why > 0 && c.unsent().packets > 0 && c.unsent().error == why
         let s = server_with(false, std.u64.MAX)?
         defer s.close()
         let d = client_of(s)?

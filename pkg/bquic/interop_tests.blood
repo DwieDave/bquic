@@ -568,12 +568,11 @@ test "iroh lives with the settings that we choose, and keeps to a window that ch
     }
 }
 
-test "iroh acknowledges as often as we ask, and its searches ask us to answer at once" {
+test "iroh acknowledges as rarely as we ask, and its searches ask us to answer at once" {
     provide { std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }
-        let acks: Vec<u64> = []
         for wish in [Option<AckFrequency>.None, .Some(AckFrequency { threshold: 100, reorder: 0 })] {
             let child = start(path, ["serve"])?
             defer child.abort()
@@ -585,10 +584,10 @@ test "iroh acknowledges as often as we ask, and its searches ask us to answer at
             tune(fd)
             let ctx = ClientTlsCtx.with_raw_key(raw_key(1, "interop/1"), id)?
             defer ctx.close()
-            let c = Connection.client_with_tls(ctx, "", TransportConfig { ack_frequency: wish }, place(fd)?, to, std.sys.Clock.now())?
+            let c = Connection.client_with_tls(ctx, "", TransportConfig { ack_frequency: wish, qlog: .Some(Qlog {}) }, place(fd)?, to, std.sys.Clock.now())?
             defer c.destroy()
             let (b, back, ended, much) = (Burst.new(), std.bytes.Bytes.new(), false, std.bytes.Bytes.zeroed(300_000))
-            let until = std.sys.Clock.now() + 10_000_000_000
+            let until = std.sys.Clock.now() + 20_000_000_000
             while !c.is_handshake_completed() && std.sys.Clock.now() < until { pump(mut c, fd, fd, mut b)? }
             let stream = c.open_bidi_stream()?
             let _ = c.stream_write(stream, much.view_of(), true)?
@@ -600,9 +599,27 @@ test "iroh acknowledges as often as we ask, and its searches ask us to answer at
             let s = c.stats()
             assert c.takes_wishes() && s.frames_recv.immediate_ack > 0 && s.frames_sent.immediate_ack > 0
             assert (s.frames_sent.ack_frequency > 0) == wish.is_some() && c.rhythm.settled == wish.is_some()
-            acks.push(s.frames_recv.acks)
+            // Four packets at a time, and nothing else is under way. By itself iroh answers every second one at once, and its ACKs say
+            // that it did not hold them back. With our wish none is here before the 25 ms are over. A slow machine changes neither.
+            let (more, quick, log) = (c.open_bidi_stream()?, 0u64, std.bytes.Bytes.new())
+            let _ = c.take_qlog(mut log)
+            log.clear()
+            for _ in 0..20 {
+                while c.path_stats(0) is .Some(p) && p.bytes_in_flight > 0 && std.sys.Clock.now() < until { pump(mut c, fd, fd, mut b)? }
+                let (from, sent) = (std.sys.Clock.now(), c.stats().pkt_sent)
+                let _ = c.stream_write(more, much.view_of()[0..4_500], false)?
+                while c.path_stats(0) is .Some(p) && (c.stats().pkt_sent < sent + 4 || p.bytes_in_flight > 0) && std.sys.Clock.now() < until { pump(mut c, fd, fd, mut b)? }
+                assert std.sys.Clock.now() < until
+                if std.sys.Clock.now() - from < 25_000_000 { quick += 1 }
+            }
+            let _ = c.take_qlog(mut log)
+            let at_once: u64 = 0
+            for line in log.to_str()?.lines() {
+                let held = line.split("\"ack_delay\":")
+                if line.contains("quic:packet_received") && held.len() > 1 && std.num.parse_u64(held[1].split(".")[0])? < 10 { at_once += 1 }
+            }
+            if wish.is_some() { assert quick == 0 } else { assert at_once > 0 }
         }
-        assert 2 * acks[1] < acks[0]
     }
 }
 
