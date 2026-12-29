@@ -191,17 +191,34 @@ pub fn Burst.receive(mut b: Burst, fd: std.os.Fd) needs { bquic.native.Native } 
     for i in 0..b.len { b.sizes[i] = std.num.min(b.sizes[i], SLOT.to_u32()) }
 }
 
+/// Packets that a socket did not take. They are lost, as any packet can be, and the connection sends again what was in them.
+@derive(Copy, Eq, Show)
+pub struct Unsent {
+    pub packets: u64 = 0,
+    /// The system's number (errno) for the last of them; 0 when it gave none.
+    pub error: i32 = 0,
+}
+
+/// The same for `send_one` and `send_on`, right after one of them was false: the system's number for that.
+pub fn send_error() -> i32 needs { bquic.native.Native } { bquic.native.Native.udp_send_error() }
+
 /// Sends packets `i` to `i + n`, which all go to the address of the first, over `fd` as for `receive`. One that
 /// can't go, being too long or without room, is lost, and those after it still have their turn. They leave from the address
 /// that their path has, unless that is 0.0.0.0 or [::].
-pub fn Burst.send(b: Burst, fd: std.os.Fd, i: u64, n: u64) needs { bquic.native.Native } {
-    let (to, from) = (b.addrs[i], b.locals[i])
+pub fn Burst.send(b: Burst, fd: std.os.Fd, i: u64, n: u64) needs { bquic.native.Native } { let _ = b.send_told(fd, i, n) }
+
+/// Like `send`, and says what the socket did not take. A buffer that is full does that now and then. When it goes on, the number
+/// says why, such as that no way leads there.
+pub fn Burst.send_told(b: Burst, fd: std.os.Fd, i: u64, n: u64) -> Unsent needs { bquic.native.Native } {
+    let (to, from, lost) = (b.addrs[i], b.locals[i], Unsent {})
     let (at, end) = (i, i + n)
     while at < end {
         let sent = std.ffi.CSize.from_u64(0)
         let _ = bquic.native.Native.udp_send_batch(fd.borrow().raw_fd(), mut to, mut from, b.piece(at, end - at), b.sizes.view_of()[at..end], std.ffi.CSize.from_u64(end - at), mut sent)
+        if sent.to_u64() == 0 { lost = Unsent { packets: lost.packets + 1, error: send_error() } }
         at += std.num.max(sent.to_u64(), 1)
     }
+    lost
 }
 
 /// Sends one packet that no connection wrote, such as `Caller.refuse` or `write_version_negotiation` gives, over `fd` as for

@@ -91,6 +91,8 @@ pub fn Server.bind(local: std.sys.SocketAddr, config: bquic.ServerConfig) -> Ser
 
 pub fn Server.local_addr(s: Server) -> std.sys.SocketAddr { s.port.here }
 
+/// See `Client.unsent`. For all clients together.
+pub fn Server.unsent(s: Server) -> bquic.Unsent { s.port.unsent }
 pub fn Server.next_event(mut s: Server) -> Option<ServerEvent> { s.events.pop_front() }
 
 fn Server.tell(mut s: Server, e: ServerEvent) {

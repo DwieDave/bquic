@@ -36,7 +36,7 @@ Package {
             "bquic_tune_udp_fd",
             "bquic_udp_beside",
             "bquic_peer_of_fd",
-            "bquic_udp_send_batch",
+            "bquic_udp_send_batch", "bquic_udp_send_error",
             "bquic_udp_recv_batch",
             "bquic_udp_send_each",
             "bquic_udp_recv_each",

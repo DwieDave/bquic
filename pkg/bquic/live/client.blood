@@ -18,6 +18,8 @@ linear struct Port {
     got: bquic.Burst,
     /// The last `flush` left something for the next.
     more: bool = false,
+    /// What the socket did not take since the beginning.
+    unsent: bquic.Unsent = bquic.Unsent {},
 }
 
 /// `tells_local`: as for `bquic.tune`.
@@ -56,7 +58,8 @@ fn Port.flush(mut p: Port, mut c: bquic.Connection, now: u64) needs { bquic.nati
     let i: u64 = 0
     while i < p.out.len() {
         let n = p.out.alike(i)
-        p.out.send(p.fd, i, n)
+        let lost = p.out.send_told(p.fd, i, n)
+        if lost.packets > 0 { p.unsent = bquic.Unsent { packets: p.unsent.packets + lost.packets, error: lost.error } }
         i += n
     }
 }
@@ -102,6 +105,9 @@ pub fn Client.peer_certs(c: Client) -> Vec<std.bytes.Bytes> needs { bquic.native
 pub fn Client.shown_certs(c: Client) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } { c.conn.shown_certs() }
 pub fn Client.stats(c: Client) -> bquic.ConnStats { c.conn.stats() }
 pub fn Client.remote_params(c: Client) -> Option<bquic.RemoteParams> { c.conn.remote_params() }
+/// How many packets our own socket did not take so far, without goodbyes, and why not the last of them. When all are lost there, nobody
+/// is reached, and the connection only learns that nobody answers.
+pub fn Client.unsent(c: Client) -> bquic.Unsent { c.port.unsent }
 pub fn Client.is_closed(c: Client) -> bool { c.conn.is_closed() }
 pub fn Client.close_info(c: Client) -> Option<bquic.CloseInfo> { c.conn.close_info() }
 pub fn Client.max_datagram_size(c: Client) -> u64 { c.conn.max_datagram_size() }

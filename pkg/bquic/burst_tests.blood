@@ -94,6 +94,23 @@ test "a packet that can't go takes none of the others along" {
     }
 }
 
+test "whoever sends learns how many packets the socket did not take, and why" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (from, to) = (udp()?, udp()?)
+        defer close(move from)
+        defer close(move to)
+        assert packets([1_200, 300], place(to)?).send_told(from, 0, 2) == Unsent {}
+        let (long, denied): (i32, i32) = (if std.os.linux() { 90i32 } else { 40i32 }, 13)
+        // EMSGSIZE: no UDP packet is as long as the second and the last.
+        assert packets([1_200, 65_535, 300, 400, 65_520], place(to)?).send_told(from, 0, 5) == Unsent { packets: 2, error: long }
+        // EACCES: nobody has allowed this socket to speak to all.
+        let all = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([255, 255, 255, 255]), 9)
+        assert packets([5, 5, 3], all).send_told(from, 0, 3) == Unsent { packets: 3, error: denied }
+        assert !send_one(from, "x", place(from)?, all) && send_error() == denied
+        assert send_one(from, "x", place(from)?, place(to)?)
+    }
+}
+
 test "no packet is cut in pieces on its way" {
     // Linux' own loopback takes every packet whole.
     if !(std.os.target() is .MacOs) { return }

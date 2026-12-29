@@ -352,7 +352,7 @@ static size_t bq_piece(const uint32_t *lens, size_t count, size_t *len) {
 }
 #endif
 
-int32_t bquic_udp_send_batch(
+static int32_t bq_send_batch(
     int32_t fd,
     const bq_addr *remote,
     const bq_addr *local,
@@ -455,6 +455,18 @@ int32_t bquic_udp_send_batch(
     return bquic_udp_send_each(fd, remote, buf, lens, count, sent_out);
 #endif
 }
+
+static _Thread_local int bq_send_errno;
+
+int32_t bquic_udp_send_batch(int32_t fd, const bq_addr *remote, const bq_addr *local, const uint8_t *buf, const uint32_t *lens, size_t count, size_t *sent_out) {
+    errno = 0;
+    int32_t rc = bq_send_batch(fd, remote, local, buf, lens, count, sent_out);
+    if (sent_out && *sent_out == 0) bq_send_errno = errno;
+    return rc;
+}
+
+/* The errno of the last call in this thread that sent nothing. */
+int32_t bquic_udp_send_error(void) { return bq_send_errno; }
 
 #ifdef __linux__
 /* The room for a piece, of which none is lost then, and into how many packets Linux lets one be cut (UDP_MAX_SEGMENTS). */
