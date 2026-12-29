@@ -1,6 +1,6 @@
 # Changes
 
-## Next
+## 0.3.2, 29 December 2026
 
 ### Look at your code
 
