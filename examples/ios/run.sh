@@ -16,6 +16,16 @@ build() { # Blood's target, clang's, SDK, folder of the libraries
     clang -std=c11 -Wall -Wextra -O2 -target "$2" -isysroot "$3" -I "$work" examples/ios/main.c "$work/$1.a" "$4/libssl.a" "$4/libcrypto.a" -o "$work/$1"
 }
 build ios-arm64 arm64-apple-ios17.4 "$BLOOD_IOS_SDK" "$native/ios/lib"
+
+# What the whole program asks the system for has to be in the SDK's headers, see README.md in pkg/bquic/native for what this misses.
+# The compiler puts in the names of the first pattern itself.
+export LC_ALL=C
+nm -u "$work/ios-arm64" | sed 's/^ *//; s/^_//' | grep -vxE '__stack_chk_(fail|guard)|__chkstk_darwin|_tlv_bootstrap|dyld_stub_binder|bzero|__[a-z]+_chk' | sort -u > "$work/wants"
+[ -s "$work/wants" ] || { echo "no symbols found to check" >&2; exit 1; }
+grep -rhoE '[A-Za-z_][A-Za-z0-9_]*' "$BLOOD_IOS_SDK/usr/include" | sort -u > "$work/public"
+comm -23 "$work/wants" "$work/public" > "$work/hidden"
+[ ! -s "$work/hidden" ] || { echo "in no header of the system:" >&2; cat "$work/hidden" >&2; exit 1; }
+
 build ios-sim-arm64 arm64-apple-ios17.4-simulator "$BLOOD_IOS_SIMULATOR_SDK" "$native/ios-sim/lib"
 [ $# -ge 1 ] || exit 0
 
