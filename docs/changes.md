@@ -1,6 +1,8 @@
 # Changes
 
-## Not released yet
+## 0.3.6, 29 December 2026
+
+Take it if you call many peers with a raw key, or change a server's certificate while it runs. No program has to change for it.
 
 ### New
 

@@ -374,8 +374,8 @@ pub fn Server.add_revoked(mut s: Server, pem: [u8], lists: u64 = 0) needs { bqui
 
 /// From now on whoever comes gets this one, such as for a new certificate, and so does a caller that still waits for your word.
 /// Connections keep theirs, also those whose handshake is not complete. All that the old one had is gone with it: its tickets, and the
-/// lists from `add_revoked`, so give the new one newer lists. If clients have
-/// to show certificates, the new one has to ask for them too (`client_ca_pem`), or nobody does any more. When this fails the server goes on with the old one, and `tls` is closed.
+/// lists from `add_revoked`, so give the new one newer lists. If clients have to show certificates, the new one has to ask for them too
+/// (`client_ca_pem`), or nobody does any more. When this fails the server goes on with the old one, and `tls` is closed.
 pub fn Server.set_tls(mut s: Server, move tls: bquic.ServerTlsCtx) needs { bquic.native.Native } fails { bquic.Error } {
     if (try tls.check_with(s.transport)) is .Err(e) {
         tls.close()
