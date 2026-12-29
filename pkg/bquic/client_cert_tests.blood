@@ -878,3 +878,86 @@ test "one bit in the name of its signer does not make a list count for nobody" {
         assert dbg(got_in) == 0
     }
 }
+
+/// An extension, for a list or for one line of it.
+priv fn extension(oid: [u8], critical: bool, value: [u8]) -> std.bytes.Bytes {
+    let yes = if critical { der(1, [[255]]) } else { std.bytes.Bytes.new() }
+    der(48, [der(6, [oid]).view_of(), yes.view_of(), der(4, [value]).view_of()])
+}
+
+/// Root a's list of yesterday, which names `ME`, with extensions for all of it and for that line.
+priv fn list_with(all: [u8], line: [u8]) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let algorithm = der(48, [der(6, [[43, 101, 112]]).view_of()])
+    let (from, until) = (moment(now - DAY * 1_000_000_000), moment(now + DAY * 1_000_000_000))
+    let more = if line.len() == 0 { std.bytes.Bytes.new() } else { der(48, [line]) }
+    let listed = der(48, [der(48, [der(2, [[ME]]).view_of(), from.view_of(), more.view_of()]).view_of()])
+    let body = der(48, [der(2, [[1]]).view_of(), algorithm.view_of(), name_of(ROOT_A).view_of(), from.view_of(), until.view_of(), listed.view_of(), der(160, [der(48, [all]).view_of()]).view_of()])
+    pem("X509 CRL", signed_by(ROOT_A, body.view_of()).view_of())
+}
+
+/// Where a list counts, in the form of RFC 5280, section 5.2.5.
+priv fn scope_of(what: [u8]) -> std.bytes.Bytes { extension([85, 29, 28], true, der(48, [what]).view_of()) }
+
+/// Those that OpenSSL has no use for, or none that it tells anybody of: each names `ME`.
+priv fn odd_lists() -> Vec<(str, std.bytes.Bytes)> needs { std.sys.Clock } {
+    // Which each list may have.
+    let number = extension([85, 29, 20], false, der(2, [[7]]).view_of())
+    let delta = both(number, extension([85, 29, 27], true, der(2, [[6]]).view_of()))
+    let indirect = scope_of([0x84, 1, 255])
+    let reasons = scope_of([0x83, 2, 6, 0x40])
+    let two = scope_of([0x81, 1, 255, 0x82, 1, 255])
+    let attributes = scope_of([0x85, 1, 255])
+    let junk = extension([85, 29, 28], true, b"junk")
+    let unknown = extension([42, 3, 4], true, der(5, []).view_of())
+    // Signed with the key of root a, but it says that another certificate of that holder has it.
+    let other = extension([85, 29, 35], false, der(48, [der(161, [der(164, [name_of(ROOT_A).view_of()]).view_of()]).view_of(), der(130, [[99]]).view_of()]).view_of())
+    // Of one line: whose certificate it is, that it is no longer on the list, and something unknown.
+    let whose = extension([85, 29, 29], true, der(48, [der(164, [name_of(ROOT_B).view_of()]).view_of()]).view_of())
+    let gone = extension([85, 29, 21], false, der(10, [[8]]).view_of())
+    [
+        ("a delta", list_with(delta.view_of(), b""))
+        ("an indirect one", list_with(indirect.view_of(), b""))
+        ("for some reasons", list_with(reasons.view_of(), b""))
+        ("only for two kinds", list_with(two.view_of(), b""))
+        ("only for attributes", list_with(attributes.view_of(), b""))
+        ("for nobody knows what", list_with(junk.view_of(), b""))
+        ("with something unknown", list_with(unknown.view_of(), b""))
+        ("by another certificate", list_with(other.view_of(), b""))
+        ("a line of somebody else's", list_with(number.view_of(), whose.view_of()))
+        ("a line that takes itself back", list_with(number.view_of(), gone.view_of()))
+        ("a line with something unknown", list_with(number.view_of(), unknown.view_of()))
+    ]
+}
+
+test "a list that OpenSSL would pass over is refused when it is loaded, and nobody on it gets in by an older one" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        let full = list_of(ROOT_A, NOBODY, 3, DAY)
+        let wrong: Vec<str> = []
+        for (what, odd) in odd_lists() {
+            for lists in [both(full, odd), both(odd, full), odd.clone()] {
+                let got = named_in(lists)?
+                if !(got is .Unusable) { wrong.push("$what: $got") }
+            }
+            let mine = try ClientTlsCtx.new(ClientConfig { alpn: ["echo"], ca_pem: .Some(root_pem(ROOT_A)), revoked_pem: .Some(both(full, odd)) })
+            if !(mine is .Err(.InvalidConfig { .. })) { wrong.push("$what: a client takes it") }
+            if move mine is .Ok(c) { c.close() }
+            // At a server that runs, too, and then all is as before.
+            let p = meet_with(ServerConfig { client_revoked_pem: .Some(full.clone()), ..server_that_asks(false) }, shows(cert(ME, ROOT_A, FOR_CLIENTS, DAY).view_of()))?
+            defer p.part()
+            if !((try p.ctx.add_revoked(odd.view_of())) is .Err(.InvalidConfig { .. })) { wrong.push("$what: a server that runs takes it") } else { p.shake_hands()? }
+        }
+        for w in wrong { let _ = dbg(w.clone()) }
+        assert wrong.is_empty()
+    }
+}
+
+test "a list with a number, or for certificates of clients and servers only, counts as ever" {
+    provide { bquic.native.Native, std.sys.Clock.Live } {
+        for all in [extension([85, 29, 20], false, der(2, [[7]]).view_of()), scope_of([0x81, 1, 255])] {
+            let reason = extension([85, 29, 21], false, der(10, [[1]]).view_of())
+            let got = named_in(both(list_of(ROOT_A, NOBODY, 3, DAY), list_with(all.view_of(), reason.view_of())))?
+            assert got is .Refused
+        }
+    }
+}

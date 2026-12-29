@@ -322,15 +322,45 @@ static int shorten_ticket(SSL *ssl, void *arg) {
     return 1;
 }
 
+/* Whether OpenSSL goes by all of `list`. It passes over a list that says only a part (what is new since another, for some reasons,
+ * for others' certificates too) or that has something critical it does not know, and over such a line. Whoever is named there would
+ * get in by an older list, and nobody would hear of it. */
+static int is_plain(X509_CRL *list) {
+    int crit = -1, at = -1;
+    ISSUING_DIST_POINT *of = X509_CRL_get_ext_d2i(list, NID_issuing_distribution_point, &crit, NULL);
+    int fine = of ? of->indirectCRL <= 0 && !of->onlysomereasons && of->onlyattr <= 0 && (of->onlyuser <= 0 || of->onlyCA <= 0) : crit == -1;
+    ISSUING_DIST_POINT_free(of);
+    if (X509_CRL_get_ext_by_NID(list, NID_delta_crl, -1) >= 0) return 0;
+    while (fine && (at = X509_CRL_get_ext_by_critical(list, 1, at)) >= 0) {
+        int nid = OBJ_obj2nid(X509_EXTENSION_get_object(X509_CRL_get_ext(list, at)));
+        fine = nid == NID_issuing_distribution_point || nid == NID_authority_key_identifier;
+    }
+    STACK_OF(X509_REVOKED) *lines = X509_CRL_get_REVOKED(list);
+    for (int i = 0; fine && i < sk_X509_REVOKED_num(lines); i++) {
+        const X509_REVOKED *line = sk_X509_REVOKED_value(lines, i);
+        ASN1_ENUMERATED *reason = X509_REVOKED_get_ext_d2i(line, NID_crl_reason, &crit, NULL);
+        fine = (reason ? ASN1_ENUMERATED_get(reason) != CRL_REASON_REMOVE_FROM_CRL : crit == -1) &&
+            X509_REVOKED_get_ext_by_critical(line, 1, -1) < 0 && X509_REVOKED_get_ext_by_NID(line, NID_certificate_issuer, -1) < 0;
+        ASN1_ENUMERATED_free(reason);
+    }
+    return fine;
+}
+
 /* 1: `list` is from whom it says, 0: it is not, -1: that is none of `store`. Of others the certificate comes with the handshake only,
  * and there OpenSSL checks it: until then nobody can tell. */
 static int is_signed(X509_STORE *store, X509_CRL *list) {
     X509_STORE_CTX *look = X509_STORE_CTX_new();
     int ok = look && X509_STORE_CTX_init(look, store, NULL, NULL) == 1;
     STACK_OF(X509) *by = ok ? X509_STORE_CTX_get1_certs(look, X509_CRL_get_issuer(list)) : NULL;
-    int n = by ? sk_X509_num(by) : 0;
+    int n = by ? sk_X509_num(by) : 0, crit = -1;
+    /* It may say which of several certificates of that name has the key. OpenSSL passes over it when that is another one. */
+    AUTHORITY_KEYID *which = X509_CRL_get_ext_d2i(list, NID_authority_key_identifier, &crit, NULL);
     if (ok) ok = n > 0 ? 0 : -1;
-    for (int i = 0; i < n && ok != 1; i++) ok = X509_CRL_verify(list, X509_get0_pubkey(sk_X509_value(by, i))) == 1;
+    for (int i = 0; i < n && ok != 1; i++) {
+        X509 *one = sk_X509_value(by, i);
+        ok = (which || crit == -1) && X509_check_akid(one, which) == X509_V_OK && X509_CRL_verify(list, X509_get0_pubkey(one)) == 1;
+    }
+    AUTHORITY_KEYID_free(which);
     sk_X509_pop_free(by, X509_free);
     X509_STORE_CTX_free(look);
     return ok;
@@ -340,7 +370,8 @@ static int is_signed(X509_STORE *store, X509_CRL *list) {
  * to be on a list of whoever signed for it, as one that is still good: without such a list, or with one that has run out, the
  * peer is refused. At any time, for the handshakes after it. 0 when it worked. If not, nothing has changed: -2 for a list that was
  * not signed by the one of `ctx`'s roots that it names, -3 for one that names none of them, unless `unchecked`, -4 when there are not
- * `count` lists (0: however many), -1 for all else, such as a file with anything but whole lists in it. */
+ * `count` lists (0: however many), -5 for one that OpenSSL would not go by, see `is_plain`, -1 for all else, such as a file with
+ * anything but whole lists in it. */
 int32_t bquic_tls_revoked(void *ctx, const uint8_t *lists, size_t len, uint64_t count, uint32_t unchecked) {
     ERR_clear_error();
     X509_STORE *store = SSL_CTX_get_cert_store(ctx);
@@ -353,7 +384,7 @@ int32_t bquic_tls_revoked(void *ctx, const uint8_t *lists, size_t len, uint64_t 
             rc = -1;
         } else {
             int by = is_signed(store, list);
-            if (by == 0) rc = -2; else if (by < 0 && !unchecked) rc = -3;
+            if (!is_plain(list)) rc = -5; else if (by == 0) rc = -2; else if (by < 0 && !unchecked) rc = -3;
         }
     }
     if (!rc && sk_X509_CRL_num(all) != blocks_of(lists, len)) rc = -1;
