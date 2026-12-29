@@ -403,7 +403,7 @@ priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.F
         .MaxPathId { max } => c.on_max_path(max)?,
         .AckFrequency { seq, most, delay, reorder } => c.on_ack_frequency(seq, most, delay, reorder, now)?,
         .ImmediateAck => c.ways[w].nums.got.hurry(now),
-        .AddAddress { seq, addr } => c.on_add_address(seq, addr)?,
+        .AddAddress { seq, addr } => c.on_add_address(seq, addr, now)?,
         .RemoveAddress { seq } => c.on_remove_address(seq)?,
         .ReachOut { round, addr } => c.on_reach_out(round, addr, now)?,
         .ObservedAddress { seq, addr } => c.on_observed(w, seq, addr)?,

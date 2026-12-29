@@ -344,15 +344,66 @@ test "an address of the server that comes while a round is under way is asked in
     }
 }
 
+test "the first address that a round gets is asked at once" {
+    provide { bquic.native.Native } {
+        // The client begins when the connection stands, and the server names its address a little later.
+        for late in [10u64, 1_000] {
+            let p = web(TransportConfig { max_peer_addresses: 8, ..several() })?
+            defer p.part()
+            p.run(1_000)?
+            p.ends[0].add_address(end_at(2))?
+            p.ends[0].reach_out(p.now)?
+            p.run(late)?
+            let named = p.now
+            p.ends[1].add_address(end_at(40))?
+            while !p.told.contains(.PathOpened { id: 1 }) { p.run(1)? }
+            // The word of it takes 20 ms, then question and answer, and the same to open the path, 5 ms each. No pause of the round.
+            assert p.now - named <= 40 * MS
+        }
+    }
+    // However late in the round it comes, the pauses begin anew with it.
+    let (n, now) = (Nat.new(), 0u64)
+    n.on = true
+    n.fresh = true
+    for _ in 0..6u64 {
+        n.tick(now)
+        now = n.at
+    }
+    n.candidates.push(Candidate { seq: 0, addr: end_at(40), left: n.joins(now) })
+    n.tick(now)
+    assert n.todo.len() == 1 && n.at - now < 40 * MS
+}
+
+test "an application that begins a round when it hears of an address asks it once" {
+    provide { bquic.native.Native } {
+        let p = web(TransportConfig { max_peer_addresses: 8, ..several() })?
+        defer p.part()
+        p.run(1_000)?
+        p.ends[0].add_address(end_at(2))?
+        p.ends[0].reach_out(p.now)?
+        p.run(10)?
+        p.ends[1].add_address(end_at(40))?
+        while !p.told.contains(.AddressAdded { addr: end_at(40) }) { p.run(1)? }
+        assert p.ends[0].nat.asked.is_empty()
+        p.ends[0].reach_out(p.now)?
+        assert p.ends[0].nat.todo.len() == 1
+        p.run(15)?
+        assert p.ends[0].nat.asked.len() == 1
+        p.run(10)?
+        assert p.told.contains(.PathOpened { id: 1 })
+    }
+}
+
 test "a server that names ever more addresses makes the client ask no faster" {
     let n = Nat.new()
     n.on = true
+    n.fresh = true
     let (now, asked) = (0u64, 0u64)
     n.tick(now)
     for i in 0..60_000u64 {
         // Each ms another address takes the place of the one before.
         n.candidates.clear()
-        n.candidates.push(Candidate { seq: i, addr: end_at(2 + i % 60_000), left: n.joins() })
+        n.candidates.push(Candidate { seq: i, addr: end_at(2 + i % 60_000), left: n.joins(now) })
         if now >= n.at { n.tick(now) }
         asked += n.todo.len()
         n.todo.clear()
@@ -363,7 +414,7 @@ test "a server that names ever more addresses makes the client ask no faster" {
     // While nothing can be asked, those that are gone do not pile up.
     for i in 0..100u64 {
         n.candidates.clear()
-        n.candidates.push(Candidate { seq: i, addr: end_at(2 + i), left: n.joins() })
+        n.candidates.push(Candidate { seq: i, addr: end_at(2 + i), left: n.joins(n.at) })
         n.tick(n.at)
         assert n.todo.len() == 1
     }

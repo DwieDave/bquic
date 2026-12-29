@@ -1,5 +1,11 @@
 # Changes
 
+## Not released yet
+
+### Mended
+
+- **Direct paths:** the first address that a round gets is asked at once. In 0.3.3 one that came after `reach_out` waited for the round's next turn, 33 ms at first and up to 2 s later on, also when that round had asked nobody yet. Later ones still wait for the turn, for the server is not to set the pace.
+
 ## 0.3.3, 29 December 2026
 
 Take it if you use direct paths, that is `max_peer_addresses` above 0. No program has to change for it.
