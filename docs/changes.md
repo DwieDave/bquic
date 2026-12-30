@@ -1,6 +1,8 @@
 # Changes
 
-## Not released yet
+## 0.3.11, 30 December 2026
+
+Take it if you give programs to others, or if your clients look for direct paths and change their network. No program has to change for it, but build anew what you give to others.
 
 ### Changed
 
