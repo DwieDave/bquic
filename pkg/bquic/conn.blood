@@ -573,7 +573,7 @@ fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic.n
             .Message { level, at, len } => {
                 let l: u64 = match level { .Initial => INITIAL, .Handshake => HANDSHAKE, .App | .Early => APP }
                 // With its last message a client says that it takes the server.
-                if l == HANDSHAKE && c.role is .Client && c.word != .Given { c.unsaid.push_bytes(c.tls.data(at, len)) } else { let _ = c.crypto[l].out.write(c.tls.data(at, len), NEVER) }
+                if l == HANDSHAKE && c.role is .Client && c.word != .Given { c.unsaid.push_bytes(c.tls.data(at, len)) } else { let _ = c.crypto[l].out.write(c.tls.data(at, len), NEVER, NEVER) }
             },
             .Secret { level, reads, suite, at, len } => {
                 let made = bquic.wire.Keys.from_secret(suite_of(suite)?, c.tls.data(at, len)) catch { _ => fail Violation { code: 0x01, why: "a secret of the wrong length" } }
@@ -638,7 +638,7 @@ priv fn Connection.hear_word(mut c: Connection, now_ns: u64) -> u64 fails { Erro
 pub fn Connection.accept_peer(mut c: Connection, now_ns: u64) needs { bquic.native.Native } fails { Error } {
     let now = c.hear_word(now_ns)?
     c.word = .Given
-    let _ = c.crypto[HANDSHAKE].out.write(c.unsaid.view_of(), NEVER)
+    let _ = c.crypto[HANDSHAKE].out.write(c.unsaid.view_of(), NEVER, NEVER)
     c.unsaid.clear()
     c.ways[0].net.progress()
     c.complete(now) catch { v => {

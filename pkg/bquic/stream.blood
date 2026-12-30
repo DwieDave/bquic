@@ -65,12 +65,12 @@ fn Sending.held(s: Sending) -> u64 { s.end - s.ring.base }
 /// All is with the peer.
 fn Sending.is_done(s: Sending) -> bool { s.fin_acked && s.ring.base == s.end }
 
-/// Takes as much of `data` as keeps what is held within `room`.
-fn Sending.write(mut s: Sending, data: [u8], room: u64) -> u64 {
+/// Takes as much of `data` as keeps what is held within `room`, which may grow up to `most`.
+fn Sending.write(mut s: Sending, data: [u8], room: u64, most: u64) -> u64 {
     let held = s.held()
     let n = std.num.min(data.len, if held < room { room - held } else { 0 })
     if n == 0 { return 0 }
-    s.ring.hold(s.end + n)
+    s.ring.hold(s.end + n, most)
     s.ring.put(s.end, data[0..n])
     s.end += n
     n
@@ -226,7 +226,7 @@ fn Receiving.on_data(mut r: Receiving, at: u64, data: [u8], fin: bool) -> u64 fa
     if r.deaf || r.reset != .None { return more }
     let from = std.num.max(at, r.ring.base)
     if from >= to { return more }
-    r.ring.hold(to)
+    r.ring.hold(to, r.window.most)
     r.ring.put(from, data[from - at..data.len])
     r.have.add(from, to)
     if r.have.all.len() > HOLES_MOST { fail Violation { code: 0x01, why: "a stream with too many holes" } }

@@ -45,7 +45,7 @@ test "a ring gives back what was put in, over its end and when it grows" {
     let end: u64 = 0
     while end < all.len() {
         let n = std.num.min(dice.below(5_000), all.len() - end)
-        ring.hold(end + n)
+        ring.hold(end + n, 20_000)
         ring.put(end, all.view_of()[end..end + n])
         end += n
         let at = ring.base + dice.below(end - ring.base + 1)
@@ -56,5 +56,26 @@ test "a ring gives back what was put in, over its end and when it grows" {
         assert ring.rest(at, len) == all.view_of()[at + first..at + len]
         ring.base += dice.below(end - ring.base + 1)
     }
-    assert ring.bytes.len() <= 65_536
+    // No power of two.
+    assert ring.bytes.len() == 20_000
+}
+
+/// The lengths a ring takes while it fills up to `most`.
+fn lengths(most: u64) -> Vec<u64> {
+    let (ring, all): (Ring, Vec<u64>) = (Ring.new(), [])
+    for i in 1..=most / 1_000 {
+        ring.hold(i * 1_000, most)
+        if !all.contains(ring.bytes.len()) { all.push(ring.bytes.len()) }
+    }
+    all
+}
+
+test "a ring doubles, but its last step goes to the limit" {
+    assert lengths(16_384) == [2_048, 4_096, 8_192, 16_384]
+    assert lengths(20_000) == [2_048, 4_096, 8_192, 20_000]
+    assert lengths(1_000) == [1_000]
+    // One that has to hold more than its limit does.
+    let ring = Ring.new()
+    ring.hold(3_000, 1_000)
+    assert ring.bytes.len() == 3_000
 }

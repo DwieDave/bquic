@@ -506,7 +506,7 @@ fn Streams.write(mut s: Streams, id: bquic.wire.StreamId, data: [u8], fin: bool)
     let i = s.find(id)?
     if !s.slots[i].writes || s.slots[i].out.reset != .None || s.slots[i].out.stopped != .None || s.slots[i].out.fin { fail .StreamState { detail: "nothing more can be sent on this stream" } }
     let left = std.u64.saturating_sub(s.held_most, s.held_all)
-    let n = s.slots[i].out.write(data[0..std.num.min(data.len, left)], s.room)
+    let n = s.slots[i].out.write(data[0..std.num.min(data.len, left)], s.room, std.num.max(s.room, s.most_window))
     s.held_all += n
     if n < data.len {
         s.slots[i].stalled = true

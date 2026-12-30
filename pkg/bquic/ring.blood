@@ -82,7 +82,7 @@ fn Spans.remove(mut s: Spans, from: u64, to: u64) {
 }
 
 /// Bytes by their offset in a stream, from `base` on. The one at offset `o` lies at `o` modulo the length of
-/// `bytes`, which is a power of two. So nothing moves when the front is done with, and a packet's piece is one slice,
+/// `bytes`, which only grows. So nothing moves when the front is done with, and a packet's piece is one slice,
 /// or two where it goes over the end.
 struct Ring {
     bytes: Vec<u8>,
@@ -94,12 +94,14 @@ priv const RING_LEAST: u64 = 2_048
 
 fn Ring.new() -> Ring { Ring { bytes: [], base: 0 } }
 
-/// Makes room for everything below offset `to`.
-fn Ring.hold(mut r: Ring, to: u64) requires to >= r.base {
+/// Makes room for everything below offset `to`. `most` is all that the ring will ever have to hold.
+fn Ring.hold(mut r: Ring, to: u64, most: u64) requires to >= r.base {
     let have = r.bytes.len()
     if to - r.base <= have { return }
     let len = if have == 0 { RING_LEAST } else { have * 2 }
     while len < to - r.base { len *= 2 }
+    // Each step leaves a freed block behind, so the last one is no smaller than a doubling and goes no further than needed.
+    if len > most / 2 { len = std.num.max(most, to - r.base) }
     let bytes = std.bytes.Bytes.zeroed(len).into_vec()
     let old = std.mem.replace(mut r.bytes, move bytes)
     if have > 0 {

@@ -493,3 +493,18 @@ test "all goes through a window for all streams however small it is" {
         }
     }
 }
+
+test "a stream whose room grows bit by bit does not move its bytes each time" {
+    let s = Streams.new(0, Limits { bidi_local: 100_000 }, 400_000, 1_000_000, 0)
+    s.set_peer(Limits { data: 1_000_000, bidi_remote: 1_000_000, streams_bidi: 1 })
+    let id = s.open(false, 0)?
+    let block = std.bytes.Bytes.zeroed(1_000)
+    let lengths: Vec<u64> = []
+    for i in 100..=400u64 {
+        s.room = i * 1_000
+        while s.write(id, block.view_of(), false)? > 0 {}
+        let len = s.slots[0].out.ring.bytes.len()
+        if !lengths.contains(len) { lengths.push(len) }
+    }
+    assert lengths == [131_072, 400_000]
+}
