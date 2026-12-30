@@ -7,7 +7,7 @@ Tested on macOS on Apple silicon and on Linux on x86-64 and arm64.
 
 ## Use
 
-Needs Blood 0.0.27 and a C compiler. In `package.blood`, then `blood pkg lock`:
+Needs Blood 0.0.28 and a C compiler. In `package.blood`, then `blood pkg lock`:
 
 ```blood
 deps: [
