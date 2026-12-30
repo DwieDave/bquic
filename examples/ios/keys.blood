@@ -1,0 +1,36 @@
+/// What `examples/hello` does. A program cannot be another package's library, so it is here once more.
+namespace ios
+
+fn talk() -> str needs { bquic.native.Native } fails { bquic.Error } {
+    let theirs = bquic.ServerTlsCtx.with_raw_key(bquic.RawKeyConfig { seed: [2; 32], alpn: ["hello"] })?
+    defer theirs.close()
+    let ours = bquic.ClientTlsCtx.with_raw_key(bquic.RawKeyConfig { seed: [1; 32], alpn: ["hello"] }, std.crypto.ed25519_public([2; 32]))?
+    defer ours.close()
+    let (here, there, now, packet) = (std.sys.SocketAddr.localhost(1), std.sys.SocketAddr.localhost(2), 0u64, std.bytes.Bytes.new())
+    let client = bquic.Connection.client_with_tls(ours, "", bquic.TransportConfig {}, here, there, now)?
+    defer client.destroy()
+    let _ = client.write_packet(mut packet, now)?
+    let server = bquic.Connection.server_with_tls(theirs, packet.view_of(), bquic.TransportConfig {}, there, here, now)?
+    defer server.destroy()
+    let (said, heard) = (false, std.bytes.Bytes.new())
+    for _ in 0..1_000u64 {
+        now += 1_000_000
+        packet.clear()
+        while client.write_packet(mut packet, now)? > 0 {
+            server.read_packet(packet.view_of(), there, here, now)?
+            packet.clear()
+        }
+        while server.write_packet(mut packet, now)? > 0 {
+            client.read_packet(packet.view_of(), here, there, now)?
+            packet.clear()
+        }
+        if client.is_handshake_completed() && !said {
+            let _ = client.stream_write(client.open_bidi_stream()?, "hello from blood", true)?
+            said = true
+        }
+        while server.next_event() is .Some(e) {
+            if e is .StreamReadable { id, .. } && server.stream_read(id, mut heard, 1_000)?.fin { return heard.to_str() ?? "not text" }
+        }
+    }
+    fail .Timeout
+}

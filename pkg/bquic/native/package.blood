@@ -54,7 +54,7 @@ Package {
         // For iOS Blood reads `common` only: whoever builds an app links the two libraries in `ios` or `ios-sim`, see README.md.
         macos: Link { libs: ["ssl", "crypto"], lib_dirs: ["macos/lib"] }
         // tls.c asks for the two of its processor. "optional=" allows a library and links it only if a C file asks for it.
-        // note: Blood's guide does not have it. It was read in Blood 0.0.23, compiler/drive_core/toolchain/elf_deplibs.blood,
+        // note: Blood's guide does not have it. It was read in Blood 0.0.27, compiler/drive_core/toolchain/elf_deplibs.blood,
         // and a later one may change it. The CI's step "A program that depends on bquic" would show that.
         linux: Link {
             libs: ["optional=ssl-x86_64", "optional=crypto-x86_64", "optional=ssl-arm64", "optional=crypto-arm64"]

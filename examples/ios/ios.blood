@@ -1,4 +1,4 @@
-/// What an app would call: a client and a server on two sockets of the loopback, and the example `hello` for keys without certificates.
+/// What an app would call: a client and a server on two sockets of the loopback, and the same without sockets for keys without certificates.
 namespace ios
 
 /// One `std.bytes.Bytes` of what C handed over.
@@ -75,7 +75,7 @@ fn echo(cert: [u8], key: [u8], root: [u8], size: u64) -> bquic.ConnStats needs {
 /// 0: all went well. PEM: the server's certificate and key, the root that signed it, and one that did not.
 @export("bquic_on_ios") pub fn on_ios(cert: [u8], key: [u8], root: [u8], other: [u8]) -> i32 {
     provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let keys = hello.talk() catch { e => "$e" }
+        let keys = talk() catch { e => "$e" }
         std.sys.Stdio.eprintln("keys without certificates: $keys")
         let (size, began) = (4_000_000u64, std.sys.Clock.now())
         let (ok, said) = match try echo(cert, key, root, size) {

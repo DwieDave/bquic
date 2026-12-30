@@ -17,7 +17,7 @@ cp -R "$quic" "$work/pkg/quic"
 cp "$here/package.lock" "$work/package.lock"
 cat > "$work/workspace.blood" <<'END'
 Workspace {
-    toolchain: "0.0.23"
+    toolchain: "0.0.27"
     members: ["pkg/bquic", "pkg/bquic/native", "pkg/bquic/wire", "pkg/bquic/recovery", "pkg/quic", "pkg/mixed"]
 }
 END
