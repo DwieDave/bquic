@@ -1,6 +1,6 @@
 # What is proved, and what is not
 
-At 0.3.7.
+At 0.3.8.
 
 ## Proved
 
@@ -21,7 +21,7 @@ All of it on one Mac with Apple silicon. All tests, those with iroh too, also pa
 | The application's own check | two connections in one test program: yes, no, no answer, an answer too late, over bad lines, after a ticket. A server that waits holds 16 packets of a client that sends without end, and a client that is refused gets no ticket, no token and no address |
 | It works in the simulator of an iPhone | [`examples/ios`](../examples/ios/ios.blood) in an iPhone 17 Pro with iOS 27.3, simulated: a handshake with a certificate and 4 MB there and back between two sockets on 127.0.0.1, a root that did not sign it, and a connection with keys alone. `blood test` cannot run there, so the tests themselves did not |
 | `network_news` has something to read when it should | a small C program around `udp.c`: on Linux on arm64 a new address on the loopback interface came through as two messages, one for the address and one for its route. On macOS and in the iPhone's simulator we changed nothing, but asked the system for a route, which it tells every such socket, and that came through. Nothing else did, in 25 s on a Mac that was left alone |
-| A ticket without 0-RTT shortens the next handshake, counts once, and brings nothing early | two connections in one test program, on a good line and on 38 that lose, repeat and mix up packets, with a server that asks for a second first message, a damaged ticket and a server that did not give it. With iroh 1.7.0 over UDP on 127.0.0.1, with either side calling |
+| A ticket without 0-RTT shortens the next handshake, counts once, and brings nothing early | two connections in one test program, on a good line and on 38 that lose, repeat and mix up packets, with a server that asks for a second first message, a damaged ticket and a server that did not give it. A chain of tickets ended with the first, on a clock set to four seconds, also for a client that held its last message back. With iroh 1.7.0 over UDP on 127.0.0.1, with either side calling |
 | It speaks with ngtcp2 1.27.0 | `tools/interop/run.sh`, with biroh's package `quic` around ngtcp2, both ends in one program, on macOS and not in the CI. Either side calls: handshakes with and without Retry, streams over a bad line, long packets, datagrams, key updates, closing. Six tests of six. No 0-RTT |
 | It can stand in for the package `quic` around ngtcp2 that biroh has | that package's own tests, from biroh v0.2.1, in `pkg/bquic/from_quic` and `pkg/bquic/live`. What still differs is in [`CONTRACT.md`](../pkg/bquic/CONTRACT.md) |
 | It carries a stream and key presses together, with bquic at both ends and with iroh at either | `bquic.speed` through biroh's `line.c`, which delays packets between two programs on one Mac. One run of each, so it says that it works and not how well |

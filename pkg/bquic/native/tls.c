@@ -57,6 +57,7 @@ struct tls {
     size_t out_len, out_cap;
     uint8_t write_level;
     int done;
+    time_t until; /* at a server, when the ticket ends that the client came with */
 };
 
 static int extra_index = -1, peer_index = -1;
@@ -110,12 +111,20 @@ static int aim(SSL *ssl, const uint8_t *peer, size_t peer_len, const uint8_t *al
     return SSL_set_alpn_protos(ssl, alpn, (unsigned)alpn_len) == 0;
 }
 
+/* OpenSSL counts the new one when it makes room, so it would keep one less than it is told. */
+void bquic_tls_ctx_tickets(void *ctx, uint32_t most, uint32_t seconds) {
+    SSL_CTX_sess_set_cache_size(ctx, (long)most + 1);
+    SSL_CTX_set_timeout(ctx, (long)seconds);
+}
+
 void bquic_tls_ctx_free(void *ctx) { SSL_CTX_free(ctx); }
 
 /* One more owner, who frees it too. 0 when it worked. */
 int32_t bquic_tls_ctx_share(void *ctx) { return SSL_CTX_up_ref(ctx) == 1 ? 0 : -1; }
 
 static int on_ticket(SSL *s, SSL_SESSION *session);
+
+static int shorten_ticket(SSL *ssl, void *arg);
 
 /* What all contexts have in common: TLS 1.3, the ciphers, the protocols in TLS's wire form. A server gives no tickets unless
  * `bquic_tls_new` says so, and remembers here to whom it gave some: each counts once. A client's go to the caller. */
@@ -141,6 +150,10 @@ static SSL_CTX *new_ctx(uint32_t is_server, const uint8_t *alpn, size_t alpn_len
     SSL_CTX_set_num_tickets(ctx, 0);
     SSL_CTX_set_session_cache_mode(ctx, is_server ? SSL_SESS_CACHE_SERVER : SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
     if (!is_server) SSL_CTX_sess_set_new_cb(ctx, on_ticket);
+    if (is_server) {
+        bquic_tls_ctx_tickets(ctx, 256, 7200);
+        SSL_CTX_set_session_ticket_cb(ctx, shorten_ticket, NULL, NULL);
+    }
     *out = x;
     return ctx;
 }
@@ -324,14 +337,17 @@ int32_t bquic_tls_show(void *ctx, const uint8_t *certs, size_t certs_len, const 
     return ok ? 0 : -1;
 }
 
-/* A ticket ends with the first of the client's certificates: whoever comes back with it is not checked again. OpenSSL asks
- * here before each one, so also before those that it gives to a client that came with a ticket. */
+/* Whoever comes back with a ticket is not checked again. So it ends with the first of the client's certificates, and one that is
+ * given to a client that came with a ticket ends when that one would have. OpenSSL asks here before each. */
 static int shorten_ticket(SSL *ssl, void *arg) {
     (void)arg;
+    struct tls *t = SSL_get_app_data(ssl);
     SSL_SESSION *session = SSL_get0_session(ssl);
     X509 *own = SSL_SESSION_get0_peer(session);
     STACK_OF(X509) *rest = SSL_get_peer_cert_chain(ssl);
     long long left = SSL_SESSION_get_timeout(session);
+    if (SSL_session_reused(ssl) && left > t->until - SSL_SESSION_get_time_ex(session)) left = t->until - SSL_SESSION_get_time_ex(session);
+    if (left < 0) left = 0;
     for (int i = -1; own && i < (rest ? sk_X509_num(rest) : 0); i++) {
         int days = 0, seconds = 0;
         if (ASN1_TIME_diff(&days, &seconds, NULL, X509_get0_notAfter(i < 0 ? own : sk_X509_value(rest, i))) != 1) return 0;
@@ -540,7 +556,7 @@ int32_t bquic_tls_ask(void *ctx, const uint8_t *roots, size_t len, uint32_t opti
     }
     SSL_CTX_set_mode(ctx, SSL_MODE_NO_AUTO_CHAIN);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | (optional ? 0 : SSL_VERIFY_FAIL_IF_NO_PEER_CERT), NULL);
-    return SSL_CTX_set_session_ticket_cb(ctx, shorten_ticket, NULL, NULL) == 1 ? 0 : -1;
+    return 0;
 }
 
 /* The one we know needs no list of revoked certificates that clears it, for whoever signed it need not be there. */
@@ -681,8 +697,14 @@ static int on_secret(SSL *s, uint32_t level, int writes, const uint8_t *secret, 
     memcpy(at + 2, secret, len);
     /* No message goes out in 0-RTT: a second ClientHello is an Initial one. */
     if (writes && !early) t->write_level = (uint8_t)level;
-    /* A ticket counts once. OpenSSL sees to that itself only where the server takes 0-RTT. */
-    if (writes && level == OSSL_RECORD_PROTECTION_LEVEL_HANDSHAKE && SSL_is_server(s) && SSL_session_reused(s)) SSL_CTX_remove_session(SSL_get_SSL_CTX(s), SSL_get0_session(s));
+    if (writes && level == OSSL_RECORD_PROTECTION_LEVEL_HANDSHAKE && SSL_is_server(s) && SSL_session_reused(s)) {
+        SSL_SESSION *used = SSL_get0_session(s);
+        /* When it ends, and not how long it has: the client decides how long it takes until it gets the next one. Another connection may
+         * have the same session, so nothing is written into it. */
+        t->until = SSL_SESSION_get_time_ex(used) + (time_t)SSL_SESSION_get_timeout(used);
+        /* A ticket counts once. OpenSSL sees to that itself only where the server takes 0-RTT. */
+        SSL_CTX_remove_session(SSL_get_SSL_CTX(s), used);
+    }
     return 1;
 }
 

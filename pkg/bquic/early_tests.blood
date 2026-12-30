@@ -385,7 +385,8 @@ fn Pair.proof(mut p: Pair) -> u64 needs { bquic.native.Native } fails { Error } 
 @derive(Copy, Eq, Show)
 struct Back { early: bool, taken: Option<bool>, resumed: bool, proof: u64 }
 
-fn Pair.call_with(mut p: Pair, ticket: [u8], config: TransportConfig, groups: str) -> Back needs { bquic.native.Native } fails { Error } {
+/// A client that comes anew, before a packet has left it. Whether it could send early.
+fn Pair.dial(mut p: Pair, ticket: [u8], config: TransportConfig, groups: str) -> bool needs { bquic.native.Native } fails { Error } {
     let client = ClientTlsCtx.with_raw_key(RawKeyConfig { groups: groups.clone(), ..raw_key(1, "echo") }, std.crypto.ed25519_public([2; 32]))?
     defer client.close()
     let c = Connection.client_with_ticket(client, "", config, end_at(0), end_at(1), p.now, ticket)?
@@ -394,6 +395,11 @@ fn Pair.call_with(mut p: Pair, ticket: [u8], config: TransportConfig, groups: st
     p.ends.push_linear(move c)
     p.ways = [[], []]
     assert !p.ends[0].is_resumed()
+    early
+}
+
+fn Pair.call_with(mut p: Pair, ticket: [u8], config: TransportConfig, groups: str) -> Back needs { bquic.native.Native } fails { Error } {
+    let early = p.dial(ticket, config, groups)?
     let proof = p.proof()?
     p.run(300)?
     assert p.ends[0].peer_raw_key() == .Some(std.crypto.ed25519_public([2; 32])) && p.ends[1].peer_raw_key() == .Some(std.crypto.ed25519_public([1; 32]))
@@ -467,6 +473,62 @@ test "a ticket without 0-RTT counts for a server that asks for a second first me
             assert !back.early && back.taken == .None
             // On a bad line the client can ask twice, and then the ticket is gone.
             assert seed > 1 || back.resumed && back.proof + 100 < full
+        }
+    }
+}
+
+test "a chain of tickets ends when the first would have" {
+    provide { bquic.native.Native, std.sys.Host } {
+        for early_data in [false, true] {
+            let config = tickets(true, early_data)
+            let p = pair_up(config, Line {}, 1, "echo", "echo")?
+            defer p.part()
+            p.ctx.limit_tickets(256, 4)?
+            let start = std.sys.Clock.now()
+            let _ = p.proof()?
+            p.run(300)?
+            let first = p.ticket()?
+            std.sys.Clock.sleep(std.time.millis(500))
+            // The client takes its time between the server's answer and its own last word, which brings the next ticket.
+            let _ = p.dial(first.view_of(), config, "")?
+            while p.ends.len_linear() < 2 { let _ = p.step()? }
+            std.sys.Clock.sleep(std.time.millis(1_000))
+            let _ = p.proof()?
+            p.run(300)?
+            assert p.ends[0].is_resumed() && p.ends[1].is_resumed()
+            let second = p.ticket()?
+            while std.sys.Clock.now() < start + 4_100_000_000 { std.sys.Clock.sleep(std.time.millis(50)) }
+            // It is younger than four seconds itself, but the last proof of a key is not.
+            assert !p.call_with(second.view_of(), config, "")?.resumed
+        }
+    }
+}
+
+/// Which of the clients that came after each other, each without a ticket, can come back with theirs. `asks`: how many came after it.
+fn Pair.remembered(mut p: Pair, clients: u64, asks: Vec<u64>) -> Vec<bool> needs { bquic.native.Native } fails { Error } {
+    let (all, found): (Vec<std.bytes.Bytes>, Vec<bool>) = ([], [])
+    for _ in 0..clients {
+        assert !p.call_with(b"", resume_config(), "")?.resumed
+        all.push(p.ticket()?)
+    }
+    for later in asks { found.push(p.call_with(all[clients - 1 - later].view_of(), resume_config(), "")?.resumed) }
+    found
+}
+
+test "a server remembers as many tickets as it may, the newest" {
+    provide { bquic.native.Native } {
+        let p = pair_up(resume_config(), Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let _ = p.proof()?
+        // Each question is a connection too, and leaves a new ticket in place of its own, or of the oldest.
+        assert p.remembered(300, [255, 0, 256])? == [true, true, false]
+        p.ctx.limit_tickets(4, 7_200)?
+        assert p.remembered(10, [3, 0, 4])? == [true, true, false]
+        p.ctx.limit_tickets(1, 7_200)?
+        assert p.remembered(3, [0, 1])? == [true, false]
+        for (most, seconds) in [(0u32, 7_200u32), (4, 0), (4, 604_801)] {
+            let said = try p.ctx.limit_tickets(most, seconds)
+            assert said is .Err(.InvalidConfig { .. })
         }
     }
 }

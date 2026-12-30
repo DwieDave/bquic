@@ -485,6 +485,14 @@ pub fn ClientTlsCtx.close(move c: ClientTlsCtx) needs { bquic.native.Native } {
     bquic.native.Native.tls_ctx_free(ptr)
 }
 
+/// How many tickets a server remembers, for the clients that came last, and for how many seconds from when a client last proved its
+/// key or certificate. Without this 256 and two hours. A client whose ticket is forgotten makes a full handshake. Call it before the
+/// first connection. TLS allows a week at most (RFC 8446, section 4.6.1).
+pub fn ServerTlsCtx.limit_tickets(c: ServerTlsCtx, most: u32, seconds: u32) needs { bquic.native.Native } fails { Error } {
+    if most == 0 || seconds == 0 || seconds > 604_800 { fail .InvalidConfig { detail: "tickets: at least one, and for a second to a week" } }
+    bquic.native.Native.tls_ctx_tickets(c.ptr, most, seconds)
+}
+
 /// Fails when this context and `transport` do not go together: whoever takes any certificate needs `check_peer`.
 pub fn ServerTlsCtx.check_with(c: ServerTlsCtx, transport: TransportConfig) fails { Error } {
     if c.takes_any && !transport.check_peer { fail .InvalidConfig { detail: "client_cert_unchecked, but no check_peer" } }

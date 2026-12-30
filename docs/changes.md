@@ -2,12 +2,21 @@
 
 ## 0.3.8, 30 December 2026
 
-Take it if clients come back often and you want no 0-RTT. No program has to change for it.
+Take it if your server gives tickets, for they had no end, or if clients come back often and you want no 0-RTT. A server with many clients that come back should look at `limit_tickets`.
 
 ### New
 
-- **`TransportConfig.resume`** gives tickets that shorten the next handshake and nothing else: no 0-RTT is offered, sent or taken unless `early_data` is on as well. Neither end proves its key or certificate again, so whoever turned somebody away since has to look at `peer_raw_key` or `peer_certs` each time. A ticket counts once, for up to two hours. It is off by default, for a server learns from a ticket that a client without a name was there before. iroh's endpoints do the same by default, and it works in both directions with iroh 1.7.0.
+- **`TransportConfig.resume`** gives tickets that shorten the next handshake and nothing else: no 0-RTT is offered, sent or taken unless `early_data` is on as well. Neither end proves its key or certificate again, so whoever turned somebody away since has to look at `peer_raw_key` or `peer_certs` each time. A ticket counts once. It is off by default, for a server learns from a ticket that a client without a name was there before. iroh's endpoints do the same by default, and it works in both directions with iroh 1.7.0.
 - **`Connection.is_resumed`** tells at either end whether a ticket was taken, once the handshake is complete.
+- **`ServerTlsCtx.limit_tickets`** sets how many tickets a server remembers and for how long.
+
+### Changed
+
+- **A server remembers 256 tickets**, those of the clients that came last, and not up to 20,480. Each takes about 1.5 KiB with raw keys, and strangers could fill that. With `early_data` a client gets two. A client whose ticket is forgotten makes a full handshake, without 0-RTT: if more of yours come back within two hours, raise it with `limit_tickets`.
+
+### Fixed
+
+- **Tickets end two hours after the client last proved its key or certificate**, also those for 0-RTT. Until now each connection with a ticket brought a new one for two hours more, so a client that came back in time never had to prove anything again, and nor had whoever stole its ticket.
 
 ## 0.3.7, 29 December 2026
 

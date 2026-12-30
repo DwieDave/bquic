@@ -118,8 +118,8 @@ pub struct TransportConfig {
     /// without `early_data`. Needs one `ServerTlsCtx` for all connections. Client: with a ticket nothing goes early unless `early_data`
     /// is on as well. Without `resume` a client's ticket is for 0-RTT too, whatever `early_data` says.
     ///
-    /// Whoever comes back is taken for who it was when it got the ticket, for up to two hours: if you turned somebody away since,
-    /// ask `peer_raw_key` or `peer_certs` each time.
+    /// Whoever comes back is taken for who it was when it last proved that, up to two hours ago, however often it came back since: if
+    /// you turned somebody away in between, ask `peer_raw_key` or `peer_certs` each time. See `ServerTlsCtx.limit_tickets`.
     pub resume: bool = false,
     /// The application has the last word on who the peer is: after TLS has checked it, `Event.PeerToCheck` comes, and the handshake
     /// goes on only with `accept_peer`, or ends with `refuse_peer`. Until then nothing that the peer sends can be read, except 0-RTT,
