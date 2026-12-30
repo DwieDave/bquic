@@ -595,7 +595,8 @@ priv fn Connection.may_send(mut c: Connection, w: u64, bytes: u64, how: bquic.re
 priv fn time_at(rate: u64, bytes: u64) -> u64 { bytes * 1_000_000_000 / rate }
 
 priv fn Connection.on_sent(mut c: Connection, w: u64, space: bquic.recovery.Space, packet: bquic.recovery.Packet, now: u64) {
-    c.ways[w].net.on_sent(space, packet, now)
+    let refuge = packet.eliciting && c.has_refuge(w)
+    c.ways[w].net.on_sent(space, bquic.recovery.Packet { refuge, ..packet }, now)
     if c.config.max_send_rate == 0 || !packet.in_flight { return }
     c.level_at = std.num.max(c.level_at, std.u64.saturating_sub(now, BEHIND)) + time_at(c.config.max_send_rate, packet.bytes)
     c.leveled = w

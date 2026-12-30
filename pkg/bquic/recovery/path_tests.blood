@@ -532,3 +532,98 @@ test "ProbeRTT is counted, and is left out where the round trip stays the shorte
         assert p.stats().delivery_rate is .Some(r) && r >= line * 9 / 10 && r <= line * 11 / 10
     }
 }
+
+test "whoever goes on sending hears of the silence as soon as whoever sends once" {
+    for gap in [1u64, 5, 20, 40, 100, 1_000] {
+        let (p, news) = (ready(.Cubic, 40 * MS)?, News {})
+        p.peer_ack_delay(25 * MS)
+        let (start, wait, pn, timeouts) = (100 * MS, p.pto(), 0u64, Vec.new<u64>())
+        for k in 0..6_000u64 {
+            let now = start + k * MS
+            if p.timer() <= now {
+                p.on_timer(now, mut news)
+                timeouts.push((now - start) / MS)
+                assert news.probe is .Some(.App)
+                p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true, refuge: true }, now)
+                pn += 1
+                if p.is_silent() { break }
+            }
+            if k % gap == 0 {
+                p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true, refuge: true }, now)
+                pn += 1
+            }
+        }
+        assert wait == 145 * MS && timeouts == [145u64, 435, 1_015]
+    }
+}
+
+test "while a peer answers there is no timeout, however often something is sent" {
+    for rtt in [0u64, 1, 5, 40, 300] {
+        for gap in [1u64, 3, 10, 26, 40, 60, 100, 400] {
+            // The peer answers the second packet at once and one that is alone after 25 ms, or each alone.
+            for every in [1u64, 2, 10] {
+                let (p, news) = (ready(.Cubic, rtt * MS + MS)?, News {})
+                p.peer_ack_delay(25 * MS)
+                let (pn, came, since): (u64, Option<u64>, u64) = (0, .None, 0)
+                let (there, back): (std.VecDeque<(u64, u64)>, std.VecDeque<(u64, u64, u64)>) = (std.VecDeque.new(), std.VecDeque.new())
+                let waits: u64 = 0
+                for now_ms in 1_000..4_000u64 {
+                    let now = now_ms * MS
+                    while there.front() is .Some(x) && x.0 <= now {
+                        came = .Some(x.1)
+                        if waits == 0 { since = now }
+                        waits += 1
+                        let _ = there.pop_front()
+                    }
+                    if came is .Some(last) && waits > 0 && (waits >= every || now >= since + 25 * MS) {
+                        back.push_back((now + rtt * MS / 2, last, now - since))
+                        waits = 0
+                    }
+                    while back.front() is .Some(x) && x.0 <= now {
+                        p.on_ack(.App, [Range { first: 0, last: x.1 }], x.2, .None, now, mut news)?
+                        let _ = back.pop_front()
+                    }
+                    assert p.timer() > now
+                    if now_ms % gap == 0 && now_ms < 3_500 {
+                        p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true, refuge: true }, now)
+                        there.push_back((now + rtt * MS / 2, pn))
+                        pn += 1
+                    }
+                }
+                assert p.stats().in_flight == 0 && p.stats().timeouts == 0
+            }
+        }
+    }
+}
+
+test "after a move and after a wake the timeout counts anew for whoever goes on sending" {
+    for moves in [false, true] {
+        let p = ready(.Cubic, 40 * MS)?
+        for pn in 0..100u64 { p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true, refuge: true }, 100 * MS + pn * MS) }
+        // The program comes to it late.
+        let now = 1_000 * MS
+        if moves { p.moved(now) } else { p.wake(now) }
+        p.on_sent(.App, Packet { refuge: true, ..data(100) }, now)
+        assert p.timer() == now + p.pto()
+    }
+}
+
+test "a lost end of what was sent is asked for a timeout after it left, not after the last ACK" {
+    let (p, news) = (ready(.Cubic, 40 * MS)?, News {})
+    p.peer_ack_delay(25 * MS)
+    for pn in 0..4u64 { p.on_sent(.App, Packet { refuge: true, ..data(pn) }, (100 + pn) * MS) }
+    p.on_ack(.App, [Range { first: 0, last: 2 }], 0, .None, 142 * MS, mut news)?
+    assert news.lost.is_empty() && p.timer() == 103 * MS + p.pto()
+    p.on_timer(p.timer(), mut news)
+    assert news.probe is .Some(.App)
+}
+
+test "with no other path to go to the timeout counts from the last packet" {
+    let p = ready(.Cubic, 40 * MS)?
+    for pn in 0..50u64 {
+        let now = 100 * MS + pn * MS
+        // There is another path from the tenth packet on, up to the thirtieth.
+        p.on_sent(.App, Packet { refuge: pn >= 10 && pn < 30, ..data(pn) }, now)
+        assert p.timer() == p.pto() + if pn >= 10 && pn < 30 { 110 * MS } else { now }
+    }
+}

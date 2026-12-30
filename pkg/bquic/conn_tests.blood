@@ -19,6 +19,8 @@ linear struct Pair {
     sent: u64,
     /// Of the datagram that `land` gave last.
     mark: bquic.recovery.Ecn,
+    /// Steps in a row in which no time went by.
+    still: u64 = 0,
 }
 
 fn end_at(i: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((i + 1).to_u16()) }
@@ -80,6 +82,9 @@ fn Pair.step(mut p: Pair) -> bool needs { bquic.native.Native } fails { Error } 
     for i in 0..p.ends.len_linear() { at = std.num.min(at, p.ends[i].next_expiry_ns() ?? std.u64.MAX) }
     for i in 0..2u64 { for f in p.ways[i] { at = std.num.min(at, f.at) } }
     if at == std.u64.MAX { return false }
+    // A timer that is due again and again would go round for ever.
+    p.still = if at > p.now { 0 } else { p.still + 1 }
+    assert p.still < 10_000
     p.now = std.num.max(p.now, at)
     for i in 0..2u64 {
         while p.land(i) is .Some(d) {

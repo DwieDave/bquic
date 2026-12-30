@@ -115,6 +115,15 @@ priv fn Connection.has_other(c: Connection, w: u64) -> bool {
     false
 }
 
+/// Whether there is another way than `w` that all could go over at once: a proven one on which somebody answers.
+fn Connection.has_refuge(c: Connection, w: u64) -> bool {
+    if !c.multi { return false }
+    for i in 0..c.ways.len() {
+        if i != w && c.ways[i].stage == .Open && c.ways[i].proven && !c.ways[i].theirs.is_empty() && !c.ways[i].net.is_silent() { return true }
+    }
+    false
+}
+
 /// The next path number becomes possible.
 fn Connection.add_way(mut c: Connection, id: u32, now: u64) needs { bquic.native.Native } {
     let (local, remote) = (c.ways[0].local, c.ways[0].remote)

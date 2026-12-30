@@ -45,6 +45,9 @@ struct Sent {
     largest_acked: u64 = NEVER
     loss_at: u64 = NEVER
     eliciting_at: u64 = 0
+    /// When the first one left that wants an answer, since the last ACK or timeout. Never: none did, or there is no other
+    /// path to go to.
+    unanswered_at: u64 = NEVER
     eliciting_out: u64 = 0
     /// ECN: marked packets that were sent, and what the peer said last.
     marked: u64 = 0

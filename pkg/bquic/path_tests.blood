@@ -26,6 +26,10 @@ linear struct Web {
     passed: Vec<(std.sys.SocketAddr, std.sys.SocketAddr)>,
     /// Which address the client's system chooses when the client does not.
     home: std.sys.SocketAddr,
+    /// Steps in a row in which no time went by.
+    still: u64 = 0,
+    /// No step goes further than this.
+    until: u64 = std.u64.MAX,
 }
 
 fn web(config: TransportConfig) -> Web needs { bquic.native.Native } fails { Error } {
@@ -77,6 +81,10 @@ fn Web.step(mut p: Web) needs { bquic.native.Native } fails { Error } {
     for i in 0..p.ends.len_linear() { at = std.num.min(at, p.ends[i].next_expiry_ns() ?? std.u64.MAX) }
     for f in p.air { at = std.num.min(at, f.at) }
     if at == std.u64.MAX { fail .Timeout }
+    at = std.num.min(at, p.until)
+    // A timer that is due again and again would go round for ever.
+    p.still = if at > p.now { 0 } else { p.still + 1 }
+    assert p.still < 10_000
     p.now = std.num.max(p.now, at)
     let later: Vec<Parcel> = []
     for f in std.mem.replace(mut p.air, []) {
@@ -99,6 +107,8 @@ fn Web.step(mut p: Web) needs { bquic.native.Native } fails { Error } {
 /// Lets `ms` go by. The server sends back what comes.
 fn Web.run(mut p: Web, ms: u64) needs { bquic.native.Native } fails { Error } {
     let until = p.now + ms * 1_000_000
+    p.until = until
+    defer p.until = std.u64.MAX
     while p.now < until {
         p.step()?
         if p.ends.len_linear() < 2 { continue }
@@ -860,6 +870,77 @@ test "nor does it get more for several packets in one datagram" {
                 if went > 3 * datagram.len() { fail Error.InvalidState { detail: "$early early ones, moves $moves: ${datagram.len()} came, $went went" } }
                 assert went > 0
             }
+        }
+    }
+}
+
+test "a line that dies while somebody sends steadily is left as soon as one that dies when somebody asks" {
+    provide { bquic.native.Native } {
+        // The client sends, or the server, which nobody tells of anything, or both.
+        for who in 0..3u64 {
+            for gap in [5u64, 20, 40, 100, 1_000] {
+                let p = web(TransportConfig { enable_datagrams: true, ..several() })?
+                defer p.part()
+                p.run(200)?
+                let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+                p.run(100)?
+                assert p.talks(100)? && p.line_of(0) == .Some(end_at(0))
+                // As it was for a while before.
+                for _ in 0..500 / gap {
+                    for i in 0..2u64 { if who == i || who == 2 { p.ends[i].send_datagram(b"x")? } }
+                    p.run(gap)?
+                }
+                let got = std.bytes.Bytes.new()
+                for i in 0..2u64 { while p.ends[i].recv_datagram(mut got)? is .Some(_) {} }
+                p.cut.push(end_at(0))
+                p.air.clear()
+                let (from, next, heard) = (p.now, p.now, [0u64, 0])
+                while p.now < from + 1_100 * MS {
+                    if p.now >= next {
+                        for i in 0..2u64 { if who == i || who == 2 { p.ends[i].send_datagram(b"x")? } }
+                        next += gap * MS
+                    }
+                    p.run(1)?
+                    for i in 0..2u64 { if heard[i] == 0 && p.ends[i].recv_datagram(mut got)? is .Some(_) { heard[i] = p.now - from } }
+                }
+                // Three timeouts are 7 times 84 ms at most.
+                for i in 0..2u64 {
+                    let hears = who == 2 || who == 1 - i
+                    assert (heard[i] > 0) == hears && heard[i] < (if gap == 1_000 { 1_100 } else { 600 }) * MS
+                }
+            }
+        }
+    }
+}
+
+test "whoever has only one path, or no other that works, counts the timeout from the last packet, as RFC 9002 has it" {
+    provide { bquic.native.Native } {
+        for two in [false, true] {
+            let p = web(TransportConfig { enable_datagrams: true, ..several() })?
+            defer p.part()
+            p.run(200)?
+            if two { let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)? }
+            p.run(300)?
+            assert p.ends[0].has_refuge(0) == two
+            if two {
+                p.ends[0].ways[1].proven = false
+                assert !p.ends[0].has_refuge(0)
+                p.ends[0].ways[1].proven = true
+            }
+            p.cut.push(end_at(0))
+            let timeouts: u64 = 0
+            for _ in 0..25u64 {
+                p.ends[0].send_datagram(b"x")?
+                p.run(20)?
+                timeouts = std.num.max(timeouts, p.ends[0].ways[0].net.stats().timeouts)
+            }
+            assert (timeouts > 0) == two
+            if !two { continue }
+            // Now the other one is dead as well.
+            p.cut.push(end_at(2))
+            let until = p.now + 5_000 * MS
+            while p.now < until && !p.ends[0].ways[1].net.is_silent() { p.run(20)? }
+            assert p.ends[0].ways[1].net.is_silent() && !p.ends[0].has_refuge(0)
         }
     }
 }
