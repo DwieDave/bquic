@@ -348,3 +348,21 @@ test "the search for the longest packet waits while the window is full" {
         assert p.wait(100) == .None && p.ends[0].ways[0].net.packet_size() == 1_452
     }
 }
+
+test "a search that finds no room does not make the window grow" {
+    provide { bquic.native.Native } {
+        let p = on_line(TransportConfig { congestion_control: .Cubic }, Line { delay: 20 * MS, ..Line {} })?
+        defer p.part()
+        // The search and the window begin anew.
+        p.ends[0].ways[0].net.moved(p.now)
+        let (id, before) = (p.ends[0].open_uni_stream()?, p.ends[0].ways[0].net.stats().window)
+        // All of it goes at once, and then the window has room for a packet of today's length, but not for the next longer one.
+        let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(before * 15 / 16 - 1_600).view_of(), false)?
+        assert p.flush() && p.ends[0].ways[0].net.packet_probe(p.now) == .Some(1_452)
+        assert p.ends[0].ways[0].net.has_room(1_200) && !p.ends[0].ways[0].net.has_room(1_452)
+        assert !p.flush()
+        assert p.wait(1_000) == .None
+        let s = p.ends[0].ways[0].net.stats()
+        if s.in_flight > 0 || s.window != before { fail Error.InvalidState { detail: "$before, then ${s.window}" } }
+    }
+}

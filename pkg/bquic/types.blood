@@ -43,6 +43,7 @@ pub struct TransportConfig {
     /// How long our packets are at first. Where a path does not carry them, they go back to 1,200 after three timeouts.
     pub initial_packet_size: u64 = 1_200,
     /// Whether longer ones are tried then, up to `packet_size_most`. 0: up to `max_udp_payload_size`, which also is what we take.
+    /// What is in a hurry goes before the search: with datagrams that always wait beside a stream it never begins.
     pub packet_size_search: bool = true,
     pub packet_size_most: u64 = 0,
     /// So much every path is known to carry: shorter ones are never tried, not even when nothing arrives any more. From 1,200, which

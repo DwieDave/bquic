@@ -581,6 +581,8 @@ priv const LONG_STREAM: u64 = 65_536
 priv fn Connection.search_length(mut c: Connection, w: u64, mut out: std.bytes.Bytes, now: u64) -> u64 needs { bquic.native.Native } {
     if !c.confirmed || c.ways[w].stage != .Open || !c.ways[w].proven || c.ways[w].ask_at != NEVER || c.ways[w].theirs.is_empty() || c.ways[w].nums.probes > 0 { return 0 }
     let .Some(len) = c.ways[w].net.packet_probe(now) else { return 0 }
+    // `may_send` would note that the window holds us back, though the next packet of the stream may still fit.
+    if !c.ways[w].net.has_room(len) { return 0 }
     if c.may_send(w, len, .Bulk, now) is .Now { c.write_mtu_probe(w, len, mut out, now) } else { 0 }
 }
 
