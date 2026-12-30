@@ -1,6 +1,8 @@
 # Changes
 
-## Not released yet
+## 0.3.8, 30 December 2026
+
+Take it if clients come back often and you want no 0-RTT. No program has to change for it.
 
 ### New
 

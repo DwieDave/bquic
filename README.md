@@ -11,9 +11,9 @@ Needs Blood 0.0.23 and a C compiler. In `package.blood`, then `blood pkg lock`:
 
 ```blood
 deps: [
-    Dep { name: "bquic", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.3.7", path: "pkg/bquic" }, caps: [], allow_ffi: true }
-    Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.3.7", path: "pkg/bquic/native" }, caps: [], allow_ffi: true }
-    Dep { name: "bquic.wire", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.3.7", path: "pkg/bquic/wire" }, caps: [], allow_ffi: true }
+    Dep { name: "bquic", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.3.8", path: "pkg/bquic" }, caps: [], allow_ffi: true }
+    Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.3.8", path: "pkg/bquic/native" }, caps: [], allow_ffi: true }
+    Dep { name: "bquic.wire", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.3.8", path: "pkg/bquic/wire" }, caps: [], allow_ffi: true }
 ]
 ```
 
