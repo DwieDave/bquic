@@ -306,7 +306,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
         p.reached_at = std.num.max(p.reached_at, s.time)
         if s.marked { marked += 1 }
         if s.epoch != p.epoch || !s.in_flight { continue }
-        p.mtu.carried(s.bytes.to_u64())
+        p.mtu.carried(s.bytes.to_u64(), s.time)
         if s.late {
             if p.recovering && p.episode > 0 && s.time <= p.recovery_from && !s.mtu_probe {
                 p.episode -= 1
@@ -322,8 +322,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
             a.fresh += bytes
             if p.recovering { recovered = true }
         }
-        if s.mtu_probe { p.mtu.on_probe_acked(bytes) }
-        if s.bytes.to_u64() > p.mtu.how.least { p.mtu.suspect = 0 }
+        if s.mtu_probe { p.mtu.on_probe_acked() }
         if !a.has || s.time > best_time || (s.time == best_time && pn > best) {
             a.has = true
             best = pn
@@ -452,7 +451,7 @@ priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
         }
         p.lost += bytes
         p.lost_packets += 1
-        if bytes > p.mtu.how.least { long = true }
+        if bytes > p.mtu.how.least && s.time >= p.mtu.suspect_from { long = true }
         if s.time > p.recovery_from || p.recovery_from == 0 {
             if !(p.config.congestion is .Bbr) { p.cubic.on_congestion(p.mtu.size, now) }
             p.start_recovery(now)

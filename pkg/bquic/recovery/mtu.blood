@@ -5,7 +5,8 @@ pub const LEAST_PACKET: u64 = 1_200
 /// What Ethernet carries, less IP and UDP headers. Tried first, since most paths carry it and few carry more.
 const ETHERNET: u64 = 1_452
 const MTU_TRIES: u64 = 3
-const MTU_SUSPECTS: u64 = 3
+/// noq, too, takes four for a sign, RFC 8899, section 4.3, names no number. With three, chance does it often where long packets are rare.
+const MTU_SUSPECTS: u64 = 4
 
 /// How the longest packet is searched for.
 @derive(Copy, Eq, Show)
@@ -30,8 +31,10 @@ struct Mtu {
     trying: u64 = 0
     tries: u64 = 0
     again_at: u64 = NEVER
-    /// How many times in a row only long packets were lost.
+    /// How many times in a row long packets were lost and none arrived.
     suspect: u64 = 0
+    /// Only what was sent from here on counts for that: a long packet that left just before has arrived.
+    suspect_from: u64 = 0
 }
 
 fn Mtu.new(how: Search, size: u64, most: u64) -> Mtu { Mtu { how, size, high: std.num.max(size, most), most: std.num.max(size, most) } }
@@ -54,15 +57,18 @@ fn Mtu.on_sent(mut m: Mtu, bytes: u64, now: u64) {
     m.trying = bytes
 }
 
-fn Mtu.on_probe_acked(mut m: Mtu, bytes: u64) {
+fn Mtu.on_probe_acked(mut m: Mtu) {
     m.trying = 0
     m.tries = 0
-    m.carried(bytes)
 }
 
 /// A packet of `bytes` has arrived. If that is longer than what is sent now, it went out before `on_black_hole`, which was wrong:
 /// only the ACK was late.
-fn Mtu.carried(mut m: Mtu, bytes: u64) {
+fn Mtu.carried(mut m: Mtu, bytes: u64, sent: u64) {
+    if bytes > m.how.least {
+        m.suspect = 0
+        m.suspect_from = std.num.max(m.suspect_from, std.u64.saturating_add(sent, 1))
+    }
     m.size = std.num.max(m.size, std.num.min(bytes, m.most))
     m.high = std.num.max(m.high, m.size)
 }
