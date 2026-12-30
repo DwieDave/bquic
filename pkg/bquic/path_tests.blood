@@ -14,6 +14,8 @@ linear struct Web {
     cut: Vec<std.sys.SocketAddr>,
     /// What the client sends from here gets lost, what comes to it does not.
     deaf: Option<std.sys.SocketAddr>,
+    /// The server is stopped: nothing arrives anywhere before this.
+    held: u64 = 0,
     /// The router shows the client's first address as this one.
     shown: Option<std.sys.SocketAddr>,
     /// The router shows the client as this one to the server's other address, `end_at(60)`.
@@ -65,7 +67,7 @@ fn Web.fly(mut p: Web, i: u64, bytes: std.bytes.Bytes) {
     }
     if p.cut.contains(line) || (i == 0 && p.deaf == .Some(from)) || p.dice.below(100) < p.loses { return }
     let slow = line == end_at(0) || p.shown == .Some(line)
-    p.air.push(Parcel { at: p.now + (if slow { 20_000_000 } else { 5_000_000 }), from, to, bytes: bytes.clone() })
+    p.air.push(Parcel { at: std.num.max(p.held, p.now + (if slow { 20_000_000 } else { 5_000_000 })), from, to, bytes: bytes.clone() })
 }
 
 fn Web.step(mut p: Web) needs { bquic.native.Native } fails { Error } {
@@ -913,34 +915,95 @@ test "a line that dies while somebody sends steadily is left as soon as one that
     }
 }
 
-test "whoever has only one path, or no other that works, counts the timeout from the last packet, as RFC 9002 has it" {
+test "whoever has only one path counts the timeout from the last packet, as RFC 9002 has it" {
     provide { bquic.native.Native } {
-        for two in [false, true] {
-            let p = web(TransportConfig { enable_datagrams: true, ..several() })?
-            defer p.part()
-            p.run(200)?
-            if two { let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)? }
-            p.run(300)?
-            assert p.ends[0].has_refuge(0) == two
-            if two {
-                p.ends[0].ways[1].proven = false
-                assert !p.ends[0].has_refuge(0)
-                p.ends[0].ways[1].proven = true
-            }
-            p.cut.push(end_at(0))
-            let timeouts: u64 = 0
-            for _ in 0..25u64 {
-                p.ends[0].send_datagram(b"x")?
-                p.run(20)?
-                timeouts = std.num.max(timeouts, p.ends[0].ways[0].net.stats().timeouts)
-            }
-            assert (timeouts > 0) == two
-            if !two { continue }
-            // Now the other one is dead as well.
-            p.cut.push(end_at(2))
-            let until = p.now + 5_000 * MS
-            while p.now < until && !p.ends[0].ways[1].net.is_silent() { p.run(20)? }
-            assert p.ends[0].ways[1].net.is_silent() && !p.ends[0].has_refuge(0)
+        let p = web(TransportConfig { enable_datagrams: true, ..several() })?
+        defer p.part()
+        p.run(500)?
+        p.cut.push(end_at(0))
+        for _ in 0..25u64 {
+            p.ends[0].send_datagram(b"x")?
+            p.run(20)?
+            assert p.ends[0].ways[0].net.stats().timeouts == 0
         }
+    }
+}
+
+test "in a gap that takes all paths, or while the peer is stopped, whoever sends steadily stays where it is" {
+    provide { bquic.native.Native } {
+        for stopped in [false, true] {
+            for gap in [300u64, 700, 1_500] {
+                for early in 0..8u64 {
+                    let p = web(TransportConfig { enable_datagrams: true, ..several() })?
+                    defer p.part()
+                    p.run(200)?
+                    let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+                    p.run(400 + early * 70)?
+                    let (from, got, heard) = (p.now, std.bytes.Bytes.new(), 0u64)
+                    let end = from + gap * MS
+                    if stopped { p.held = end } else {
+                        p.cut.push(end_at(0))
+                        p.cut.push(end_at(2))
+                        p.air.clear()
+                    }
+                    while p.now < end + 2_000 * MS {
+                        // The other path takes a second longer to come back.
+                        if p.now >= end { p.cut.retain { a => a == end_at(2) } }
+                        if p.now >= end + 1_000 * MS { p.cut.clear() }
+                        p.ends[0].send_datagram(b"x")?
+                        p.run(20)?
+                        assert p.line_of(0) == .Some(end_at(0))
+                        while p.ends[1].recv_datagram(mut got)? is .Some(_) { if p.now > end && heard == 0 { heard = p.now - end } }
+                    }
+                    assert heard > 0 && heard <= 40 * MS
+                }
+            }
+        }
+    }
+}
+
+/// A packet of the server's for path 1 that acknowledges `first` to `last` there.
+fn Web.acknowledge(mut p: Web, first: u64, last: u64, own: u64) needs { bquic.native.Native } fails { Error } {
+    let (frames, datagram) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    assert bquic.wire.put_ack(mut frames, .Some(1), [last, first], 0, .None, 1_000)
+    bquic.wire.put_short_header(mut datagram, p.ends[0].ways[1].mine[0].cid, own, 4, p.ends[1].phase)
+    if p.ends[1].app.write is .Some(keys) { keys.seal(1, own, 4, 0, frames.view_of(), "", "", mut datagram) }
+    p.ends[0].read_packet(datagram.view_of(), end_at(2), end_at(1), p.now)?
+}
+
+test "only a new ACK for a proven path says that the peer is there" {
+    provide { bquic.native.Native } {
+        let p = web(TransportConfig { enable_datagrams: true, ..several() })?
+        defer p.part()
+        p.run(200)?
+        let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+        p.run(500)?
+        let .Some(old) = p.ends[0].ways[1].nums.acked else { fail Error.Timeout }
+        p.cut.push(end_at(0))
+        p.cut.push(end_at(2))
+        p.air.clear()
+        for _ in 0..10u64 {
+            p.ends[0].send_datagram(b"x")?
+            p.run(20)?
+        }
+        // It has asked on the other path.
+        assert p.ends[0].ways[0].net.in_doubt(p.now) && p.ends[0].ways[1].net.waits()
+        p.acknowledge(old, old, 1_000)?
+        assert p.ends[0].ways[0].net.in_doubt(p.now) && p.ends[0].ways[1].net.waits()
+        let asked = p.ends[0].ways[1].nums.log.next() - 1
+        p.ends[0].ways[1].proven = false
+        p.acknowledge(old + 1, asked, 1_001)?
+        assert p.ends[0].ways[0].net.in_doubt(p.now) && !p.ends[0].ways[1].net.waits()
+        p.ends[0].ways[1].ping = false
+        p.ends[0].ask_elsewhere(0)
+        assert !p.ends[0].ways[1].ping
+        // And so it is when that path is proven.
+        p.ends[0].ways[1].proven = true
+        p.ends[0].ask_elsewhere(0)
+        assert p.ends[0].ways[1].ping
+        p.run(20)?
+        assert p.ends[0].ways[1].net.waits()
+        p.acknowledge(asked + 1, p.ends[0].ways[1].nums.log.next() - 1, 1_002)?
+        assert !p.ends[0].ways[0].net.in_doubt(p.now)
     }
 }

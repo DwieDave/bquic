@@ -56,15 +56,7 @@ pub enum Verdict {
 
 /// A packet that has just been sent.
 @derive(Copy)
-pub struct Packet {
-    pub pn: u64,
-    pub bytes: u64,
-    pub eliciting: bool,
-    pub in_flight: bool,
-    pub mtu_probe: bool = false,
-    /// Whether what is under way could go over another path, if nobody answers on this one.
-    pub refuge: bool = false,
-}
+pub struct Packet { pub pn: u64, pub bytes: u64, pub eliciting: bool, pub in_flight: bool, pub mtu_probe: bool = false }
 
 /// What an ACK or the timer brought. Packet numbers are those of `space`.
 pub struct News {
@@ -141,6 +133,8 @@ pub struct Path {
     /// How long a silence the connection outlives.
     priv patience: u64 = NEVER
     priv ptos: u64 = 0
+    /// When something sent over another path was last acknowledged.
+    priv elsewhere_at: u64 = 0
     priv confirmed: bool = false
     /// Client: how often it asked a server that knows it to go on with the handshake, since that last did. The server answers each
     /// time and may still take long, so an answer is no reason to ask as often as at first.
@@ -262,9 +256,7 @@ pub fn Path.on_sent(mut p: Path, space: Space, packet: Packet, now: u64) {
     }
     let i = space.index()
     if marked { p.spaces[i].marked += 1 }
-    if packet.eliciting {
-        p.spaces[i].unanswered_at = if packet.refuge { std.num.min(p.spaces[i].unanswered_at, now) } else { NEVER }
-    }
+    if packet.eliciting { p.spaces[i].unanswered_at = std.num.min(p.spaces[i].unanswered_at, now) }
     p.spaces[i].add(packet.pn, Slot {
         fate: .Out
         eliciting: packet.eliciting
@@ -555,9 +547,10 @@ priv fn Path.next_probe(p: Path) -> Due {
         if s is .App && !p.confirmed { continue }
         out = true
         // RFC 9002, section 6.2.1, counts from the last packet that wants an answer. Whoever sends more often than a timeout takes would
-        // push it away each time, and never hear that the line is dead. So where there is another path to go to, it is no later than
-        // for the first one without an answer.
-        let from = std.num.min(p.spaces[i].eliciting_at, p.spaces[i].unanswered_at)
+        // push it away each time, and never hear that the line is dead. So it counts from the first one without an answer, once
+        // another path was answered after that one left: then the peer is there, and there is somewhere to go.
+        let first = p.spaces[i].unanswered_at
+        let from = if p.elsewhere_at > first { first } else { p.spaces[i].eliciting_at }
         let at = std.u64.saturating_add(from, p.wait(if s is .App { p.pto() } else { p.rtt.pto() }, p.ptos))
         if at < due.at { due = Due { at, space: s } }
     }
@@ -669,6 +662,18 @@ pub fn Path.stood_still(mut p: Path, now: u64) { p.awake_from = now }
 
 /// Whether something sent since then was acknowledged.
 pub fn Path.has_answer(p: Path) -> bool { p.awake_from == 0 }
+
+/// Something sent over another path was acknowledged.
+pub fn Path.answered_elsewhere(mut p: Path, now: u64) { p.elsewhere_at = now }
+
+/// Whether an answer is overdue and nobody knows yet whether the peer is there on another path: whoever sends on and on asks there.
+pub fn Path.in_doubt(p: Path, now: u64) -> bool {
+    let first = p.spaces[2].unanswered_at
+    first != NEVER && p.elsewhere_at <= first && now >= std.u64.saturating_add(first, p.pto())
+}
+
+/// Whether something on this path waits for its answer.
+pub fn Path.waits(p: Path) -> bool { p.spaces[2].eliciting_out > 0 }
 
 /// The line may work again: the next timeout comes as if none had gone by before. Window and round trip stay.
 pub fn Path.wake(mut p: Path, now: u64) {

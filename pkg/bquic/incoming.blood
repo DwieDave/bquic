@@ -503,6 +503,9 @@ priv fn Connection.take_ack(mut c: Connection, l: u64, ack: bquic.wire.AckFrame,
     let delay = if l == APP { bquic.recovery.ack_delay_ns(ack.delay, c.peer.ack_delay_exponent) } else { 0 }
     let ecn: Option<bquic.recovery.Counts> = if ack.ecn is .Some(e) { .Some(bquic.recovery.Counts { ect0: e.ect0, ect1: e.ect1, ce: e.ce }) } else { .None }
     c.ways[w].net.on_ack(space_of(l), c.ranges.view_of(), delay, ecn, now, mut c.news) catch { _ => fail Violation { code: 0x0a, why: "an ACK for a packet that was never sent" } }
+    if c.multi && !c.news.acked.is_empty() && c.ways[w].stage == .Open && c.ways[w].proven {
+        for i in 0..c.ways.len() { if i != w { c.ways[i].net.answered_elsewhere(now) } }
+    }
     if c.doubt_until != NEVER && c.ways[w].stage == .Open && c.ways[w].net.has_answer() { c.doubt_until = NEVER }
     if l == APP { c.ways[w].nums.acked = highest(c.ways[w].nums.acked, ack.largest) } else { c.early[l].acked = highest(c.early[l].acked, ack.largest) }
     c.digest(w, now)

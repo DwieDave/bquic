@@ -115,13 +115,11 @@ priv fn Connection.has_other(c: Connection, w: u64) -> bool {
     false
 }
 
-/// Whether there is another way than `w` that all could go over at once: a proven one on which somebody answers.
-fn Connection.has_refuge(c: Connection, w: u64) -> bool {
-    if !c.multi { return false }
+/// An answer on way `w` is overdue: asks whether the peer is there on the others. Where something waits for its answer already, that asks.
+fn Connection.ask_elsewhere(mut c: Connection, w: u64) {
     for i in 0..c.ways.len() {
-        if i != w && c.ways[i].stage == .Open && c.ways[i].proven && !c.ways[i].theirs.is_empty() && !c.ways[i].net.is_silent() { return true }
+        if i != w && c.ways[i].stage == .Open && c.ways[i].proven && !c.ways[i].net.waits() { c.ways[i].ping = true }
     }
-    false
 }
 
 /// The next path number becomes possible.

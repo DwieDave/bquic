@@ -544,16 +544,19 @@ test "whoever goes on sending hears of the silence as soon as whoever sends once
                 p.on_timer(now, mut news)
                 timeouts.push((now - start) / MS)
                 assert news.probe is .Some(.App)
-                p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true, refuge: true }, now)
+                p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true }, now)
                 pn += 1
                 if p.is_silent() { break }
             }
             if k % gap == 0 {
-                p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true, refuge: true }, now)
+                p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true }, now)
                 pn += 1
+                // The other path is asked, and answers.
+                if p.in_doubt(now) { p.answered_elsewhere(now) }
             }
         }
-        assert wait == 145 * MS && timeouts == [145u64, 435, 1_015]
+        // Whoever sends once: 145, 435, 1,015. The others hear of it with their next packet each time.
+        assert wait == 145 * MS && timeouts.len() == 3 && timeouts[2] >= 1_015 && timeouts[2] <= 1_015 + if gap == 1_000 { 0 } else { 3 * gap }
     }
 }
 
@@ -583,9 +586,11 @@ test "while a peer answers there is no timeout, however often something is sent"
                         p.on_ack(.App, [Range { first: 0, last: x.1 }], x.2, .None, now, mut news)?
                         let _ = back.pop_front()
                     }
-                    assert p.timer() > now
+                    // Another path answers all the time, and there is no need to ask it.
+                    p.answered_elsewhere(now)
+                    assert p.timer() > now && !p.in_doubt(now)
                     if now_ms % gap == 0 && now_ms < 3_500 {
-                        p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true, refuge: true }, now)
+                        p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true }, now)
                         there.push_back((now + rtt * MS / 2, pn))
                         pn += 1
                     }
@@ -599,11 +604,12 @@ test "while a peer answers there is no timeout, however often something is sent"
 test "after a move and after a wake the timeout counts anew for whoever goes on sending" {
     for moves in [false, true] {
         let p = ready(.Cubic, 40 * MS)?
-        for pn in 0..100u64 { p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true, refuge: true }, 100 * MS + pn * MS) }
+        for pn in 0..100u64 { p.on_sent(.App, Packet { pn, bytes: 40, eliciting: true, in_flight: true }, 100 * MS + pn * MS) }
         // The program comes to it late.
         let now = 1_000 * MS
         if moves { p.moved(now) } else { p.wake(now) }
-        p.on_sent(.App, Packet { refuge: true, ..data(100) }, now)
+        p.on_sent(.App, data(100), now)
+        p.answered_elsewhere(now + MS)
         assert p.timer() == now + p.pto()
     }
 }
@@ -611,19 +617,23 @@ test "after a move and after a wake the timeout counts anew for whoever goes on 
 test "a lost end of what was sent is asked for a timeout after it left, not after the last ACK" {
     let (p, news) = (ready(.Cubic, 40 * MS)?, News {})
     p.peer_ack_delay(25 * MS)
-    for pn in 0..4u64 { p.on_sent(.App, Packet { refuge: true, ..data(pn) }, (100 + pn) * MS) }
+    for pn in 0..4u64 { p.on_sent(.App, data(pn), (100 + pn) * MS) }
     p.on_ack(.App, [Range { first: 0, last: 2 }], 0, .None, 142 * MS, mut news)?
+    p.answered_elsewhere(142 * MS)
     assert news.lost.is_empty() && p.timer() == 103 * MS + p.pto()
     p.on_timer(p.timer(), mut news)
     assert news.probe is .Some(.App)
 }
 
-test "with no other path to go to the timeout counts from the last packet" {
+test "the timeout counts from the last packet until another path was answered after the first" {
     let p = ready(.Cubic, 40 * MS)?
-    for pn in 0..50u64 {
-        let now = 100 * MS + pn * MS
-        // There is another path from the tenth packet on, up to the thirtieth.
-        p.on_sent(.App, Packet { refuge: pn >= 10 && pn < 30, ..data(pn) }, now)
-        assert p.timer() == p.pto() + if pn >= 10 && pn < 30 { 110 * MS } else { now }
+    // That was before, and says nothing.
+    p.answered_elsewhere(100 * MS)
+    for pn in 0..200u64 {
+        let now = (100 + pn) * MS
+        p.on_sent(.App, data(pn), now)
+        assert p.timer() == now + p.pto() && p.in_doubt(now) == (now >= 100 * MS + p.pto())
     }
+    p.answered_elsewhere(300 * MS)
+    assert p.timer() == 100 * MS + p.pto() && !p.in_doubt(300 * MS)
 }
