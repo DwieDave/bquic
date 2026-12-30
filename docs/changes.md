@@ -6,7 +6,7 @@ Take it when you move to Blood 0.0.27. In bquic itself nothing has changed since
 
 ### Changed
 
-- **bquic needs Blood 0.0.27** and is tested with that alone; until now it was 0.0.23. If your own manifest has a `Grant`, first write a `source:` in it, such as `Grant { source: .Blood, .. }`: Blood 0.0.27 refuses one without it, and Blood 0.0.26 one with it. Then run `blood pkg update`. Whoever stays with an older Blood stays with bquic 0.3.8.
+- **bquic needs Blood 0.0.27** and is tested with that alone; until now it was 0.0.23. If your own manifest has a `Grant`, first write a `source:` in it, such as `Grant { source: .Blood, .. }`: Blood 0.0.27 refuses one without it, and Blood 0.0.26 one with it. Then run `blood pkg update`. Whoever stays with an older Blood stays with bquic 0.3.8. In our measurements on a Mac with Apple silicon nothing became slower.
 
 ## 0.3.8, 30 December 2026
 
