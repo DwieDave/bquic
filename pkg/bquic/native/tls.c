@@ -681,6 +681,8 @@ static int on_secret(SSL *s, uint32_t level, int writes, const uint8_t *secret, 
     memcpy(at + 2, secret, len);
     /* No message goes out in 0-RTT: a second ClientHello is an Initial one. */
     if (writes && !early) t->write_level = (uint8_t)level;
+    /* A ticket counts once. OpenSSL sees to that itself only where the server takes 0-RTT. */
+    if (writes && level == OSSL_RECORD_PROTECTION_LEVEL_HANDSHAKE && SSL_is_server(s) && SSL_session_reused(s)) SSL_CTX_remove_session(SSL_get_SSL_CTX(s), SSL_get0_session(s));
     return 1;
 }
 
@@ -710,8 +712,9 @@ static int on_ticket(SSL *s, SSL_SESSION *session) {
     return 0; /* we keep no reference */
 }
 
-/* Goes on with the session of a ticket. One that is damaged, too old or not for `bind` changes nothing. */
-static void use_ticket(struct tls *t, const uint8_t *bind, const uint8_t *ticket, size_t len) {
+/* Goes on with the session of a ticket. One that is damaged, too old or not for `bind` changes nothing. `early`: with 0-RTT, if the
+ * server takes any. */
+static void use_ticket(struct tls *t, const uint8_t *bind, const uint8_t *ticket, size_t len, int early) {
     uint8_t hash[32];
     if (len <= 32 || len > 1 << 20 || !SHA256(ticket + 32, len - 32, hash) || CRYPTO_memcmp(hash, ticket, 32) != 0) return;
     const uint8_t *at = ticket + 32;
@@ -722,6 +725,7 @@ static void use_ticket(struct tls *t, const uint8_t *bind, const uint8_t *ticket
     time_t age = session ? time(NULL) + 1 - SSL_SESSION_get_time_ex(session) : 0;
     void *theirs = NULL;
     size_t theirs_len = 0;
+    if (session && !early) SSL_SESSION_set_max_early_data(session, 0);
     if (session && at == ticket + len && bound == 32 && CRYPTO_memcmp(to, bind, 32) == 0 && SSL_SESSION_is_resumable(session) &&
         age >= 0 && (unsigned long)age <= SSL_SESSION_get_ticket_lifetime_hint(session) && SSL_set_session(t->ssl, session) == 1 &&
         SSL_SESSION_get0_ticket_appdata(session, &theirs, &theirs_len) == 1 && theirs_len &&
@@ -758,9 +762,10 @@ void bquic_tls_free(void *tls) {
 }
 
 /* `params`: our transport parameters, encoded. `name`: the server's, for a client; see `set_name`. `bind`: 32 bytes for all
- * that has to be the same for a ticket to count. `early`: a server gives tickets and takes 0-RTT. `ticket`: a client's. */
+ * that has to be the same for a ticket to count. `tickets`: 1: a server gives some and takes 0-RTT, a client tries that with
+ * `ticket`. 2: only for a shorter handshake. 0: a server gives none. */
 void *bquic_tls_new(void *ctx, uint32_t is_server, const uint8_t *name, size_t name_len, uint32_t is_ip, const uint8_t *params, size_t params_len,
-                    const uint8_t *bind, size_t bind_len, uint32_t early, const uint8_t *ticket, size_t ticket_len,
+                    const uint8_t *bind, size_t bind_len, uint32_t tickets, const uint8_t *ticket, size_t ticket_len,
                     const uint8_t *peer, size_t peer_len, const uint8_t *alpn, size_t alpn_len) {
     static const OSSL_DISPATCH calls[] = {
         {OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_SEND, (void (*)(void))on_send},
@@ -786,8 +791,13 @@ void *bquic_tls_new(void *ctx, uint32_t is_server, const uint8_t *name, size_t n
     if (is_server) SSL_set_accept_state(t->ssl); else SSL_set_connect_state(t->ssl);
     SSL_set_app_data(t->ssl, t);
     if (bind_len != 32 || SSL_set_session_id_context(t->ssl, bind, 32) != 1) goto fail;
-    if (is_server && early && (SSL_set_num_tickets(t->ssl, 2) != 1 || SSL_set_quic_tls_early_data_enabled(t->ssl, 1) != 1)) goto fail;
-    if (!is_server) use_ticket(t, bind, ticket, ticket_len);
+    if (is_server && tickets == 1 && (SSL_set_num_tickets(t->ssl, 2) != 1 || SSL_set_quic_tls_early_data_enabled(t->ssl, 1) != 1)) goto fail;
+    if (is_server && tickets == 2) {
+        if (SSL_set_num_tickets(t->ssl, 1) != 1) goto fail;
+        /* It still gives tickets, but keeps what they stand for itself. */
+        SSL_set_options(t->ssl, SSL_OP_NO_TICKET);
+    }
+    if (!is_server) use_ticket(t, bind, ticket, ticket_len, tickets == 1);
     return t;
 fail:
     bquic_tls_free(t);

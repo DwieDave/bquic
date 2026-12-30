@@ -113,7 +113,7 @@ test "iroh takes our connection and echoes" {
     }
 }
 
-test "iroh takes our 0-RTT when we come back" {
+test "iroh takes our 0-RTT when we come back, and our ticket when we send nothing early" {
     provide { std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
@@ -129,13 +129,16 @@ test "iroh takes our 0-RTT when we come back" {
         tune(fd)
         let ctx = ClientTlsCtx.with_raw_key(raw_key(1, "interop/1"), id)?
         defer ctx.close()
-        let (ticket, b) = (std.bytes.Bytes.new(), Burst.new())
-        for early in [false, true] {
-            let c = Connection.client_with_ticket(ctx, "", TransportConfig {}, place(fd)?, to, std.sys.Clock.now(), ticket.view_of())?
+        let (ticket, b, proofs) = (std.bytes.Bytes.new(), Burst.new(), [0u64, 0, 0])
+        for (n, early, resume) in [(0u64, false, false), (1, true, false), (2, false, true)] {
+            let c = Connection.client_with_ticket(ctx, "", TransportConfig { resume }, place(fd)?, to, std.sys.Clock.now(), ticket.view_of())?
             defer c.destroy()
             assert c.can_send_early() == early
             let (back, ended, until) = (std.bytes.Bytes.new(), false, std.sys.Clock.now() + 5_000_000_000)
-            while !early && !c.is_handshake_completed() && std.sys.Clock.now() < until { pump(mut c, fd, fd, mut b)? }
+            while !early && !c.is_handshake_completed() && std.sys.Clock.now() < until {
+                pump(mut c, fd, fd, mut b)?
+                proofs[n] = std.num.max(proofs[n], c.crypto[HANDSHAKE].into.high)
+            }
             let stream = c.open_bidi_stream()?
             let _ = c.stream_write(stream, "hello from blood", true)?
             ticket.clear()
@@ -145,11 +148,13 @@ test "iroh takes our 0-RTT when we come back" {
                 if c.next_ticket() is .Some(t) { ticket = move t }
             }
             assert ended && back.view_of() == b"hello from blood" && !ticket.is_empty()
-            assert c.early_taken() == if early { .Some(true) } else { .None }
+            assert c.early_taken() == if early { .Some(true) } else { .None } && c.peer_raw_key() == .Some(id)
             let bye = std.bytes.Bytes.new()
             assert c.close(7, "done", mut bye, std.sys.Clock.now())? > 0
             let _ = std.sys.Net.send_to(fd, to, bye.view_of())?
         }
+        // The third time iroh did not have to prove its key again.
+        assert proofs[2] > 0 && proofs[2] + 100 < proofs[0]
     }
 }
 
@@ -164,12 +169,15 @@ fn caller_of(packet: [u8]) -> Option<std.bytes.Bytes> {
     .Some(id)
 }
 
-test "iroh comes back to us with 0-RTT, taken or not" {
+/// How long our part of the handshake is after our hello.
+priv fn proof_of(c: Connection) -> u64 { c.crypto[HANDSHAKE].out.end }
+
+test "iroh comes back to us with 0-RTT, taken or not, or with a ticket alone" {
     provide { std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }
-        for same in [true, false] {
+        for (same, takes) in [(true, true), (false, true), (true, false)] {
             let fd = udp()?
             defer close(move fd)
             tune(fd)
@@ -185,7 +193,7 @@ test "iroh comes back to us with 0-RTT, taken or not" {
             let (used, proven) = (UsedTokens.new(10), false)
             let lines: Vec<Connection> = Vec.new_linear()
             defer std.Vec.drain_with(move lines) { move c => c.destroy() }
-            let (config, last_id) = (TransportConfig { early_data: true, max_paths: 8 }, std.bytes.Bytes.new())
+            let (config, last_id, proofs) = (TransportConfig { early_data: takes, resume: true, max_paths: 8 }, std.bytes.Bytes.new(), [0u64, 0])
             while std.sys.Clock.now() < until && !(lines.len_linear() == 2 && lines[1].is_draining()) {
                 b.receive(fd)?
                 for i in 0..b.len() {
@@ -218,6 +226,7 @@ test "iroh comes back to us with 0-RTT, taken or not" {
                     let r = lines[last].stream_read(stream, mut got, 1_000)?
                     let _ = lines[last].stream_write(stream, got.view_of(), r.fin)?
                 }
+                proofs[last] = std.num.max(proofs[last], proof_of(lines[last]))
                 send_from(mut lines[last], fd, fd)?
                 if lines[last].next_expiry_ns() is .Some(at) && at <= std.sys.Clock.now() { lines[last].handle_expiry(std.sys.Clock.now())? }
             }
@@ -230,10 +239,10 @@ test "iroh comes back to us with 0-RTT, taken or not" {
                     continue
                 }
             }
-            assert said(mut child, mut seen, "early")? == if same { "taken" } else { "refused" }
+            assert said(mut child, mut seen, "early")? == if !takes { "none" } else if same { "taken" } else { "refused" }
             for _ in 0..25u64 { if !seen.to_str()?.contains("echo early") { let _ = heard(mut child, mut seen, "echo early", 200_000_000)? } }
             // How early it is depends on when iroh's app writes.
-            assert proven && (same || !early) && seen.to_str()?.contains("echo hello from rust") && seen.to_str()?.contains("echo early from rust")
+            assert proven && (same && takes || !early) && proofs[1] > 0 && (proofs[1] + 100 < proofs[0]) == same && seen.to_str()?.contains("echo hello from rust") && seen.to_str()?.contains("echo early from rust")
         }
     }
 }

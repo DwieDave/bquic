@@ -453,7 +453,7 @@ pub fn Connection.client_returning(
     let (me, dcid) = (if transport.empty_cid { id_none() } else { new_mine(transport.reset_key, 0) }, random_cid())
     let params = std.bytes.Bytes.new()
     params_of(transport, me.cid).encode(mut params)
-    let session = Tls.client(tls, server_name, params.view_of(), ticket)?
+    let session = Tls.client(tls, server_name, params.view_of(), ticket, transport.early_data || !transport.resume)?
     let c = begin(.Client, move session, tls.alpn.clone(), transport, me, dcid, dcid, local_addr, remote_addr, now_ns)
     c.token.push_bytes(token)
     let state = c.tls.step(b"")
@@ -490,8 +490,8 @@ fn serve(
     }.encode(mut params)
     // An old ticket only counts while all we allow is as it was. No ids in it, they are new each time.
     let limits = std.bytes.Bytes.new()
-    if transport.early_data { params_of(transport, bquic.wire.ConnectionId.empty()).encode(mut limits) }
-    let session = Tls.server(tls, params.view_of(), limits.view_of())?
+    if transport.early_data { params_of(transport, bquic.wire.ConnectionId.empty()).encode(mut limits) } else if transport.resume { limits.push_str("resume") }
+    let session = Tls.server(tls, params.view_of(), limits.view_of(), transport.early_data)?
     let c = begin(.Server, move session, [], transport, me, scid, dcid, local, remote, now)
     if prefers {
         c.ways[0].mine.push(second)

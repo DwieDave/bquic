@@ -366,3 +366,103 @@ test "a Finished that is lost again and again is not asked for ever more rarely,
         assert p.now - last < 50_000_000
     }
 }
+
+priv fn tickets(resume: bool, early_data: bool) -> TransportConfig { TransportConfig { resume, early_data, keep_alive_ms: 1_000 } }
+fn resume_config() -> TransportConfig { tickets(true, false) }
+
+/// Connects, and says how long the server's part of the handshake was after its hello: much shorter when nobody has to prove a key.
+fn Pair.proof(mut p: Pair) -> u64 needs { bquic.native.Native } fails { Error } {
+    let (most, until) = (0u64, p.now + 20_000 * MS)
+    while p.now < until {
+        let _ = p.step()?
+        most = std.num.max(most, p.ends[0].crypto[1].into.high)
+        if p.ends.len_linear() == 2 && p.ends[0].is_handshake_completed() && p.ends[1].is_handshake_completed() { return most }
+    }
+    fail .Timeout
+}
+
+/// What becomes of a client that comes back.
+@derive(Copy, Eq, Show)
+struct Back { early: bool, taken: Option<bool>, proof: u64 }
+
+fn Pair.call_with(mut p: Pair, ticket: [u8], config: TransportConfig, groups: str) -> Back needs { bquic.native.Native } fails { Error } {
+    let client = ClientTlsCtx.with_raw_key(RawKeyConfig { groups: groups.clone(), ..raw_key(1, "echo") }, std.crypto.ed25519_public([2; 32]))?
+    defer client.close()
+    let c = Connection.client_with_ticket(client, "", config, end_at(0), end_at(1), p.now, ticket)?
+    let early = c.can_send_early()
+    std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
+    p.ends.push_linear(move c)
+    p.ways = [[], []]
+    let proof = p.proof()?
+    p.run(300)?
+    assert p.ends[0].peer_raw_key() == .Some(std.crypto.ed25519_public([2; 32])) && p.ends[1].peer_raw_key() == .Some(std.crypto.ed25519_public([1; 32]))
+    assert !p.ends[0].is_closing() && !p.ends[1].is_closing()
+    Back { early, taken: p.ends[0].early_taken(), proof }
+}
+
+fn Pair.ticket(mut p: Pair) -> std.bytes.Bytes fails { Error } { p.ends[0].next_ticket() ?? fail off("no ticket") }
+
+test "a ticket without 0-RTT shortens the handshake, and counts once" {
+    provide { bquic.native.Native } {
+        let p = pair_up(resume_config(), Line {}, 1, "echo", "echo")?
+        defer p.part()
+        let full = p.proof()?
+        p.run(300)?
+        let used = p.ticket()?
+        assert p.ends[0].next_ticket() is .None
+        // Each time there is a new one.
+        for _ in 0..4u64 {
+            let back = p.call_with(used.view_of(), resume_config(), "")?
+            assert back.proof > 0 && back.proof + 100 < full && !back.early && back.taken == .None
+            let next = p.ticket()?
+            assert next.view_of() != used.view_of()
+            // Twice does not count, and is an ordinary handshake.
+            assert p.call_with(used.view_of(), resume_config(), "")?.proof + 100 > full
+            used = move next
+        }
+        // Nor does it count at a server that did not give it, and a damaged one is as none.
+        let bad = used.clone()
+        bad.truncate(bad.len() - 1)
+        assert p.call_with(bad.view_of(), resume_config(), "")?.proof + 100 > full
+        let fresh = ServerTlsCtx.with_raw_key(raw_key(2, "echo"))?
+        std.mem.replace(mut p.ctx, move fresh).close()
+        assert p.call_with(used.view_of(), resume_config(), "")?.proof + 100 > full
+    }
+}
+
+test "nothing goes early unless the client wants it and the server takes it" {
+    provide { bquic.native.Native } {
+        // Whether each has `resume` and `early_data`, the server first. Without either a server gives no ticket.
+        for k in 0..12u64 {
+            let (resume, takes, client) = ([true, false, true][k % 3], k % 3 != 0, tickets(k / 3 % 2 == 1, k / 6 == 1))
+            let early = takes && (client.early_data || !client.resume)
+            let p = pair_up(tickets(resume, takes), Line {}, 1, "echo", "echo")?
+            defer p.part()
+            let full = p.proof()?
+            p.run(300)?
+            let ticket = p.ticket()?
+            // Only for 0-RTT must a server allow as much as before.
+            if !takes { p.config.initial_max_streams_bidi = 2 }
+            let back = p.call_with(ticket.view_of(), client, "")?
+            assert back.early == early && back.taken == if early { .Some(true) } else { .None }
+            assert back.proof + 100 < full
+        }
+    }
+}
+
+test "a ticket without 0-RTT counts for a server that asks for a second first message, and over a bad line" {
+    provide { bquic.native.Native } {
+        for seed in 1..40u64 {
+            let p = pair_up(resume_config(), if seed == 1 { Line {} } else { Line { loses: 15, doubles: 10, shuffles: 30 } }, seed, "echo", "echo")?
+            defer p.part()
+            let full = p.proof()?
+            p.run(2_000)?
+            let ticket = p.ticket()?
+            // The first message has no key for the group that the server wants.
+            let back = p.call_with(ticket.view_of(), resume_config(), if seed % 2 == 1 { "P-256:X25519" } else { "" })?
+            assert !back.early && back.taken == .None
+            // On a bad line the client can ask twice, and then the ticket is gone.
+            assert seed > 1 || back.proof + 100 < full
+        }
+    }
+}

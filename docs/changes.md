@@ -1,5 +1,11 @@
 # Changes
 
+## Not released yet
+
+### New
+
+- **`TransportConfig.resume`** gives tickets that shorten the next handshake and nothing else: no 0-RTT is offered, sent or taken unless `early_data` is on as well. Neither end proves its key or certificate again, so whoever turned somebody away since has to look at `peer_raw_key` or `peer_certs` each time. A ticket counts once, for up to two hours. It is off by default, for a server learns from a ticket that a client without a name was there before. iroh's endpoints do the same by default, and it works in both directions with iroh 1.7.0.
+
 ## 0.3.7, 29 December 2026
 
 Take it if your program looks by the clock whether its network changed. No program has to change for it.

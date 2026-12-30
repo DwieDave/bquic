@@ -45,19 +45,20 @@ linear struct Tls {
 }
 
 /// `server_name` may be empty only where nobody checks it: with a raw key, or without verification. `ticket`: empty, or from
-/// an earlier connection, for 0-RTT. One that does not fit here, is damaged or too old leads to an ordinary handshake.
-fn Tls.client(ctx: ClientTlsCtx, server_name: str, params: [u8], ticket: [u8]) -> Tls needs { bquic.native.Native } fails { Error } {
+/// an earlier connection, for a shorter handshake and, with `early`, for 0-RTT. One that does not fit here, is damaged or too old leads to
+/// an ordinary handshake.
+fn Tls.client(ctx: ClientTlsCtx, server_name: str, params: [u8], ticket: [u8], early: bool = true) -> Tls needs { bquic.native.Native } fails { Error } {
     let (name, is_ip) = wire_name(ctx, server_name)?
     let bind = digest_of([ctx.mark, name.view_of()])
-    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 0, name.view_of(), is_ip, params, bind, 0, ticket, ctx.peer.view_of(), ctx.offer.view_of()) else { fail .TlsError { detail: "no TLS session" } }
+    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 0, name.view_of(), is_ip, params, bind, if early { 1 } else { 2 }, ticket, ctx.peer.view_of(), ctx.offer.view_of()) else { fail .TlsError { detail: "no TLS session" } }
     Tls { ptr, news: std.bytes.Bytes.new(), at: 0 }
 }
 
 /// `limits`: empty for no tickets and no 0-RTT, or whatever has to be as it was for an old ticket to count (RFC 9000, section
-/// 7.4.1). Each ticket counts once, and only for the `ctx` that gave it.
-fn Tls.server(ctx: ServerTlsCtx, params: [u8], limits: [u8]) -> Tls needs { bquic.native.Native } fails { Error } {
-    let early: u32 = if limits.is_empty() { 0 } else { 1 }
-    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 1, b"", 0, params, digest_of([limits, ctx.lists]), early, b"", b"", b"") else { fail .TlsError { detail: "no TLS session" } }
+/// 7.4.1). Without `early` there are tickets but no 0-RTT. Each ticket counts once, and only for the `ctx` that gave it.
+fn Tls.server(ctx: ServerTlsCtx, params: [u8], limits: [u8], early: bool = true) -> Tls needs { bquic.native.Native } fails { Error } {
+    let tickets: u32 = if limits.is_empty() { 0 } else if early { 1 } else { 2 }
+    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 1, b"", 0, params, digest_of([limits, ctx.lists]), tickets, b"", b"", b"") else { fail .TlsError { detail: "no TLS session" } }
     Tls { ptr, news: std.bytes.Bytes.new(), at: 0 }
 }
 
