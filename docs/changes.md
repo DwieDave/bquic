@@ -1,5 +1,11 @@
 # Changes
 
+## Not released yet
+
+### Fixed
+
+- **A program with bquic in it no longer names the folder it was built in.** Until now it held the full path of our `tls.c` in Blood's package cache, which is often below the home folder of whoever built it. Build anew what you give to others.
+
 ## 0.3.10, 30 December 2026
 
 Take it when you move to Blood 0.0.28. In bquic itself nothing has changed since 0.3.8.

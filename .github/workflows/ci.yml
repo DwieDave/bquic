@@ -160,6 +160,12 @@ jobs:
           blood pkg lock
           # It ends with an error unless the server read what the client sent.
           blood run
+          # Whoever gets a program should not read in it where it was built: that often names a person.
+          blood build -o program
+          if grep -aqF -e "$HOME" -e "$RUNNER_TEMP" -e /tls.c program; then
+            echo "the program holds a path of this machine" >&2
+            exit 1
+          fi
 
       # The finished test program, as long as nothing it is made from changes. A pull request can read this cache of main's
       # but not write it: what it saves is only for itself.

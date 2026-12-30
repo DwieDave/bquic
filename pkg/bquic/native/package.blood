@@ -48,7 +48,8 @@ Package {
         ]
         common: Link {
             c_sources: ["mask.c", "tls.c", "udp.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            // Without the last one OpenSSL's macros put the full path of tls.c into every program.
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-DOPENSSL_NO_FILENAMES"]
             include_dirs: ["include"]
         }
         // For iOS Blood reads `common` only: whoever builds an app links the two libraries in `ios` or `ios-sim`, see README.md.
