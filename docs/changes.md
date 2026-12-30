@@ -12,7 +12,7 @@ Take it if your server gives tickets, for they had no end, or if clients come ba
 
 ### Changed
 
-- **A server remembers 256 tickets**, those of the clients that came last, and not up to 20,480. Each takes about 1.5 KiB with raw keys, and strangers could fill that. With `early_data` a client gets two. A client whose ticket is forgotten makes a full handshake, without 0-RTT: if more of yours come back within two hours, raise it with `limit_tickets`.
+- **A server remembers 256 tickets**, those that end last, and not up to 20,480. Each takes about 1.5 KiB with raw keys, and strangers could fill that. With `early_data` a client gets two. A client whose ticket is forgotten makes a full handshake, without 0-RTT: if more of yours come back within two hours, raise it with `limit_tickets`.
 
 ### Fixed
 
