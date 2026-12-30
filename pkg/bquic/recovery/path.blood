@@ -133,7 +133,8 @@ pub struct Path {
     /// How long a silence the connection outlives.
     priv patience: u64 = NEVER
     priv ptos: u64 = 0
-    /// When something sent over another path was last acknowledged.
+    /// When the newest packet left that was acknowledged: here, and on any other path.
+    priv reached_at: u64 = 0
     priv elsewhere_at: u64 = 0
     priv confirmed: bool = false
     /// Client: how often it asked a server that knows it to go on with the handshake, since that last did. The server answers each
@@ -299,6 +300,7 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
     for pn in news.acked {
         let s = p.spaces[i].slots[p.spaces[i].at(pn)]
         if s.eliciting { eliciting = true }
+        p.reached_at = std.num.max(p.reached_at, s.time)
         if s.marked { marked += 1 }
         if s.epoch != p.epoch || !s.in_flight { continue }
         p.mtu.carried(s.bytes.to_u64())
@@ -548,7 +550,7 @@ priv fn Path.next_probe(p: Path) -> Due {
         out = true
         // RFC 9002, section 6.2.1, counts from the last packet that wants an answer. Whoever sends more often than a timeout takes would
         // push it away each time, and never hear that the line is dead. So it counts from the first one without an answer, once
-        // another path was answered after that one left: then the peer is there, and there is somewhere to go.
+        // something was answered that left on another path after it: then the peer is there, and there is somewhere to go.
         let first = p.spaces[i].unanswered_at
         let from = if p.elsewhere_at > first { first } else { p.spaces[i].eliciting_at }
         let at = std.u64.saturating_add(from, p.wait(if s is .App { p.pto() } else { p.rtt.pto() }, p.ptos))
@@ -663,8 +665,11 @@ pub fn Path.stood_still(mut p: Path, now: u64) { p.awake_from = now }
 /// Whether something sent since then was acknowledged.
 pub fn Path.has_answer(p: Path) -> bool { p.awake_from == 0 }
 
-/// Something sent over another path was acknowledged.
-pub fn Path.answered_elsewhere(mut p: Path, now: u64) { p.elsewhere_at = now }
+/// When the newest packet left that was acknowledged.
+pub fn Path.reached(p: Path) -> u64 { p.reached_at }
+
+/// Something that left over another path at `at` was acknowledged.
+pub fn Path.answered_elsewhere(mut p: Path, at: u64) { p.elsewhere_at = std.num.max(p.elsewhere_at, at) }
 
 /// Whether an answer is overdue and nobody knows yet whether the peer is there on another path: whoever sends on and on asks there.
 pub fn Path.in_doubt(p: Path, now: u64) -> bool {

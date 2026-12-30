@@ -635,5 +635,12 @@ test "the timeout counts from the last packet until another path was answered af
         assert p.timer() == now + p.pto() && p.in_doubt(now) == (now >= 100 * MS + p.pto())
     }
     p.answered_elsewhere(300 * MS)
+    // One on a third path that left long ago takes nothing back.
+    p.answered_elsewhere(50 * MS)
     assert p.timer() == 100 * MS + p.pto() && !p.in_doubt(300 * MS)
+    // What counts is when a packet left, in whatever order the answers come.
+    let news = News {}
+    p.on_ack(.App, [Range { first: 150, last: 150 }], 0, .None, 340 * MS, mut news)?
+    p.on_ack(.App, [Range { first: 150, last: 150 }, Range { first: 20, last: 20 }], 0, .None, 350 * MS, mut news)?
+    assert p.reached() == 250 * MS
 }

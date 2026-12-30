@@ -971,7 +971,7 @@ fn Web.acknowledge(mut p: Web, first: u64, last: u64, own: u64) needs { bquic.na
     p.ends[0].read_packet(datagram.view_of(), end_at(2), end_at(1), p.now)?
 }
 
-test "only a new ACK for a proven path says that the peer is there" {
+test "only an ACK for what left since then, on a proven path, says that the peer is there" {
     provide { bquic.native.Native } {
         let p = web(TransportConfig { enable_datagrams: true, ..several() })?
         defer p.part()
@@ -982,6 +982,10 @@ test "only a new ACK for a proven path says that the peer is there" {
         p.cut.push(end_at(0))
         p.cut.push(end_at(2))
         p.air.clear()
+        // Something leaves on the other path before the first packet here that nobody answers.
+        p.ends[0].ways[1].ping = true
+        p.run(5)?
+        let before = p.ends[0].ways[1].nums.log.next() - 1
         for _ in 0..10u64 {
             p.ends[0].send_datagram(b"x")?
             p.run(20)?
@@ -989,6 +993,8 @@ test "only a new ACK for a proven path says that the peer is there" {
         // It has asked on the other path.
         assert p.ends[0].ways[0].net.in_doubt(p.now) && p.ends[0].ways[1].net.waits()
         p.acknowledge(old, old, 1_000)?
+        assert p.ends[0].ways[0].net.in_doubt(p.now) && p.ends[0].ways[1].net.waits()
+        p.acknowledge(before, before, 999)?
         assert p.ends[0].ways[0].net.in_doubt(p.now) && p.ends[0].ways[1].net.waits()
         let asked = p.ends[0].ways[1].nums.log.next() - 1
         p.ends[0].ways[1].proven = false
