@@ -92,7 +92,8 @@ pub struct TransportConfig {
     pub max_stream_window: u64 = 0,
     /// The same for all streams together, which start with `initial_max_data`. So much can a peer send that nobody has read.
     /// It does not bound what a peer can make us hold: a stream's buffer reaches from the first byte nobody has read to the last that came,
-    /// gaps too, may be twice as long as that, and stays as long as the stream. The bound for a server is the streams that may be open at
+    /// gaps too, may be nearly four times as long as that (twice, if the stream's limit is a power of two) but not longer than the limit, and
+    /// stays as long as the stream. The bound for a server is the streams that may be open at
     /// once times a stream's window: by default 128 times 4 MiB for those with two directions, and 128 times 1 MiB for the others.
     pub max_connection_window: u64 = 0,
     /// What all streams together may hold to send or sent and not acknowledged, beside the limit each has of its own. 0: no limit.
