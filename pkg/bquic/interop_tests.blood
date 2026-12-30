@@ -148,7 +148,7 @@ test "iroh takes our 0-RTT when we come back, and our ticket when we send nothin
                 if c.next_ticket() is .Some(t) { ticket = move t }
             }
             assert ended && back.view_of() == b"hello from blood" && !ticket.is_empty()
-            assert c.early_taken() == if early { .Some(true) } else { .None } && c.peer_raw_key() == .Some(id)
+            assert c.early_taken() == if early { .Some(true) } else { .None } && c.peer_raw_key() == .Some(id) && c.is_resumed() == (n > 0)
             let bye = std.bytes.Bytes.new()
             assert c.close(7, "done", mut bye, std.sys.Clock.now())? > 0
             let _ = std.sys.Net.send_to(fd, to, bye.view_of())?

@@ -949,6 +949,9 @@ pub fn Connection.can_send_early(c: Connection) -> bool { c.life == .Open && !c.
 /// Client: whether the server took what was sent early. None: nothing could be, or it is not known yet.
 pub fn Connection.early_taken(c: Connection) -> Option<bool> { c.taken }
 
+/// Whether a ticket stood in for the proof of a key or certificate, at either end. False until the handshake is complete.
+pub fn Connection.is_resumed(c: Connection) -> bool needs { bquic.native.Native } { c.tls_done && c.tls.is_resumed() }
+
 /// Client: a ticket for the next connection to this server. Use each once, and keep it as secret as a key. They come some time
 /// after the handshake.
 pub fn Connection.next_ticket(mut c: Connection) -> Option<std.bytes.Bytes> { c.tickets.pop_front() }

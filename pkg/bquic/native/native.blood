@@ -28,6 +28,7 @@ pub shareable extern service Native {
     pub fn tls_revoked(ctx: std.ffi.MutPtr<u8>, lists: [u8], count: u64, loose: u32) -> i32 = "bquic_tls_revoked"
     pub fn tls_new(ctx: std.ffi.MutPtr<u8>, is_server: u32, name: [u8], is_ip: u32, params: [u8], bind: [u8], tickets: u32, ticket: [u8], peer: [u8], alpn: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bquic_tls_new"
     pub fn tls_early_taken(tls: std.ffi.MutPtr<u8>) -> i32 = "bquic_tls_early_taken"
+    pub fn tls_resumed(tls: std.ffi.MutPtr<u8>) -> i32 = "bquic_tls_resumed"
     pub fn tls_free(tls: std.ffi.MutPtr<u8>) = "bquic_tls_free"
     pub fn tls_step(tls: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "bquic_tls_step"
     pub fn tls_waiting(tls: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "bquic_tls_waiting"

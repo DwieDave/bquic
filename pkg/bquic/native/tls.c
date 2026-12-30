@@ -862,6 +862,9 @@ int32_t bquic_tls_step(void *tls, const uint8_t *data, size_t len) {
 /* Whether the server took 0-RTT, once the handshake is complete. */
 int32_t bquic_tls_early_taken(void *tls) { return SSL_get_early_data_status(((struct tls *)tls)->ssl) == SSL_EARLY_DATA_ACCEPTED; }
 
+/* Whether a ticket was taken. */
+int32_t bquic_tls_resumed(void *tls) { return SSL_session_reused(((struct tls *)tls)->ssl); }
+
 size_t bquic_tls_waiting(void *tls) { return ((struct tls *)tls)->out_len; }
 
 /* Hands over the whole queue, if there is room for it, and forgets it. */

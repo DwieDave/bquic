@@ -383,7 +383,7 @@ fn Pair.proof(mut p: Pair) -> u64 needs { bquic.native.Native } fails { Error } 
 
 /// What becomes of a client that comes back.
 @derive(Copy, Eq, Show)
-struct Back { early: bool, taken: Option<bool>, proof: u64 }
+struct Back { early: bool, taken: Option<bool>, resumed: bool, proof: u64 }
 
 fn Pair.call_with(mut p: Pair, ticket: [u8], config: TransportConfig, groups: str) -> Back needs { bquic.native.Native } fails { Error } {
     let client = ClientTlsCtx.with_raw_key(RawKeyConfig { groups: groups.clone(), ..raw_key(1, "echo") }, std.crypto.ed25519_public([2; 32]))?
@@ -393,11 +393,13 @@ fn Pair.call_with(mut p: Pair, ticket: [u8], config: TransportConfig, groups: st
     std.Vec.drain_with(std.mem.replace(mut p.ends, Vec.new_linear())) { move old => old.destroy() }
     p.ends.push_linear(move c)
     p.ways = [[], []]
+    assert !p.ends[0].is_resumed()
     let proof = p.proof()?
     p.run(300)?
     assert p.ends[0].peer_raw_key() == .Some(std.crypto.ed25519_public([2; 32])) && p.ends[1].peer_raw_key() == .Some(std.crypto.ed25519_public([1; 32]))
     assert !p.ends[0].is_closing() && !p.ends[1].is_closing()
-    Back { early, taken: p.ends[0].early_taken(), proof }
+    assert p.ends[0].is_resumed() == p.ends[1].is_resumed()
+    Back { early, taken: p.ends[0].early_taken(), resumed: p.ends[0].is_resumed(), proof }
 }
 
 fn Pair.ticket(mut p: Pair) -> std.bytes.Bytes fails { Error } { p.ends[0].next_ticket() ?? fail off("no ticket") }
@@ -407,17 +409,19 @@ test "a ticket without 0-RTT shortens the handshake, and counts once" {
         let p = pair_up(resume_config(), Line {}, 1, "echo", "echo")?
         defer p.part()
         let full = p.proof()?
+        assert !p.ends[0].is_resumed() && !p.ends[1].is_resumed()
         p.run(300)?
         let used = p.ticket()?
         assert p.ends[0].next_ticket() is .None
         // Each time there is a new one.
         for _ in 0..4u64 {
             let back = p.call_with(used.view_of(), resume_config(), "")?
-            assert back.proof > 0 && back.proof + 100 < full && !back.early && back.taken == .None
+            assert back.resumed && back.proof > 0 && back.proof + 100 < full && !back.early && back.taken == .None
             let next = p.ticket()?
             assert next.view_of() != used.view_of()
             // Twice does not count, and is an ordinary handshake.
-            assert p.call_with(used.view_of(), resume_config(), "")?.proof + 100 > full
+            let twice = p.call_with(used.view_of(), resume_config(), "")?
+            assert !twice.resumed && twice.proof + 100 > full
             used = move next
         }
         // Nor does it count at a server that did not give it, and a damaged one is as none.
@@ -445,7 +449,7 @@ test "nothing goes early unless the client wants it and the server takes it" {
             if !takes { p.config.initial_max_streams_bidi = 2 }
             let back = p.call_with(ticket.view_of(), client, "")?
             assert back.early == early && back.taken == if early { .Some(true) } else { .None }
-            assert back.proof + 100 < full
+            assert back.resumed && back.proof + 100 < full
         }
     }
 }
@@ -462,7 +466,7 @@ test "a ticket without 0-RTT counts for a server that asks for a second first me
             let back = p.call_with(ticket.view_of(), resume_config(), if seed % 2 == 1 { "P-256:X25519" } else { "" })?
             assert !back.early && back.taken == .None
             // On a bad line the client can ask twice, and then the ticket is gone.
-            assert seed > 1 || back.proof + 100 < full
+            assert seed > 1 || back.resumed && back.proof + 100 < full
         }
     }
 }

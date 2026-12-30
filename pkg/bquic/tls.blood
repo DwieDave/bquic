@@ -108,6 +108,8 @@ fn Tls.data(t: Tls, at: u64, len: u64) -> [u8] from { t } { t.news.view_of()[at.
 /// Whether the server took 0-RTT, once the handshake is complete. If not, all of it has to be sent again.
 fn Tls.early_taken(t: Tls) -> bool needs { bquic.native.Native } { bquic.native.Native.tls_early_taken(t.ptr) != 0 }
 
+fn Tls.is_resumed(t: Tls) -> bool needs { bquic.native.Native } { bquic.native.Native.tls_resumed(t.ptr) != 0 }
+
 fn Tls.alpn(t: Tls) -> Option<str> needs { bquic.native.Native } {
     let name = std.bytes.Bytes.zeroed(255)
     let n = bquic.native.Native.tls_alpn(t.ptr, mut name.slice_mut(0, 255)).to_u64()

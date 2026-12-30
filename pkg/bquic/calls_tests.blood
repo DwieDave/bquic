@@ -5,7 +5,7 @@ namespace bquic
 fn Connection.poke(mut c: Connection, now: u64) -> u64 needs { bquic.native.Native } fails { Error } {
     let (out, got, id, n) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), bquic.wire.StreamId.from_raw(0) ?? fail .InvalidState { detail: "no such id" }, 0u64)
     let _ = (c.close_info(), c.is_closed(), c.is_draining(), c.is_closing(), c.local_scids(), c.remote_addr(), c.paths(), c.path_stats(0), c.path_stats(77), c.is_multipath())
-    let _ = (c.stats(), c.negotiated_alpn(), c.negotiated_group(), c.peer_raw_key(), c.max_datagram_size(), c.early_taken(), c.next_expiry_ns(), c.streams_uni_left(), c.streams_bidi_left())
+    let _ = (c.stats(), c.negotiated_alpn(), c.negotiated_group(), c.peer_raw_key(), c.max_datagram_size(), c.early_taken(), c.is_resumed(), c.next_expiry_ns(), c.streams_uni_left(), c.streams_bidi_left())
     let _ = try c.export_keying_material("label", b"", 32)
     let _ = try c.stream_state(id)
     let _ = c.next_ticket()
