@@ -1,5 +1,13 @@
 # Changes
 
+## 0.3.10, 30 December 2026
+
+Take it when you move to Blood 0.0.28. In bquic itself nothing has changed since 0.3.8.
+
+### Changed
+
+- **bquic needs Blood 0.0.28** and is tested with that alone; until now it was 0.0.27. In your own project write 0.0.28 where your manifest names the toolchain, then run `blood pkg update`. If you come from a Blood before 0.0.27 and your manifest has a `Grant`, see 0.3.9 first. Blood's packages `crypto.openssl` and `tls.openssl` are gone with 0.0.28; bquic never used them and still brings its own OpenSSL. Whoever stays with Blood 0.0.27 stays with bquic 0.3.9.
+
 ## 0.3.9, 30 December 2026
 
 Take it when you move to Blood 0.0.27. In bquic itself nothing has changed since 0.3.8.
