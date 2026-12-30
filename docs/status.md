@@ -1,6 +1,6 @@
 # What is proved, and what is not
 
-At 0.3.11.
+At 0.3.12.
 
 ## Proved
 

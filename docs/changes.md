@@ -1,5 +1,14 @@
 # Changes
 
+## 0.3.12, 30 December 2026
+
+Take it if your streams may hold an amount that is no power of two (`initial_max_stream_data_bidi_local` and its like, `max_stream_window`) and memory counts for you. With the default of 4 MiB nothing changes. No program has to change for it.
+
+### Changed
+
+- **Memory:** a stream's buffer goes no further than what the stream may hold. It doubled until all had room, so a stream that may hold 1.25 MB took 2 MiB, and the smaller buffers before it stayed with the program as well. Now it goes to the limit at once where the next doubling would pass it. On a Mac, with 1.25 MB, a program that sends without a pause needed 4.7 MB at its peak and not 6.7. One that sends 600 KB or 1 MiB and then pauses needed 4.6 and not 4.4 or 4.3.
+- **What a peer can make you hold:** a peer that sends a byte far ahead makes us take a buffer up to there. That was at most 2 bytes for each byte it may send and uses up. With a limit of 1.25 MB it is now up to 2.38, with one just below a power of two nearly 4, and with a power of two still 2. The bound for all of it is as before: the streams that may be open at once, times what one may hold.
+
 ## 0.3.11, 30 December 2026
 
 Take it if you give programs to others, or if your clients look for direct paths and change their network. No program has to change for it, but build anew what you give to others.
