@@ -288,3 +288,63 @@ test "on a line that loses, the ACKs of whoever only receives stay short, and si
         assert p.ends[0].stats().pkt_sent + p.ends[1].stats().pkt_sent == quiet
     }
 }
+
+test "a stream that never runs dry finds the longest packet, too, and stays within the window" {
+    provide { bquic.native.Native } {
+        for how in [CongestionControl.Cubic, CongestionControl.Bbr, CongestionControl.Reno] {
+            // Something waits all the time, for the rate or for the window.
+            for (loses, rate, delay) in [(0u64, 5_000_000u64, MS), (2, 5_000_000, MS), (0, 0, 50 * MS)] {
+                for seed in 1..6u64 {
+                    let config = TransportConfig { congestion_control: how, max_udp_payload_size: 8_000, packet_size_most: 8_000, max_send_rate: rate }
+                    let p = pair_up(config, Line { loses, longest: 9_000, delay, ..Line {} }, seed, "echo", "echo")?
+                    defer p.part()
+                    p.shake_hands()?
+                    let (id, much, got) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.zeroed(200_000), std.bytes.Bytes.new())
+                    let until = p.now + 1_000 * MS
+                    while p.now < until {
+                        let _ = p.ends[0].stream_write(id, much.view_of(), false)?
+                        let _ = p.step()?
+                        got.clear()
+                        let _ = try p.ends[1].stream_read(id, mut got, 1_000_000)
+                        let s = p.ends[0].path_stats(0) ?? fail Error.InvalidState { detail: "no path" }
+                        assert loses > 0 || s.bytes_in_flight <= s.cwnd
+                    }
+                    let s = p.ends[0].path_stats(0) ?? fail Error.InvalidState { detail: "no path" }
+                    if s.packet_size != 8_000 { fail Error.InvalidState { detail: "$loses of 100 lost, seed $seed: ${s.packet_size}" } }
+                }
+            }
+        }
+    }
+}
+
+test "a key goes ahead of the search for the longest packet" {
+    provide { bquic.native.Native } {
+        let p = on_line(TransportConfig {}, Line {})?
+        defer p.part()
+        // The search begins anew.
+        p.ends[0].ways[0].net.moved(p.now)
+        assert p.ends[0].ways[0].net.packet_probe(p.now) == .Some(1_452)
+        let (id, out) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.new())
+        let _ = p.ends[0].stream_write(id, "k", true)?
+        assert p.ends[0].write_packet(mut out, p.now)? < 200 && p.ends[0].stream_state(id)?.tx_fin_sent
+        out.clear()
+        assert p.ends[0].write_packet(mut out, p.now)? == 1_452
+    }
+}
+
+test "the search for the longest packet waits while the window is full" {
+    provide { bquic.native.Native } {
+        let p = on_line(TransportConfig {}, Line {})?
+        defer p.part()
+        // The search and the window begin anew.
+        p.ends[0].ways[0].net.moved(p.now)
+        let (id, out) = (p.ends[0].open_uni_stream()?, std.bytes.Bytes.new())
+        let _ = p.ends[0].stream_write(id, std.bytes.Bytes.zeroed(200_000).view_of(), true)?
+        assert p.flush() && p.ends[0].ways[0].net.packet_probe(p.now) == .Some(1_452)
+        // As if it was a long one already.
+        p.ends[0].ways[0].bytes_sent = 1_000_000
+        assert p.ends[0].write_packet(mut out, p.now)? == 0
+        // The answers make room.
+        assert p.wait(100) == .None && p.ends[0].ways[0].net.packet_size() == 1_452
+    }
+}
