@@ -211,6 +211,9 @@ priv fn Path.reserve(p: Path) -> u64 {
 
 priv fn Path.time_for(p: Path, bytes: u64) -> u64 { (bytes.to_f64() * 1.0e9 / p.orders.rate).to_u64() }
 
+/// Whether the window has room for `bytes` more of what there is much of. Asking changes nothing.
+pub fn Path.has_room(p: Path, bytes: u64) -> bool { p.in_flight + bytes <= p.orders.window - p.reserve() }
+
 /// Whether a packet of `bytes` may leave now. Not asked for one that holds only ACK, PADDING or CONNECTION_CLOSE.
 pub fn Path.may_send(mut p: Path, bytes: u64, how: How, now: u64) -> Verdict {
     if how is .Probe { return .Now }

@@ -162,6 +162,11 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
     let (little, much) = (c.has_little(w, main, now), c.can_write(APP) && c.streams.has_bulk(c.lane(w, main)))
     c.ways[w].pace_at = NEVER
     c.ways[w].full = false
+    // A stream that never runs dry would keep its short packets for good, if the search waited for a moment without one.
+    if !little && (!much || c.ways[w].bytes_sent >= LONG_STREAM) {
+        let n = c.search_length(w, mut out, now)
+        if n > 0 { return n }
+    }
     if little || much {
         let v = c.may_send(w, size, .Bulk, now)
         may.bulk = v is .Now
@@ -181,8 +186,6 @@ priv fn Connection.write_way(mut c: Connection, w: u64, main: bool, mut out: std
             c.ways[w].full = !may.small && !probing
         }
     } else if main && c.confirmed && !probing {
-        let n = c.search_length(w, mut out, now)
-        if n > 0 { return n }
         c.rest(w, now)
     }
 
@@ -569,11 +572,17 @@ fn Connection.seal_aside(mut c: Connection, w: u64, cid: u64, len: u64, mut out:
     sent
 }
 
-/// The next packet of the search for the longest one that way `w` carries, when that has nothing else to send. As in noq every
+/// After so many bytes on a way the search goes on ahead of what waits. A short stream is done by then: a probe would only take
+/// its place in the first window.
+priv const LONG_STREAM: u64 = 65_536
+
+/// The next packet of the search for the longest one that way `w` carries, if window and pacer let it go. As in noq every
 /// way is searched that is proven and not being asked, a backup too: it should not have to begin when it is needed.
 priv fn Connection.search_length(mut c: Connection, w: u64, mut out: std.bytes.Bytes, now: u64) -> u64 needs { bquic.native.Native } {
     if !c.confirmed || c.ways[w].stage != .Open || !c.ways[w].proven || c.ways[w].ask_at != NEVER || c.ways[w].theirs.is_empty() || c.ways[w].nums.probes > 0 { return 0 }
     let .Some(len) = c.ways[w].net.packet_probe(now) else { return 0 }
+    // `may_send` would note that the window holds us back, though the next packet of the stream may still fit.
+    if !c.ways[w].net.has_room(len) { return 0 }
     if c.may_send(w, len, .Bulk, now) is .Now { c.write_mtu_probe(w, len, mut out, now) } else { 0 }
 }
 
