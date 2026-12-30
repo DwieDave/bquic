@@ -1,5 +1,20 @@
 # Changes
 
+## 0.3.13, not tagged yet
+
+Take it if your connections have a second path, such as a relay, and send steadily, or if you send streams that never pause. No program has to change for it.
+
+The figures are of one Mac, over UDP on loopback, with biroh 0.4.9 above bquic and a line that delays and loses packets between the programs. The median of each is given.
+
+### Fixed
+
+- **Whoever sends without a pause notices sooner that a path is dead.** The time after which a connection asks again began anew with every packet it sent, as RFC 9002 has it, so a program that sent every few milliseconds noticed late. Now, when an answer is overdue, the connection asks on its other paths, and once one of them answers, that time counts from the first packet without an answer. Where a path died and neither end was told, the silence was 0.19 s and not 1.52 with a message every 5 ms, 0.21 and not 5.0 with one every 20 ms, and 0.36 and not 5.0 with one every 100 ms. With one path nothing changes. The price: where ACKs get lost and another path is there, a few packets more are sent. In our simulation, with 10 % lost in both directions, the time ran out 34 times in 15,000 packets, and never before. [`status.md`](status.md) says where this leaves the RFC.
+- **A stream that never pauses finds the longest packet, too.** The search for it waited for a moment without anything to send, so such a stream could stay at 1,200 bytes for good. On a line of 100 Mbit/s and 40 ms that loses 2 %, a stream with CUBIC reached 1,452 bytes in 11 connections of 11, with 0.3.12 in none, and carried 3.74 MB in 14 s, not 3.08. With BBR and a relay beside it was 24 of 24, not 19. The search begins once 64 KiB have left on a path, so short streams and handshakes take as long as before. With datagrams that always wait beside a stream it still never begins.
+
+### Still behind
+
+- On that line iroh 1.7.0 with its CUBIC carried 4.37 MB, so bquic is 14 % behind it there.
+
 ## 0.3.12, 30 December 2026
 
 Take it if your streams may hold an amount that is no power of two (`initial_max_stream_data_bidi_local` and its like, `max_stream_window`) and memory counts for you. With the default of 4 MiB nothing changes. No program has to change for it.
