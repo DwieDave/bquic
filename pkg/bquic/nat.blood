@@ -7,10 +7,11 @@
 namespace bquic
 
 /// How often one address is asked in a round, and the time from the first to the second question. Both are iroh's.
-priv const QUESTIONS: u64 = 9
+const QUESTIONS: u64 = 9
 priv const FIRST_PAUSE: u64 = bquic.recovery.INITIAL_RTT / 10
 priv const LONGEST_PAUSE: u64 = 2_000_000_000
-/// So many rounds of a client the server asks at once, then one each time this goes by.
+/// So many rounds of a client the server asks at once, then one each time this goes by, if each names as many addresses as we keep. One
+/// that names fewer counts as that part of a round.
 const ROUNDS_AT_ONCE: u64 = 5
 const ROUND_EVERY: u64 = 5_000_000_000
 /// Questions we remember, in case the peer makes us send ever more.
@@ -45,9 +46,11 @@ struct Nat {
     attempt: u64,
     /// When the next questions are due.
     at: u64,
-    /// Server: each round takes `ROUND_EVERY` of this, and it may be `ROUNDS_AT_ONCE` ahead. `held`: the last round waits for that.
+    /// Server: each full round takes `ROUND_EVERY` of this, and it may be `ROUNDS_AT_ONCE` ahead. `held`: the last round waits for that,
+    /// and takes `owed` when it begins.
     paid_until: u64,
     held: bool,
+    owed: u64,
     /// This round has not asked anybody yet.
     fresh: bool,
     candidates: Vec<Candidate>,
@@ -57,7 +60,7 @@ struct Nat {
     found: Vec<Found>,
 }
 
-fn Nat.new() -> Nat { Nat { on: false, most: 0, own: [], next_seq: 0, round: 0, attempt: 0, at: NEVER, paid_until: 0, held: false, fresh: false, candidates: [], todo: [], asked: [], found: [] } }
+fn Nat.new() -> Nat { Nat { on: false, most: 0, own: [], next_seq: 0, round: 0, attempt: 0, at: NEVER, paid_until: 0, held: false, owed: 0, fresh: false, candidates: [], todo: [], asked: [], found: [] } }
 
 /// Puts a question to every address that has not answered on the list, and sets the time for the next.
 fn Nat.tick(mut n: Nat, now: u64) {
@@ -74,7 +77,7 @@ fn Nat.tick(mut n: Nat, now: u64) {
     }
     if n.held {
         n.held = false
-        n.pay(now)
+        n.pay(now, n.owed)
     }
     // They double from the second on.
     let pause = std.num.min(FIRST_PAUSE << std.u64.saturating_sub(std.num.min(n.attempt, 8), 1), LONGEST_PAUSE)
@@ -83,12 +86,13 @@ fn Nat.tick(mut n: Nat, now: u64) {
     n.at = if more || (n.candidates.is_empty() && n.attempt < QUESTIONS) { now + pause } else { NEVER }
 }
 
-priv fn Nat.pay(mut n: Nat, now: u64) { n.paid_until = std.num.max(n.paid_until, now) + ROUND_EVERY }
+priv fn Nat.pay(mut n: Nat, now: u64, part: u64) { n.paid_until = std.num.max(n.paid_until, now) + part }
 
 priv fn Nat.begin(mut n: Nat, round: u64) {
     n.round = round
     n.attempt = 0
     n.fresh = true
+    n.owed = 0
     n.todo.clear()
     n.asked.clear()
 }
@@ -162,13 +166,14 @@ fn Connection.on_reach_out(mut c: Connection, round: u64, addr: std.sys.SocketAd
         // One that comes too soon waits, and a newer one takes its place.
         let due = std.u64.saturating_sub(c.nat.paid_until, (ROUNDS_AT_ONCE - 1) * ROUND_EVERY)
         c.nat.held = due > now
-        if c.nat.held { c.nat.at = due } else {
-            c.nat.pay(now)
-            c.nat.at = now + FIRST_PAUSE
-        }
+        c.nat.at = if c.nat.held { due } else { now + FIRST_PAUSE }
     }
     for x in c.nat.candidates { if x.addr == addr { return } }
-    if c.nat.candidates.len() >= c.config.max_peer_addresses { fail Violation { code: 0x0a, why: "more addresses than we keep" } }
+    let (named, most) = (c.nat.candidates.len(), c.config.max_peer_addresses)
+    if named >= most { fail Violation { code: 0x0a, why: "more addresses than we keep" } }
+    // All of them together are exactly one round.
+    let part = (named + 1) * ROUND_EVERY / most - named * ROUND_EVERY / most
+    if c.nat.held { c.nat.owed += part } else { c.nat.pay(now, part) }
     // `tick` asks what waits.
     c.nat.candidates.push(Candidate { seq: 0, addr, left: if c.nat.held { QUESTIONS } else { QUESTIONS - 1 } })
     if !c.nat.held { c.nat.todo.push(addr) }

@@ -462,13 +462,65 @@ test "the server keeps its own pace when it asks a client's addresses" {
     }
 }
 
+/// What a server that keeps eight addresses of a client sends in `time` ms, when every `gap` ms another round names `names` new ones:
+/// how many of them it asks, and with how many packets.
+priv fn strangers(mut c: Connection, names: u64, gap: u64, time: u64) -> (u64, u64) needs { bquic.native.Native } fails { Violation } {
+    let (asked, packets) = (0u64, 0u64)
+    // As after a long rest, with nothing left of the rounds before.
+    let start = std.num.max(c.nat.paid_until, c.clock) + ROUNDS_AT_ONCE * ROUND_EVERY
+    c.nat.candidates.clear()
+    c.nat.held = false
+    c.nat.at = NEVER
+    let round = c.nat.round
+    for k in 0..time {
+        let now = start + k * MS
+        let waited = c.nat.held
+        if now >= c.nat.at { c.nat.tick(now) }
+        packets += c.nat.todo.len()
+        if waited { asked += c.nat.todo.len() }
+        c.nat.todo.clear()
+        if k % gap != 0 { continue }
+        round += 1
+        for i in 0..names { c.on_reach_out(round, end_at(200 + (k * 8 + i) % 60_000), now)? }
+        packets += c.nat.todo.len()
+        asked += c.nat.todo.len()
+        c.nat.todo.clear()
+    }
+    (asked, packets)
+}
+
+test "a client that names few addresses gets more rounds, and strangers are asked at the same pace" {
+    provide { bquic.native.Native } {
+        let p = web(TransportConfig { max_peer_addresses: 8, ..several() })?
+        defer p.part()
+        p.run(1_000)?
+        // Whoever names all it may gets to the packet what it got in 0.3.10: ten rounds in half a minute.
+        for (gap, full) in [(1u64, 80u64), (50, 120), (700, 480), (1_500, 520), (2_200, 688), (3_000, 720)] {
+            let (asked, packets) = strangers(mut p.ends[1], 8, gap, 30_000)?
+            assert asked == 80 && packets == full
+            for names in 1..8u64 {
+                let (some, sent) = strangers(mut p.ends[1], names, gap, 30_000)?
+                // Its last round may begin a little before that of a full one.
+                assert some <= 80 + names && sent <= QUESTIONS * (80 + names)
+                // Ten rounds of so few would be all, if each counted in full.
+                if gap <= 50 { assert some >= 80 }
+            }
+        }
+        // That little does not add up: five rounds and 59 more in five minutes, and once a part of one.
+        for names in 1..9u64 {
+            let (some, _) = strangers(mut p.ends[1], names, 1, 300_000)?
+            assert some >= 512 && some < 512 + 8
+        }
+    }
+}
+
 test "a round that waits for its turn finds the path when it comes" {
     provide { bquic.native.Native } {
         let p = web(TransportConfig { max_peer_addresses: 8, ..several() })?
         defer p.part()
         p.run(1_000)?
         p.ends[1].add_address(end_at(40))?
-        p.ends[0].add_address(end_at(3))?
+        for i in 3..10u64 { p.ends[0].add_address(end_at(i))? }
         for _ in 0..ROUNDS_AT_ONCE {
             p.ends[0].reach_out(p.now)?
             p.run(30)?
@@ -480,6 +532,24 @@ test "a round that waits for its turn finds the path when it comes" {
         assert p.ends[1].nat.held && !p.told.contains(.PathOpened { id: 1 })
         p.run(5_000)?
         assert p.told.contains(.PathOpened { id: 1 })
+    }
+}
+
+test "after a few rounds with one address the next does not wait" {
+    provide { bquic.native.Native } {
+        let p = web(TransportConfig { max_peer_addresses: 8, ..several() })?
+        defer p.part()
+        p.run(1_000)?
+        p.ends[1].add_address(end_at(40))?
+        p.ends[0].add_address(end_at(3))?
+        for _ in 0..2 * ROUNDS_AT_ONCE {
+            p.ends[0].reach_out(p.now)?
+            p.run(30)?
+        }
+        p.ends[0].add_address(end_at(2))?
+        p.ends[0].reach_out(p.now)?
+        p.run(200)?
+        assert !p.ends[1].nat.held && p.told.contains(.PathOpened { id: 1 })
     }
 }
 

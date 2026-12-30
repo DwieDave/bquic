@@ -2,6 +2,10 @@
 
 ## Not released yet
 
+### Changed
+
+- **Direct paths:** a server that asks the addresses of a client counts them and no longer the rounds. A client that names two where the server keeps 32 used up its five rounds as fast as one that names all, and then waited up to 5 s for the next, such as when it changed its network soon after it connected. For a client that names all it may nothing changes, so a server sends to strangers at the pace it did. It helps where the called end has this version.
+
 ### Fixed
 
 - **A program with bquic in it no longer names the folder it was built in.** Until now it held the full path of our `tls.c` in Blood's package cache, which is often below the home folder of whoever built it. Build anew what you give to others.
