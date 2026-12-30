@@ -1,5 +1,11 @@
 # Changes
 
+## Not released yet
+
+### Changed
+
+- **Direct paths:** a server that asks the addresses of a client counts them and no longer the rounds. A client that names two where the server keeps 32 used up its five rounds as fast as one that names all, and then waited up to 5 s for the next, such as when it changed its network soon after it connected. For a client that names all it may nothing changes, so a server sends to strangers at the pace it did. It helps where the called end has this version.
+
 ## 0.3.10, 30 December 2026
 
 Take it when you move to Blood 0.0.28. In bquic itself nothing has changed since 0.3.8.
