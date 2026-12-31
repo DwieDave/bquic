@@ -1,7 +1,7 @@
 /// QUIC v1 in Blood: the connection, its streams and its paths.
 Package {
     name: "bquic"
-    version: "0.3.13"
+    version: "0.3.14"
     deps: [
         Dep { name: "bquic.native", caps: [], allow_ffi: true }
         Dep { name: "bquic.wire", caps: [], allow_ffi: true }

@@ -1,26 +1,32 @@
 # Changes
 
-## Next, not tagged yet
+## 0.3.14, not tagged yet
 
-Take it if your lines lose packets and your connections send long ones only now and then. No program has to change for it.
+Take it if your lines lose packets and your connections send long ones only now and then, or datagrams beside a stream. No program has to change for it.
+
+The figures are of one Mac, over UDP on loopback, with biroh above bquic and a line of 100 Mbit/s and 40 ms between the programs, unless they are said to be from our simulation. For times the median is given.
 
 ### Fixed
 
-- **Fewer connections go back to short packets by chance.** When long packets stop arriving, bquic sends 1,200 bytes for a minute. It took three losses in a row for that, and counted some that said nothing: those of packets that left before a long one that arrived. Now only what left later counts, and it takes four, as with noq. So many connections went back wrongly, in our simulation of a line of 100 Mbit/s and 40 ms that loses packets in both directions:
+- **A stream no longer stands while shorter packets arrive beside it.** This is a weakness of 0.3.13 and before. When a path stops carrying long packets, bquic goes back to 1,200 bytes after a few losses in a row. But every packet above 1,200 bytes that arrived ended that row, whatever length had got lost. So where a path carried only 1,300 bytes from some moment on, a stream's packets of 1,452 all got lost, while datagrams of 1,250 beside it arrived and put the change off. With one every 20 ms the stream stood for 0.44 s with BBR, at most 1.71, and for 0.31 s with CUBIC, at most 1.20. Now it is 0.07 s, at most 0.15, and 0.11, at most 0.13. An arrival speaks for packets of its own length, or up to 7 bytes more.
+- **Fewer connections go back to short packets by chance.** It took three losses in a row, and some counted that said nothing: those of packets that left before a long one that arrived. Now only what left later counts, and it takes four, as with noq. So many connections went back wrongly within 60 s:
 
-  | | 2 % | 5 % | 10 % |
+  | lost in both directions | 2 % | 5 % | 10 % |
   |---|---|---|---|
-  | a stream with BBR, 14 s, of 40 | 0, before 2 | 0, before 39 | 0, before 40 |
-  | a stream with CUBIC, 14 s, of 40 | 0, before 0 | 0, before 0 | 1, before 3 |
-  | 1,400 bytes every 50 ms and a key every 20 ms, 60 s, of 120 | 0, before 2 | 1, before 18 | 14, before 69 |
+  | a stream with BBR, of 20 | 0, before 8 | 0, before 18 | 0, before 20 |
+  | a stream with CUBIC, of 20 | 0, before 1 | 0, before 1 | 1, before 6 |
+  | 1,400 bytes every 50 ms and a key every 20 ms, of 40 | | | 2, before 24 |
 
-  In a stream that had cost next to nothing, since the length came back at once. Where long packets are rare it mostly lasted out the minute.
-- **A packet that arrives says nothing about longer ones.** Every packet above 1,200 bytes that arrived spoke for all long ones. Where a path carries only 1,300 bytes from now on, a stream's packets of 1,452 all got lost, and packets of 1,220 with a datagram each arrived beside them and put off the change. In our simulation, with BBR and a datagram every 20 ms, that took up to 1.6 s, now 0.4. An arrival now speaks for packets of its own length, or up to 7 bytes more.
+  In a stream the length came back within a second. With the messages it stayed away for the rest of the minute in 22 of the 24: they sent short packets for 27 % of the time, now for 2 %.
 
-### The price
+### Still behind
 
-- Where a path really stops carrying long packets, bquic notices it later if they are rare. With those messages, in the median, after 195 ms and not 165 without loss, 197 and not 167 at 2 %, 209 and not 171 at 5 %, 265 and not 200 at 10 %. With a stream it takes as long as before, except with BBR on a line without loss: 683 ms and not 545.
-- Up to 7 bytes less count as the same length, since a key more or less in a packet makes that much. So where a path shrinks by 7 bytes or less, and packets of just the length it still carries go beside a stream, bquic is as slow to go back to short ones as before.
+- **Behind 0.3.13**, as the price of the second point: where a path really stops carrying long packets and they are rare, bquic notices it 40 ms later. With those messages it took 0.164 s and not 0.122 without loss, 0.163 and not 0.124 at 2 %. With a stream alone it takes as long as before.
+- Up to 7 bytes less count as the same length, since a key more or less in a packet makes that much. So where a path shrinks by 7 bytes or less, and packets of just the length it still carries go beside a stream, the stream can stand as before.
+
+### How much a stream with BBR carries
+
+It leaned down at first: in 60 rounds at 2, 5 and 10 % loss a stream carried less than with 0.3.13 in 37, by 4.5, 17 and 6 % in the median. By our rule that is level, since BBR varies much from one connection to the next. In our simulation, with the same losses in both versions, every connection that never went back to short packets before, 148 of 148, carried the same to the byte. The others carried 0.2 % more at 5 %, 262 connections, and 0.5 % less at 10 %, 300 connections, both within chance.
 
 ## 0.3.13, 31 December 2026
 

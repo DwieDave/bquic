@@ -1,7 +1,7 @@
 /// All of bquic's C: OpenSSL for the TLS handshake and one AES block, and calls to the system for UDP in bursts.
 Package {
     name: "bquic.native"
-    version: "0.3.13"
+    version: "0.3.14"
     caps: []
     ffi: Ffi {
         symbols: [
