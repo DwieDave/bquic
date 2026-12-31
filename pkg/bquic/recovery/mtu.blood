@@ -31,10 +31,14 @@ struct Mtu {
     trying: u64 = 0
     tries: u64 = 0
     again_at: u64 = NEVER
-    /// How many times in a row long packets were lost and none arrived.
+    /// How many times in a row long packets were lost and none as long arrived, and the shortest of them.
     suspect: u64 = 0
-    /// Only what was sent from here on counts for that: a long packet that left just before has arrived.
-    suspect_from: u64 = 0
+    shortest: u64 = NEVER
+    /// What left before one as long that arrived does not count: before one as long as `size`, or before the newest, up to its
+    /// length.
+    full_from: u64 = 0
+    newest: u64 = 0
+    newest_from: u64 = 0
 }
 
 fn Mtu.new(how: Search, size: u64, most: u64) -> Mtu { Mtu { how, size, high: std.num.max(size, most), most: std.num.max(size, most) } }
@@ -65,9 +69,15 @@ fn Mtu.on_probe_acked(mut m: Mtu) {
 /// A packet of `bytes` has arrived. If that is longer than what is sent now, it went out before `on_black_hole`, which was wrong:
 /// only the ACK was late.
 fn Mtu.carried(mut m: Mtu, bytes: u64, sent: u64) {
-    if bytes > m.how.least {
+    if bytes >= m.shortest {
         m.suspect = 0
-        m.suspect_from = std.num.max(m.suspect_from, std.u64.saturating_add(sent, 1))
+        m.shortest = NEVER
+    }
+    let after = std.u64.saturating_add(sent, 1)
+    if bytes >= m.size { m.full_from = std.num.max(m.full_from, after) }
+    if after >= m.newest_from {
+        m.newest = bytes
+        m.newest_from = after
     }
     m.size = std.num.max(m.size, std.num.min(bytes, m.most))
     m.high = std.num.max(m.high, m.size)
@@ -81,6 +91,14 @@ fn Mtu.on_probe_lost(mut m: Mtu, bytes: u64, now: u64) {
     // Between Ethernet and the most there is hardly a path, so that is not searched.
     m.high = std.num.max(m.size, std.num.min(bytes - 1, ETHERNET))
     m.again_at = std.u64.saturating_add(now, m.how.again)
+}
+
+/// A packet of `bytes` got lost that is no probe. Whether that speaks against long ones.
+fn Mtu.on_lost(mut m: Mtu, bytes: u64, sent: u64) -> bool {
+    if bytes <= m.how.least || m.size <= m.how.least { return false }
+    if sent < m.full_from || (bytes <= m.newest && sent < m.newest_from) { return false }
+    m.shortest = std.num.min(m.shortest, bytes)
+    true
 }
 
 /// The peer takes no more than `most`.

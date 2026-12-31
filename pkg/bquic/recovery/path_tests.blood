@@ -311,11 +311,11 @@ test "a minute after long packets stopped arriving they are tried again, unless 
     assert p.packet_probe(now + 59_900 * MS) == .None && p.packet_probe(now + 60_000 * MS) == .Some(1_452)
 }
 
-/// `count` times one of 1,452 bytes gets lost and the three of 1,200 after it arrive.
-priv fn lose_long(mut p: Path, mut pn: u64, mut now: u64, count: u64) fails { Violation } {
+/// `count` times one of `bytes` gets lost and the three of 1,200 after it arrive.
+priv fn lose_long(mut p: Path, mut pn: u64, mut now: u64, count: u64, bytes: u64 = 1_452) fails { Violation } {
     let news = News {}
     for _ in 0..count {
-        p.on_sent(.App, Packet { bytes: 1_452, ..data(pn) }, now)
+        p.on_sent(.App, Packet { bytes, ..data(pn) }, now)
         for k in 1..4u64 { p.on_sent(.App, data(pn + k), now) }
         now += 10 * MS
         p.on_ack(.App, [Range { first: pn + 1, last: pn + 3 }], 0, .None, now, mut news)?
@@ -334,6 +334,38 @@ test "four losses in a row of long packets alone, and short ones are sent" {
     assert p.packet_size() == 1_452 && p.stats().black_holes == 0
     lose_long(mut p, mut pn, mut now, 1)?
     assert p.packet_size() == LEAST_PACKET && p.stats().black_holes == 1
+    // What left before that says nothing new, even if only the shortest arrive.
+    for _ in 0..5u64 {
+        p.on_sent(.App, Packet { bytes: 1_452, ..data(pn) }, now)
+        for k in 1..4u64 { p.on_sent(.App, Packet { bytes: 60, ..data(pn + k) }, now) }
+        now += 10 * MS
+        p.on_ack(.App, [Range { first: pn + 1, last: pn + 3 }], 0, .None, now, mut news)?
+        pn += 4
+    }
+    assert p.stats().black_holes == 1
+}
+
+test "a packet that arrives says nothing about longer ones that get lost" {
+    // The path carries 1,300 bytes, or 1,400, or loses by chance. The first to arrive was a full one.
+    for (lost, there, falls) in [(1_452u64, 1_250u64, true), (1_452, 1_451, true), (1_452, 1_452, false), (1_400, 1_400, false), (1_400, 1_452, false)] {
+        let (p, news) = (ready_with(Config { client: true, seed: 7, packet: 1_452 }, 10 * MS)?, News {})
+        p.on_sent(.App, Packet { bytes: 1_452, ..data(0) }, 10 * MS)
+        p.on_ack(.App, [Range { first: 0, last: 0 }], 0, .None, 20 * MS, mut news)?
+        // One of 1,250 gets lost by chance, the next arrives.
+        let (first, at) = (1u64, 20 * MS)
+        lose_long(mut p, mut first, mut at, 1, 1_250)?
+        p.on_sent(.App, Packet { bytes: 1_250, ..data(first) }, at)
+        p.on_ack(.App, [Range { first, last: first }], 0, .None, at + 10 * MS, mut news)?
+        for k in 0..8u64 {
+            let (pn, now) = (4 * k + first + 1, at + (k + 1) * 10 * MS)
+            p.on_sent(.App, Packet { bytes: lost, ..data(pn) }, now)
+            for n in 1..4u64 { p.on_sent(.App, Packet { bytes: there, ..data(pn + n) }, now + n) }
+            p.on_ack(.App, [Range { first: pn + 1, last: pn + 3 }], 0, .None, now + 10 * MS, mut news)?
+            assert news.lost.view_of() == [pn] && p.stats().black_holes == (if falls && k >= 3 { 1 } else { 0 })
+            if p.packet_size() == LEAST_PACKET { break }
+        }
+        assert p.packet_size() == (if falls { LEAST_PACKET } else { 1_452 })
+    }
 }
 
 test "a long packet that arrives late speaks for long ones, too" {
@@ -351,14 +383,49 @@ test "a long packet that arrives late speaks for long ones, too" {
 
 test "a lost packet says nothing about long ones when one as long that left later has arrived" {
     let (p, news) = (ready_with(Config { client: true, seed: 7, packet: 1_452, loss_packets: 100 }, 10 * MS)?, News {})
-    for pn in 0..7u64 { p.on_sent(.App, Packet { bytes: 1_452, ..data(pn) }, 10 * MS + pn * MS / 10) }
-    p.on_ack(.App, [Range { first: 6, last: 6 }], 0, .None, 20 * MS + 6 * MS / 10, mut news)?
-    // The timer gives them up one by one.
-    for pn in 0..6u64 {
-        p.on_timer(p.timer(), mut news)
+    // Full ones, of which the ACK names the newest first, and then a shorter one. Then only some of 1,400 bytes, of which the first
+    // gets lost.
+    let pn: u64 = 0
+    for (bytes, alone, last) in [(1_452u64, 0u64, 1_250u64), (1_452, 0, 1_250), (1_400, 1, 1_400)] {
+        let from = 10 * MS + pn * 20 * MS
+        for k in 0..alone { p.on_sent(.App, Packet { bytes, ..data(pn + k) }, from - 15 * MS) }
+        for k in 0..9u64 { p.on_sent(.App, Packet { bytes: if k == 8 { last } else { bytes }, ..data(pn + alone + k) }, from + k * MS / 10) }
+        pn += alone + 7
+        p.on_ack(.App, [Range { first: pn, last: pn + 1 }, Range { first: pn - 7, last: pn - 7 }], 0, .None, from + 10 * MS + 8 * MS / 10, mut news)?
+        assert news.lost.len() == alone
+        // The timer gives them up one by one.
+        for k in 0..6u64 {
+            p.on_timer(p.timer(), mut news)
+            assert news.lost.view_of() == [pn - 6 + k]
+        }
+        assert p.packet_size() == 1_452 && p.stats().black_holes == 0
+        pn += 2
+    }
+}
+
+test "packets that every path carries say nothing about long ones when they get lost" {
+    let (p, news) = (ready_with(Config { client: true, seed: 7, packet: 1_452 }, 10 * MS)?, News {})
+    for k in 0..8u64 {
+        let (pn, now) = (4 * k, (k + 1) * 10 * MS)
+        for n in 0..4u64 { p.on_sent(.App, Packet { bytes: if n == 0 { LEAST_PACKET } else { 60 }, ..data(pn + n) }, now) }
+        p.on_ack(.App, [Range { first: pn + 1, last: pn + 3 }], 0, .None, now + 10 * MS, mut news)?
         assert news.lost.view_of() == [pn]
     }
     assert p.packet_size() == 1_452 && p.stats().black_holes == 0
+}
+
+test "an arrival clears what was lost up to its length" {
+    let (p, news) = (ready_with(Config { client: true, seed: 7, packet: 1_452 }, 10 * MS)?, News {})
+    let (pn, now) = (0u64, 10 * MS)
+    for bytes in [1_400u64, 1_452, 1_452] { lose_long(mut p, mut pn, mut now, 1, bytes)? }
+    p.on_sent(.App, Packet { bytes: 1_400, ..data(pn) }, now)
+    p.on_ack(.App, [Range { first: pn, last: pn }], 0, .None, now + 10 * MS, mut news)?
+    pn += 1
+    now += 10 * MS
+    lose_long(mut p, mut pn, mut now, 3)?
+    assert p.packet_size() == 1_452 && p.stats().black_holes == 0
+    lose_long(mut p, mut pn, mut now, 1)?
+    assert p.packet_size() == LEAST_PACKET && p.stats().black_holes == 1
 }
 
 test "long packets come back when it was only the answer that was late" {

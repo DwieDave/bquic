@@ -451,7 +451,7 @@ priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
         }
         p.lost += bytes
         p.lost_packets += 1
-        if bytes > p.mtu.how.least && s.time >= p.mtu.suspect_from { long = true }
+        if p.mtu.on_lost(bytes, s.time) { long = true }
         if s.time > p.recovery_from || p.recovery_from == 0 {
             if !(p.config.congestion is .Bbr) { p.cubic.on_congestion(p.mtu.size, now) }
             p.start_recovery(now)
@@ -477,7 +477,7 @@ priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
         p.recovering = false
     }
     if !(p.config.congestion is .Bbr) { p.follow_cubic(p.mtu.size) }
-    if long && p.mtu.size > p.mtu.how.least {
+    if long {
         p.mtu.suspect += 1
         if p.mtu.suspect >= MTU_SUSPECTS { p.on_black_hole(now) }
     }
