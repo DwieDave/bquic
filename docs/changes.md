@@ -1,5 +1,25 @@
 # Changes
 
+## Next, not tagged yet
+
+Take it if your lines lose packets and your connections send long ones only now and then. No program has to change for it.
+
+### Fixed
+
+- **Fewer connections go back to short packets by chance.** When long packets stop arriving, bquic sends 1,200 bytes for a minute. It took three losses in a row for that, and counted some that said nothing: those of packets that left before a long one that arrived. Now only what left later counts, and it takes four, as with noq. Of 40 connections so many went back wrongly, in our simulation of a line of 100 Mbit/s and 40 ms that loses packets in both directions:
+
+  | | 2 % | 5 % | 10 % |
+  |---|---|---|---|
+  | a stream with BBR, 14 s | 0, before 2 | 0, before 39 | 0, before 40 |
+  | a stream with CUBIC, 14 s | 0, before 0 | 0, before 0 | 1, before 3 |
+  | 1,400 bytes every 50 ms and a key every 20 ms, 60 s | 0, before 1 | 0, before 5 | 3, before 24 |
+
+  In a stream that had cost next to nothing, since the length came back at once. Where long packets are rare it mostly lasted out the minute.
+
+### The price
+
+- Where a path really stops carrying long packets, bquic notices it later if they are rare. With those messages, in the median, after 195 ms and not 165 without loss, 197 and not 167 at 2 %, 209 and not 171 at 5 %, 265 and not 200 at 10 %. With a stream it takes as long as before, except with BBR on a line without loss: 683 ms and not 545.
+
 ## 0.3.13, 31 December 2026
 
 Take it if your connections have a second path, such as a relay, and send steadily, or if you send streams that never pause. No program has to change for it.
@@ -8,7 +28,7 @@ The figures are of one Mac, over UDP on loopback, with biroh 0.4.9 above bquic a
 
 ### Fixed
 
-- **Whoever sends without a pause notices sooner that a path is dead.** The time after which a connection asks again began anew with every packet it sent, as RFC 9002 has it, so a program that sent every few milliseconds noticed late. Now, when an answer is overdue, the connection asks on its other paths, and once one of them answers, that time counts from the first packet without an answer. Where a path died and neither end was told, the silence was 0.19 s and not 1.52 with a message every 5 ms, 0.21 and not 5.0 with one every 20 ms, and 0.36 and not 5.0 with one every 100 ms. Where, besides, a router lets nobody in to whom nothing was sent, it was 0.49 s and not 1.76 every 5 ms, and 0.53 and not 5.72 every 20 ms. With one path nothing changes. [`status.md`](status.md) says where this leaves the RFC.
+- **Whoever sends without a pause notices sooner that a path is dead.** The time after which a connection asks again began anew with every packet it sent, as RFC 9002 has it, so a program that sent every few milliseconds noticed late. Now, when an answer is overdue, the connection asks on its other paths, and once one of them answers, that time counts from the first packet without an answer. Where a path died and neither end was told, the next message came 0.19 s after that and not 1.52 with a message every 5 ms, 0.21 and not 5.0 with one every 20 ms, and 0.36 and not 5.0 with one every 100 ms. Where, besides, a router lets nobody in to whom nothing was sent, it was 0.49 s and not 1.76 every 5 ms, and 0.53 and not 5.72 every 20 ms. With one path nothing changes. [`status.md`](status.md) says where this leaves the RFC.
 - **A stream that never pauses finds the longest packet, too.** The search for it waited for a moment without anything to send, so such a stream could stay at 1,200 bytes for good. On a line of 100 Mbit/s and 40 ms that loses 2 %, a stream with CUBIC reached 1,452 bytes in 12 connections of 12, with 0.3.12 in none, and carried 3.67 MB in 14 s, not 3.04. With BBR it was 20 of 20, not 15, but there the stream carried no more than before: 79.1 MB, and 0.3.12 79.3 and 74.3 in two runs. With BBR and a relay beside it was 24 of 24, not 19. On the same line without loss it took 0.15 s and not 0.38 with CUBIC, 0.14 and not 0.47 with BBR, and the stream carried as much as before. A key pressed beside the stream came back as soon as before, the slowest one too, also where packets may have 8,940 bytes. It goes ahead of a waiting stream only once 64 KiB have left on that path, so short streams and handshakes take as long as before. With datagrams that always wait beside a stream it still never begins.
 
 ### Still behind
