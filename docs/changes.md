@@ -1,6 +1,6 @@
 # Changes
 
-## 0.3.14, not tagged yet
+## 0.3.14, 31 December 2026
 
 Take it if your lines lose packets and your connections send long ones only now and then, or datagrams beside a stream. No program has to change for it.
 
@@ -8,25 +8,32 @@ The figures are of one Mac, over UDP on loopback, with biroh above bquic and a l
 
 ### Fixed
 
-- **A stream no longer stands while shorter packets arrive beside it.** This is a weakness of 0.3.13 and before. When a path stops carrying long packets, bquic goes back to 1,200 bytes after a few losses in a row. But every packet above 1,200 bytes that arrived ended that row, whatever length had got lost. So where a path carried only 1,300 bytes from some moment on, a stream's packets of 1,452 all got lost, while datagrams of 1,250 beside it arrived and put the change off. With one every 20 ms the stream stood for 0.44 s with BBR, at most 1.71, and for 0.31 s with CUBIC, at most 1.20. Now it is 0.07 s, at most 0.15, and 0.11, at most 0.13. An arrival speaks for packets of its own length, or up to 7 bytes more.
+- **A stream no longer stands while shorter packets arrive beside it.** This is a weakness of 0.3.13 and before. When a path stops carrying long packets, bquic goes back to 1,200 bytes for a minute after a few losses in a row. A long packet that was still under way and arrives ends that sooner. But every packet above 1,200 bytes that arrived ended that row, whatever length had got lost. So where a path carried only 1,300 bytes from some moment on, a stream's packets of 1,452 all got lost, while datagrams of 1,250 beside it arrived and put the change off. With one every 20 ms the stream stood for 0.44 s with BBR, at most 1.71, and for 0.31 s with CUBIC, at most 1.20. Now it is 0.07 s, at most 0.15, and 0.11, at most 0.13. An arrival speaks for packets of its own length, or up to 7 bytes more.
 - **Fewer connections go back to short packets by chance.** It took three losses in a row, and some counted that said nothing: those of packets that left before a long one that arrived. Now only what left later counts, and it takes four, as with noq. So many connections went back wrongly within 60 s:
 
   | lost in both directions | 2 % | 5 % | 10 % |
   |---|---|---|---|
-  | a stream with BBR, of 20 | 0, before 8 | 0, before 18 | 0, before 20 |
-  | a stream with CUBIC, of 20 | 0, before 1 | 0, before 1 | 1, before 6 |
-  | 1,400 bytes every 50 ms and a key every 20 ms, of 40 | | | 2, before 24 |
+  | a stream with BBR, of 44 | 0, before 14 | 0, before 39 | 0, before 44 |
+  | a stream with CUBIC, of 44 | 0, before 3 | 0, before 3 | 6, before 15 |
+  | 1,400 bytes every 50 ms and a key every 20 ms, of 40 | not measured | not measured | 2, before 24 |
 
-  In a stream the length came back within a second. With the messages it stayed away for the rest of the minute in 22 of the 24: they sent short packets for 27 % of the time, now for 2 %.
+  So with CUBIC at 10 % it is rarer and not gone, and only both runs together show that. In a stream the length came back within a second. With the messages it stayed away for the rest of the minute in 22 of the 24: they sent short packets for 27 % of the time, now for 2 %.
 
 ### Still behind
 
-- **Behind 0.3.13**, as the price of the second point: where a path really stops carrying long packets and they are rare, bquic notices it 40 ms later. With those messages it took 0.164 s and not 0.122 without loss, 0.163 and not 0.124 at 2 %. With a stream alone it takes as long as before.
+- **Behind 0.3.13**, as the price of the second point: where a path really stops carrying long packets and they are rare, bquic notices it 40 ms later. With those messages it took 0.164 s and not 0.122 without loss, 0.163 and not 0.124 at 2 %. It grows with the loss: in our simulation it was 0.265 s and not 0.200 at 10 %. With a stream alone it takes as long as before.
 - Up to 7 bytes less count as the same length, since a key more or less in a packet makes that much. So where a path shrinks by 7 bytes or less, and packets of just the length it still carries go beside a stream, the stream can stand as before.
 
-### How much a stream with BBR carries
+### How much a stream carries
 
-It leaned down at first: in 60 rounds at 2, 5 and 10 % loss a stream carried less than with 0.3.13 in 37, by 4.5, 17 and 6 % in the median. By our rule that is level, since BBR varies much from one connection to the next. In our simulation, with the same losses in both versions, every connection that never went back to short packets before, 148 of 148, carried the same to the byte. The others carried 0.2 % more at 5 %, 262 connections, and 0.5 % less at 10 %, 300 connections, both within chance.
+With BBR it was behind once and level when measured again, so we take it for level:
+
+- In 72 rounds of 60 s at 2, 5 and 10 % loss it carried more than with 0.3.13 in 39 and less in 33. A first look of 60 rounds had leaned down, more in 23 and less in 37.
+- In 24 rounds of 14 s at 2 % loss it was behind: 75.7 MB and not 87.3, 13 % less compared round by round, less in 18. A copy of 0.3.13 beside it was 8.6 % behind 0.3.13 as well.
+- So the same was measured in 120 rounds, each version as two files in random order, all four at once. It carried 1.1 % more than with 0.3.13, more in 62 and less in 58.
+- In our simulation, with the same losses in both versions, the connections that never went back to short packets in 0.3.13 carried the same to the byte. Those that did carried 0.2 % more at 5 % loss and 0.5 % less at 10 %, where up to 1.2 % less cannot be ruled out.
+
+With CUBIC it was level in every row, with nothing lost and at 2, 5 and 10 %. A key beside a stream came back as soon as before at 2 % loss, with both.
 
 ## 0.3.13, 31 December 2026
 
