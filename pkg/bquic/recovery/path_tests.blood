@@ -346,8 +346,13 @@ test "four losses in a row of long packets alone, and short ones are sent" {
 }
 
 test "a packet that arrives says nothing about longer ones that get lost" {
-    // The path carries 1,300 bytes, or 1,400, or loses by chance. The first to arrive was a full one.
-    for (lost, there, falls) in [(1_452u64, 1_250u64, true), (1_452, 1_451, true), (1_452, 1_452, false), (1_400, 1_400, false), (1_400, 1_452, false)] {
+    // The path carries less than it did, or loses by chance. The first to arrive was a full one.
+    let cases = [
+        (1_452u64, 1_250u64, true), (1_452, 1_452, false), (1_400, 1_400, false), (1_400, 1_452, false),
+        // PPPoE takes 8 bytes. A key beside a message makes 6.
+        (1_452, 1_444, true), (1_438, 1_432, false), (1_452, 1_445, false)
+    ]
+    for (lost, there, falls) in cases {
         let (p, news) = (ready_with(Config { client: true, seed: 7, packet: 1_452 }, 10 * MS)?, News {})
         p.on_sent(.App, Packet { bytes: 1_452, ..data(0) }, 10 * MS)
         p.on_ack(.App, [Range { first: 0, last: 0 }], 0, .None, 20 * MS, mut news)?

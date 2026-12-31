@@ -7,6 +7,9 @@ const ETHERNET: u64 = 1_452
 const MTU_TRIES: u64 = 3
 /// noq, too, takes four for a sign, RFC 8899, section 4.3, names no number. With three, chance does it often where long packets are rare.
 const MTU_SUSPECTS: u64 = 4
+/// So many bytes make no difference there: one packet has a key beside its message and the next has none. Fewer than the 8 that PPPoE
+/// takes from a path.
+const MTU_NEAR: u64 = 7
 
 /// How the longest packet is searched for.
 @derive(Copy, Eq, Show)
@@ -69,7 +72,7 @@ fn Mtu.on_probe_acked(mut m: Mtu) {
 /// A packet of `bytes` has arrived. If that is longer than what is sent now, it went out before `on_black_hole`, which was wrong:
 /// only the ACK was late.
 fn Mtu.carried(mut m: Mtu, bytes: u64, sent: u64) {
-    if bytes >= m.shortest {
+    if bytes + MTU_NEAR >= m.shortest {
         m.suspect = 0
         m.shortest = NEVER
     }
@@ -96,7 +99,7 @@ fn Mtu.on_probe_lost(mut m: Mtu, bytes: u64, now: u64) {
 /// A packet of `bytes` got lost that is no probe. Whether that speaks against long ones.
 fn Mtu.on_lost(mut m: Mtu, bytes: u64, sent: u64) -> bool {
     if bytes <= m.how.least || m.size <= m.how.least { return false }
-    if sent < m.full_from || (bytes <= m.newest && sent < m.newest_from) { return false }
+    if sent < m.full_from || (bytes <= m.newest + MTU_NEAR && sent < m.newest_from) { return false }
     m.shortest = std.num.min(m.shortest, bytes)
     true
 }
