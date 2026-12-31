@@ -20,6 +20,7 @@ Take it if your lines lose packets and your connections send long ones only now 
 ### The price
 
 - Where a path really stops carrying long packets, bquic notices it later if they are rare. With those messages, in the median, after 195 ms and not 165 without loss, 197 and not 167 at 2 %, 209 and not 171 at 5 %, 265 and not 200 at 10 %. With a stream it takes as long as before, except with BBR on a line without loss: 683 ms and not 545.
+- Up to 7 bytes less count as the same length, since a key more or less in a packet makes that much. So where a path shrinks by 7 bytes or less, and packets of just the length it still carries go beside a stream, bquic is as slow to go back to short ones as before.
 
 ## 0.3.13, 31 December 2026
 

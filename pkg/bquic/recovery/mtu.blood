@@ -5,7 +5,7 @@ pub const LEAST_PACKET: u64 = 1_200
 /// What Ethernet carries, less IP and UDP headers. Tried first, since most paths carry it and few carry more.
 const ETHERNET: u64 = 1_452
 const MTU_TRIES: u64 = 3
-/// noq, too, takes four for a sign, RFC 8899, section 4.3, names no number. With three, chance does it often where long packets are rare.
+/// Four, as in noq. RFC 8899, section 4.3, names no number. With three, chance does it often where long packets are rare.
 const MTU_SUSPECTS: u64 = 4
 /// So many bytes make no difference there: one packet has a key beside its message and the next has none. Fewer than the 8 that PPPoE
 /// takes from a path.
