@@ -6,15 +6,16 @@ Take it if your lines lose packets and your connections send long ones only now 
 
 ### Fixed
 
-- **Fewer connections go back to short packets by chance.** When long packets stop arriving, bquic sends 1,200 bytes for a minute. It took three losses in a row for that, and counted some that said nothing: those of packets that left before a long one that arrived. Now only what left later counts, and it takes four, as with noq. Of 40 connections so many went back wrongly, in our simulation of a line of 100 Mbit/s and 40 ms that loses packets in both directions:
+- **Fewer connections go back to short packets by chance.** When long packets stop arriving, bquic sends 1,200 bytes for a minute. It took three losses in a row for that, and counted some that said nothing: those of packets that left before a long one that arrived. Now only what left later counts, and it takes four, as with noq. So many connections went back wrongly, in our simulation of a line of 100 Mbit/s and 40 ms that loses packets in both directions:
 
   | | 2 % | 5 % | 10 % |
   |---|---|---|---|
-  | a stream with BBR, 14 s | 0, before 2 | 0, before 39 | 0, before 40 |
-  | a stream with CUBIC, 14 s | 0, before 0 | 0, before 0 | 1, before 3 |
-  | 1,400 bytes every 50 ms and a key every 20 ms, 60 s | 0, before 1 | 0, before 5 | 3, before 24 |
+  | a stream with BBR, 14 s, of 40 | 0, before 2 | 0, before 39 | 0, before 40 |
+  | a stream with CUBIC, 14 s, of 40 | 0, before 0 | 0, before 0 | 1, before 3 |
+  | 1,400 bytes every 50 ms and a key every 20 ms, 60 s, of 120 | 0, before 2 | 1, before 18 | 14, before 69 |
 
   In a stream that had cost next to nothing, since the length came back at once. Where long packets are rare it mostly lasted out the minute.
+- **A packet that arrives says nothing about longer ones.** Every packet above 1,200 bytes that arrived spoke for all long ones. Where a path carries only 1,300 bytes from now on, a stream's packets of 1,452 all got lost, and packets of 1,220 with a datagram each arrived beside them and put off the change. In our simulation, with BBR and a datagram every 20 ms, that took up to 1.6 s, now 0.4. An arrival now speaks for packets of its own length, or up to 7 bytes more.
 
 ### The price
 
