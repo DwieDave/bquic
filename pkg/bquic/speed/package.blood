@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {}
     entry: "bquic.speed.main"
     deps: [
-        Dep { name: "bquic", caps: [], allow_ffi: true }
+        Dep { name: "bquic", caps: [.Net], allow_ffi: true }
         Dep { name: "bquic.native", caps: [], allow_ffi: true }
         Dep { name: "bquic.wire", caps: [], allow_ffi: true }
     ]

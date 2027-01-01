@@ -2,7 +2,7 @@
 Package {
     name: "mixed"
     deps: [
-        Dep { name: "bquic", caps: [], allow_ffi: true }
+        Dep { name: "bquic", caps: [.Net], allow_ffi: true }
         Dep { name: "bquic.native", caps: [], allow_ffi: true }
         Dep { name: "bquic.wire", caps: [], allow_ffi: true }
         Dep { name: "quic", caps: [.Clock, .Fs, .Net], allow_ffi: true }
