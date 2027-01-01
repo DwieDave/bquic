@@ -8,7 +8,7 @@ priv const READS: u64 = 4
 
 priv linear struct End { fd: std.os.Fd, here: std.sys.SocketAddr, poller: std.sys.Poller, ready: Vec<std.sys.PollEvent>, burst: bquic.Burst }
 
-priv fn End.open(here: std.sys.SocketAddr) -> End needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn End.open(here: std.sys.SocketAddr) -> End needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let fd = std.sys.bind_udp(here)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
@@ -26,7 +26,7 @@ priv fn End.close(move e: End) needs { std.sys.Net, std.sys.Poll } {
 
 /// Sends one burst, waits for a packet or a timer, at most `most`, and takes what is there. One burst and no more: whatever is
 /// written or comes in meanwhile waits until the sending is over.
-priv fn End.step(mut e: End, mut c: bquic.Connection, most: u64) needs { bquic.native.Native, std.sys.Clock, std.sys.Poll } fails { bquic.Error, std.sys.IoError } {
+priv fn End.step(mut e: End, mut c: bquic.Connection, most: u64) needs { std.sys.Net, bquic.native.Native, std.sys.Clock, std.sys.Poll } fails { bquic.Error, std.sys.IoError } {
     let full = c.write_burst(mut e.burst, std.sys.Clock.now())?
     if e.burst.len() > 0 { e.burst.send(e.fd, 0, e.burst.len()) }
     let (now, wait) = (std.sys.Clock.now(), if full { 0 } else { most })
@@ -49,7 +49,7 @@ priv fn config(args: Vec<str>) -> bquic.TransportConfig fails { std.Malformed, s
 
 priv fn key_of(seed: u8) -> bquic.RawKeyConfig { bquic.RawKeyConfig { seed: [seed; 32], alpn: ["speed"] } }
 
-priv fn keys(to: std.sys.SocketAddr, from: u16, args: Vec<str>) needs { bquic.native.Native, std.sys.Host } fails { bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+priv fn keys(to: std.sys.SocketAddr, from: u16, args: Vec<str>) needs { std.os.Libc, bquic.native.Native, std.sys.Host } fails { bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     let e = End.open(std.sys.SocketAddr.localhost(from))?
     defer e.close()
     let ctx = bquic.ClientTlsCtx.with_raw_key(key_of(1), std.crypto.ed25519_public([2; 32]))?
@@ -108,7 +108,7 @@ priv fn keys(to: std.sys.SocketAddr, from: u16, args: Vec<str>) needs { bquic.na
     std.sys.Stdio.eprintln("goodbye: the socket took it: $taken, said ${s.pkt_sent - before} times, $how after ${(std.sys.Clock.now() - start) / 1_000} us; ${s.pkt_sent} packets sent, ${s.pkt_recv} received")
 }
 
-priv fn take(at: std.sys.SocketAddr, args: Vec<str>) needs { bquic.native.Native, std.sys.Host } fails { bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+priv fn take(at: std.sys.SocketAddr, args: Vec<str>) needs { std.os.Libc, bquic.native.Native, std.sys.Host } fails { bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     let e = End.open(at)?
     defer e.close()
     let ctx = bquic.ServerTlsCtx.with_raw_key(key_of(2))?
@@ -165,8 +165,8 @@ priv fn port(args: Vec<str>, name: str, or: u16) -> u16 fails { std.Malformed, s
 /// `take` listens on [::1]:45002 and `keys` goes from 127.0.0.1:45001 to 127.0.0.1:45003, where `line.c` stands between them;
 /// `at=`, `from=` and `to=` name other ports. After that `long` (12 s beside the stream, not 5), `longer` (40 s), `seconds=N`, `plain` (the
 /// stream from the first moment and no keys), `direct` (nothing stands between them: `take direct`, `keys to=45002`), `cubic`, `window=BYTES` (a stream's may grow to that) and `each` (says every key).
-pub fn main() -> u8 fails { bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
-    provide { std.sys.Host, bquic.native.Native } {
+pub fn main() -> u8 needs { std.os.Libc } fails { bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let args = std.os.args()
         if args.contains("take") {
             let at = port(args, "at", 45_002)?

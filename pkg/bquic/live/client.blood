@@ -23,7 +23,7 @@ linear struct Port {
 }
 
 /// `tells_local`: as for `bquic.tune`.
-fn Port.open(at: std.sys.SocketAddr, tells_local: bool) -> Port needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { bquic.Error } {
+fn Port.open(at: std.sys.SocketAddr, tells_local: bool) -> Port needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll } fails { bquic.Error } {
     let fd = std.sys.bind_udp(at) catch { e => fail io(e) }
     errdefer std.sys.Net.close_quiet(move fd)
     if std.sys.Net.native_fd(fd) is .None { fail .IoError { detail: "this needs the system's own sockets" } }
@@ -44,7 +44,7 @@ fn Port.close(move p: Port) needs { std.sys.Net, std.sys.Poll } {
 
 /// Sends one burst of what `c` has to send now, so that whatever came is read before the next: a window can be a thousand packets.
 /// What the socket has no room for is lost, as any packet can be.
-fn Port.flush(mut p: Port, mut c: bquic.Connection, now: u64) needs { bquic.native.Native } fails { bquic.Error } {
+fn Port.flush(mut p: Port, mut c: bquic.Connection, now: u64) needs { std.sys.Net, bquic.native.Native } fails { bquic.Error } {
     p.more = false
     p.more = c.write_burst(mut p.out, now)?
     if c.is_closing() {
@@ -79,14 +79,14 @@ pub linear struct Client {
 
 /// Connects to `remote` and waits for the end of the handshake, as long as `handshake_timeout_ms` allows. With `check_peer` it comes
 /// back earlier: once `peer_certs` says who the server is, and `accept_peer` or `refuse_peer` is due.
-pub fn Client.connect(remote: std.sys.SocketAddr, config: bquic.ClientConfig) -> Client needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+pub fn Client.connect(remote: std.sys.SocketAddr, config: bquic.ClientConfig) -> Client needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     let c = begin(remote, config)?
     errdefer c.destroy()
     while !c.conn.is_handshake_completed() && !c.conn.awaits_word() { c.drive_once(50)? }
     c
 }
 
-priv fn begin(remote: std.sys.SocketAddr, config: bquic.ClientConfig) -> Client needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+priv fn begin(remote: std.sys.SocketAddr, config: bquic.ClientConfig) -> Client needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     let port = Port.open(if remote.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }, false)?
     errdefer port.close()
     let tls = bquic.ClientTlsCtx.new(config)?
@@ -128,39 +128,39 @@ pub fn Client.initiate_key_update(mut c: Client) needs { bquic.native.Native, st
 // These send at once.
 
 /// See `bquic.Connection.accept_peer`.
-pub fn Client.accept_peer(mut c: Client) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+pub fn Client.accept_peer(mut c: Client) needs { std.sys.Net, bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     c.conn.accept_peer(std.sys.Clock.now())?
     c.flush()?
 }
 
 /// See `bquic.Connection.refuse_peer`.
-pub fn Client.refuse_peer(mut c: Client, alert: u8 = 49) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+pub fn Client.refuse_peer(mut c: Client, alert: u8 = 49) needs { std.sys.Net, bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     c.conn.refuse_peer(std.sys.Clock.now(), alert)?
     c.flush()?
 }
 
-pub fn Client.stream_finish(mut c: Client, id: bquic.wire.StreamId) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+pub fn Client.stream_finish(mut c: Client, id: bquic.wire.StreamId) needs { std.sys.Net, bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     c.conn.stream_finish(id)?
     c.flush()?
 }
 
-pub fn Client.stream_reset(mut c: Client, id: bquic.wire.StreamId, app_error_code: u64) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+pub fn Client.stream_reset(mut c: Client, id: bquic.wire.StreamId, app_error_code: u64) needs { std.sys.Net, bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     c.conn.stream_reset(id, app_error_code)?
     c.flush()?
 }
 
-pub fn Client.stream_stop_sending(mut c: Client, id: bquic.wire.StreamId, app_error_code: u64) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+pub fn Client.stream_stop_sending(mut c: Client, id: bquic.wire.StreamId, app_error_code: u64) needs { std.sys.Net, bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     c.conn.stream_stop_sending(id, app_error_code)?
     c.flush()?
 }
 
-pub fn Client.send_datagram(mut c: Client, data: [u8]) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+pub fn Client.send_datagram(mut c: Client, data: [u8]) needs { std.sys.Net, bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     c.conn.send_datagram(data)?
     c.flush()?
 }
 
 /// Writes all of `data`, and waits while there is no room for it.
-pub fn Client.stream_write_all(mut c: Client, id: bquic.wire.StreamId, data: [u8], fin: bool) needs { bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+pub fn Client.stream_write_all(mut c: Client, id: bquic.wire.StreamId, data: [u8], fin: bool) needs { std.sys.Net, bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     let at = c.conn.stream_write(id, data, fin)?
     while at < data.len() {
         c.drive_once(50)?
@@ -170,7 +170,7 @@ pub fn Client.stream_write_all(mut c: Client, id: bquic.wire.StreamId, data: [u8
 }
 
 /// Appends to `out` what comes on `id` until its end, or until it is `max_bytes`, and says how much it was.
-pub fn Client.stream_read_to_end(mut c: Client, id: bquic.wire.StreamId, mut out: std.bytes.Bytes, max_bytes: u64, timeout_ms: u64) -> u64 needs { bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+pub fn Client.stream_read_to_end(mut c: Client, id: bquic.wire.StreamId, mut out: std.bytes.Bytes, max_bytes: u64, timeout_ms: u64) -> u64 needs { std.sys.Net, bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     let (got, until) = (0u64, after(std.sys.Clock.now(), timeout_ms))
     loop {
         let r = c.conn.stream_read(id, mut out, max_bytes - got)?
@@ -183,10 +183,10 @@ pub fn Client.stream_read_to_end(mut c: Client, id: bquic.wire.StreamId, mut out
 }
 
 /// Sends one burst. What is left goes with the next, or with `drive_once`.
-pub fn Client.flush(mut c: Client) needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } { c.port.flush(mut c.conn, std.sys.Clock.now())? }
+pub fn Client.flush(mut c: Client) needs { std.sys.Net, bquic.native.Native, std.sys.Clock } fails { bquic.Error } { c.port.flush(mut c.conn, std.sys.Clock.now())? }
 
 /// Sends, takes in what came, after waiting up to `timeout_ms` for something, and sends again. Fails when the connection is over.
-pub fn Client.drive_once(mut c: Client, timeout_ms: u64) needs { bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+pub fn Client.drive_once(mut c: Client, timeout_ms: u64) needs { std.sys.Net, bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     c.flush()?
     if !c.take_in()? && !c.port.more {
         let now = std.sys.Clock.now()
@@ -202,7 +202,7 @@ pub fn Client.drive_once(mut c: Client, timeout_ms: u64) needs { bquic.native.Na
 }
 
 /// Whether anything came.
-priv fn Client.take_in(mut c: Client) -> bool needs { bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
+priv fn Client.take_in(mut c: Client) -> bool needs { std.sys.Net, bquic.native.Native, std.sys.Clock } fails { bquic.Error } {
     let taken: u64 = 0
     while taken < MOST_IN {
         c.port.got.receive(c.port.fd)?
@@ -224,7 +224,7 @@ priv fn Client.take_in(mut c: Client) -> bool needs { bquic.native.Native, std.s
 
 /// Says goodbye. `c` still has to be released, and until `is_closing` is false the server may not have heard: `drive_once` says it
 /// again if need be, and fails with `Draining` meanwhile.
-pub fn Client.send_close(mut c: Client, app_error_code: u64, reason: str) needs { bquic.native.Native, std.sys.Clock } {
+pub fn Client.send_close(mut c: Client, app_error_code: u64, reason: str) needs { std.sys.Net, bquic.native.Native, std.sys.Clock } {
     let (bye, now) = (std.bytes.Bytes.new(), std.sys.Clock.now())
     if (try c.conn.close(app_error_code, reason, mut bye, now)) is .Ok(n) && n > 0 {
         let (from, to) = c.conn.addressed()

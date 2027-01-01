@@ -47,7 +47,7 @@ priv fn arrivals(fd: std.os.Fd, n: u64, read: (mut Burst) -> bool) -> Vec<Came> 
 }
 
 test "a burst arrives as it was sent" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (from, to) = (udp()?, udp()?)
         defer close(move from)
         defer close(move to)
@@ -114,7 +114,7 @@ test "whoever sends learns how many packets the socket did not take, and why" {
 test "no packet is cut in pieces on its way" {
     // Linux' own loopback takes every packet whole.
     if !(std.os.target() is .MacOs) { return }
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (from, to) = (udp()?, udp()?)
         defer close(move from)
         defer close(move to)
@@ -261,7 +261,7 @@ test "without a way to the peer there is no socket beside another" {
 }
 
 test "packets keep their ECN marks, and those with different marks go apart" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (four, six) = (std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0))
         // The last: IPv4 at a socket for both, where the system has the most to say about a packet.
         for (any, at) in [(four, four), (six, six), (four, std.sys.SocketAddr.unspecified_v6(0))] {
@@ -297,7 +297,7 @@ test "packets keep their ECN marks, and those with different marks go apart" {
 }
 
 /// What comes to `fd` within a second: at which of our addresses, and from where.
-priv fn one_at(fd: std.os.Fd, here: std.sys.SocketAddr) -> (std.sys.SocketAddr, std.sys.SocketAddr) needs { bquic.native.Native, std.sys.Clock } fails { Error } {
+priv fn one_at(fd: std.os.Fd, here: std.sys.SocketAddr) -> (std.sys.SocketAddr, std.sys.SocketAddr) needs { std.sys.Net, bquic.native.Native, std.sys.Clock } fails { Error } {
     let (b, until) = (Burst.new(), std.sys.Clock.now() + 1_000_000_000)
     while std.sys.Clock.now() < until {
         b.receive(fd)?
@@ -307,7 +307,7 @@ priv fn one_at(fd: std.os.Fd, here: std.sys.SocketAddr) -> (std.sys.SocketAddr, 
 }
 
 test "a packet says at which of our addresses it came, and the answer leaves from there" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         // Each system has a second address on its loopback, one that it would not choose by itself.
         let second = if std.os.linux() { "127.0.0.2:0" } else { "[fe80::1%1]:0" }
         for name in ["127.0.0.1:0", "[::1]:0", second] {
@@ -346,7 +346,7 @@ test "a packet says at which of our addresses it came, and the answer leaves fro
 }
 
 test "packets from different addresses of ours go apart, and only a socket that can have several is told at which one" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let b = packets([300, 300, 300], std.sys.SocketAddr.localhost(1))
         b.locals[2] = raw_addr_of(std.sys.SocketAddr.localhost(9))
         assert b.alike(0) == 2
@@ -382,7 +382,7 @@ test "packets from different addresses of ours go apart, and only a socket that 
 }
 
 test "more packets than one piece can hold arrive in their order" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (from, to) = (udp()?, udp()?)
         defer close(move from)
         defer close(move to)
@@ -399,7 +399,7 @@ test "more packets than one piece can hold arrive in their order" {
 }
 
 /// The last is one byte shorter.
-priv fn send_64(fd: std.os.Fd, size: u64, ecn: u8, to: std.sys.SocketAddr) needs { bquic.native.Native } {
+priv fn send_64(fd: std.os.Fd, size: u64, ecn: u8, to: std.sys.SocketAddr) needs { std.sys.Net, bquic.native.Native } {
     let sizes = [size; 64]
     sizes[63] = size - 1
     let out = packets(sizes, to)
@@ -408,7 +408,7 @@ priv fn send_64(fd: std.os.Fd, size: u64, ecn: u8, to: std.sys.SocketAddr) needs
 }
 
 test "what comes in pieces is cut into the packets that were sent" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         // At all addresses, so that the system says with each piece at which it came.
         let (one, other, to) = (udp()?, udp()?, std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?)
         defer close(move one)

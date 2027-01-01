@@ -546,7 +546,7 @@ test "anybody can seal an Initial, and none of them does harm" {
 }
 
 test "iroh changes the keys while it echoes, and so do we" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }
@@ -594,7 +594,7 @@ test "iroh changes the keys while it echoes, and so do we" {
 }
 
 test "iroh comes back after our Retry and gets its echo" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }

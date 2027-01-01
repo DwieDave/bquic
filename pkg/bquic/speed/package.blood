@@ -2,6 +2,7 @@
 Package {
     name: "bquic.speed"
     version: "0.3.14"
+    ffi: Ffi {}
     entry: "bquic.speed.main"
     deps: [
         Dep { name: "bquic", caps: [], allow_ffi: true }

@@ -4,7 +4,7 @@
 namespace bquic.live
 
 test "a server takes 1024 connections if nobody says otherwise, and one at least" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let config = test_server_cfg(bquic.TransportConfig {}, ["h3"])
         assert config.max_connections == 1_024
         for (most, longest, good) in [(1u64, 1_200u64, true), (0, 1_200, false), (4, 1_199, false)] {
@@ -22,7 +22,7 @@ test "a server takes 1024 connections if nobody says otherwise, and one at least
 }
 
 test "of too many events the oldest go" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let s = Server.bind(std.sys.SocketAddr.localhost(0), test_server_cfg(bquic.TransportConfig {}, ["h3"]))?
         defer s.close()
         for i in 0..MOST_EVENTS + 20 { s.tell(.DatagramReceived { conn_id: i }) }

@@ -4,6 +4,172 @@
  * Taken from the C of Blood's package `quic` (MIT, Copyright (c) 2026 Anomaly; see LICENSE.quic) with the changes that
  * biroh made to it.
  */
+#ifdef _WIN32
+/* Windows, by the plainest way: one call for each packet, no ECN, and the system does not say at which of our addresses
+ * a packet came. No news of the network and no socket beside another. */
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mstcpip.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+
+#define BQ_OK 0
+#define BQ_MORE 1
+#define BQ_ERR_INVALID_ARG -1
+#define BQ_ERR_INVALID_STATE -5
+#define BQ_ERR_INTERNAL -18
+#define BQ_UDP_BATCH_MAX 64u
+
+/* `Addr` in native.blood. */
+typedef struct {
+    uint8_t ip[16];
+    uint32_t scope_id;
+    uint16_t port;
+    uint8_t family; /* 4 or 6; 0: none */
+    uint8_t ecn;
+} bq_addr;
+
+static int bq_to_sockaddr(const bq_addr *a, struct sockaddr_storage *ss, int *len) {
+    memset(ss, 0, sizeof(*ss));
+    if (a->family == 4) {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)ss;
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons(a->port);
+        memcpy(&s4->sin_addr, a->ip, 4);
+        *len = (int)sizeof(*s4);
+        return 0;
+    }
+    if (a->family == 6) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)ss;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons(a->port);
+        s6->sin6_scope_id = a->scope_id;
+        memcpy(&s6->sin6_addr, a->ip, 16);
+        *len = (int)sizeof(*s6);
+        return 0;
+    }
+    return -1;
+}
+
+static void bq_from_sockaddr(const struct sockaddr_storage *ss, bq_addr *out) {
+    memset(out, 0, sizeof(*out));
+    if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)ss;
+        out->family = 4;
+        out->port = ntohs(s4->sin_port);
+        memcpy(out->ip, &s4->sin_addr, 4);
+    } else if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)ss;
+        out->family = 6;
+        out->port = ntohs(s6->sin6_port);
+        out->scope_id = s6->sin6_scope_id;
+        memcpy(out->ip, &s6->sin6_addr, 16);
+    }
+}
+
+static int32_t bq_end(int32_t fd, int own, bq_addr *out) {
+    if (!out) return BQ_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    struct sockaddr_storage ss;
+    int len = sizeof(ss);
+    if ((own ? getsockname((SOCKET)fd, (struct sockaddr *)&ss, &len) : getpeername((SOCKET)fd, (struct sockaddr *)&ss, &len)) != 0) return BQ_ERR_INVALID_STATE;
+    bq_from_sockaddr(&ss, out);
+    return out->family != 0 ? BQ_OK : BQ_ERR_INVALID_STATE;
+}
+
+int32_t bquic_peer_of_fd(int32_t fd, bq_addr *out) { return bq_end(fd, 0, out); }
+int32_t bquic_own_of_fd(int32_t fd, bq_addr *out) { return bq_end(fd, 1, out); }
+int32_t bquic_network_news(void) { return -1; }
+int32_t bquic_udp_beside(int32_t fd, const bq_addr *remote) { (void)fd; (void)remote; return -1; }
+
+void bquic_whole_udp_fd(int32_t fd) {
+    DWORD on = 1;
+    (void)setsockopt((SOCKET)fd, IPPROTO_IP, IP_DONTFRAGMENT, (const char *)&on, sizeof(on));
+    (void)setsockopt((SOCKET)fd, IPPROTO_IPV6, IPV6_DONTFRAG, (const char *)&on, sizeof(on));
+}
+
+int32_t bquic_tune_udp_fd(int32_t fd, uint32_t buf_bytes, int32_t tells) {
+    (void)tells;
+    if (fd < 0) return BQ_ERR_INVALID_ARG;
+    /* Without this, an ICMP "port unreachable" for one peer makes the next read of the socket fail. */
+    BOOL off = FALSE;
+    DWORD got = 0;
+    (void)WSAIoctl((SOCKET)fd, SIO_UDP_CONNRESET, &off, sizeof(off), NULL, 0, &got, NULL, NULL);
+    int sz = buf_bytes > (uint32_t)INT_MAX ? INT_MAX : (int)buf_bytes;
+    (void)setsockopt((SOCKET)fd, SOL_SOCKET, SO_RCVBUF, (const char *)&sz, sizeof(sz));
+    (void)setsockopt((SOCKET)fd, SOL_SOCKET, SO_SNDBUF, (const char *)&sz, sizeof(sz));
+    return BQ_OK;
+}
+
+static int bq_passing(int e) { return e == WSAEWOULDBLOCK || e == WSAENOBUFS || e == WSAEINTR; }
+
+static _Thread_local int bq_send_errno;
+
+int32_t bquic_udp_send_each(int32_t fd, const bq_addr *remote, const uint8_t *buf, const uint32_t *lens, size_t count, size_t *sent_out) {
+    struct sockaddr_storage ss;
+    int slen = 0;
+    *sent_out = 0;
+    if (remote->family != 0 && bq_to_sockaddr(remote, &ss, &slen) != 0) return BQ_ERR_INVALID_ARG;
+    for (size_t i = 0; i < count; i++) {
+        if (sendto((SOCKET)fd, (const char *)buf, (int)lens[i], 0, slen ? (const struct sockaddr *)&ss : NULL, slen) == SOCKET_ERROR) {
+            int e = WSAGetLastError();
+            if (*sent_out == 0) bq_send_errno = e;
+            if (e == WSAEMSGSIZE) return *sent_out > 0 ? BQ_OK : BQ_ERR_INVALID_ARG;
+            return (*sent_out > 0 || bq_passing(e)) ? BQ_OK : BQ_ERR_INTERNAL;
+        }
+        buf += lens[i];
+        (*sent_out)++;
+    }
+    return BQ_OK;
+}
+
+int32_t bquic_udp_send_batch(int32_t fd, const bq_addr *remote, const bq_addr *local, const uint8_t *buf, const uint32_t *lens, size_t count, size_t *sent_out) {
+    if (fd < 0 || !remote || !local || !buf || !lens || !sent_out) return BQ_ERR_INVALID_ARG;
+    return bquic_udp_send_each(fd, remote, buf, lens, count > BQ_UDP_BATCH_MAX ? BQ_UDP_BATCH_MAX : count, sent_out);
+}
+
+int32_t bquic_udp_send_error(void) { return bq_send_errno; }
+
+int32_t bquic_udp_recv_each(int32_t fd, uint8_t *buf, size_t slot_stride, uint32_t *lens_out, bq_addr *addrs_out, size_t max_pkts, size_t *recv_out) {
+    for (*recv_out = 0; *recv_out < max_pkts;) {
+        /* The socket may be a blocking one: read only what is there. */
+        WSAPOLLFD ready = { (SOCKET)fd, POLLRDNORM, 0 };
+        int n = WSAPoll(&ready, 1, 0);
+        if (n == 0) return BQ_OK;
+        if (n < 0) return *recv_out > 0 ? BQ_OK : BQ_ERR_INTERNAL;
+        struct sockaddr_storage from;
+        int flen = sizeof(from);
+        int len = recvfrom((SOCKET)fd, (char *)buf + *recv_out * slot_stride, (int)slot_stride, 0, (struct sockaddr *)&from, &flen);
+        if (len == SOCKET_ERROR) {
+            int e = WSAGetLastError();
+            /* Too long for its place: it is lost, and those after it are not. */
+            if (e == WSAEMSGSIZE || e == WSAECONNRESET) continue;
+            return (*recv_out > 0 || bq_passing(e)) ? BQ_OK : BQ_ERR_INTERNAL;
+        }
+        lens_out[*recv_out] = (uint32_t)len;
+        bq_from_sockaddr(&from, &addrs_out[*recv_out]);
+        (*recv_out)++;
+    }
+    return BQ_MORE;
+}
+
+int32_t bquic_udp_recv_batch(int32_t fd, uint8_t *buf, size_t buf_len, size_t slot_stride, uint32_t *lens_out, uint64_t *starts_out, bq_addr *addrs_out, bq_addr *locals_out, size_t max_pkts, size_t *recv_out) {
+    if (fd < 0 || !buf || slot_stride == 0 || !lens_out || !starts_out || !addrs_out || !locals_out || !recv_out) return BQ_ERR_INVALID_ARG;
+    *recv_out = 0;
+    if (max_pkts > buf_len / slot_stride) max_pkts = buf_len / slot_stride;
+    if (max_pkts == 0) return BQ_ERR_INVALID_ARG;
+    if (max_pkts > BQ_UDP_BATCH_MAX) max_pkts = BQ_UDP_BATCH_MAX;
+    memset(locals_out, 0, max_pkts * sizeof(*locals_out));
+    for (size_t i = 0; i < max_pkts; i++) starts_out[i] = i * slot_stride;
+    return bquic_udp_recv_each(fd, buf, slot_stride, lens_out, addrs_out, max_pkts, recv_out);
+}
+#else
 #ifdef __linux__
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -607,3 +773,4 @@ int32_t bquic_udp_recv_batch(
     return bquic_udp_recv_each(fd, buf, slot_stride, lens_out, addrs_out, max_pkts, recv_out);
 #endif
 }
+#endif /* _WIN32 */
