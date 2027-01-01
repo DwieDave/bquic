@@ -1,4 +1,4 @@
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: ["pkg/bquic", "pkg/bquic/native", "pkg/bquic/wire", "pkg/bquic/recovery", "pkg/bquic/live", "pkg/bquic/speed", "pkg/bquic/from_quic", "examples/hello", "examples/ios", "tools/interop/noq/end"]
 }
