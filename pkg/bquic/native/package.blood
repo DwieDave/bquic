@@ -51,6 +51,9 @@ Package {
             // Without the last one OpenSSL's macros put the full path of tls.c into every program.
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-DOPENSSL_NO_FILENAMES"]
             include_dirs: ["include"]
+            // For Android Blood reads `common` only, as for iOS.
+            libs: ["optional=ssl-android-arm64", "optional=crypto-android-arm64"]
+            lib_dirs: ["linux/lib"]
         }
         // For iOS Blood reads `common` only: whoever builds an app links the two libraries in `ios` or `ios-sim`, see README.md.
         macos: Link { libs: ["ssl", "crypto"], lib_dirs: ["macos/lib"] }
