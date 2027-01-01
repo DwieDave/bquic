@@ -14,7 +14,16 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#ifdef _WIN32
+/* Only the once of pthreads is used here. */
+#include <windows.h>
+typedef INIT_ONCE pthread_once_t;
+#define PTHREAD_ONCE_INIT INIT_ONCE_STATIC_INIT
+static BOOL CALLBACK bq_run_once(PINIT_ONCE once, PVOID make, PVOID *context) { (void)once; (void)context; ((void (*)(void))make)(); return TRUE; }
+static int pthread_once(pthread_once_t *once, void (*make)(void)) { return InitOnceExecuteOnce(once, bq_run_once, (PVOID)make, NULL) ? 0 : 1; }
+#else
 #include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +34,9 @@
 #if defined(__linux__) && defined(__x86_64__)
 #pragma comment(lib, "ssl-x86_64")
 #pragma comment(lib, "crypto-x86_64")
+#elif defined(__ANDROID__) && defined(__aarch64__)
+#pragma comment(lib, "ssl-android-arm64")
+#pragma comment(lib, "crypto-android-arm64")
 #elif defined(__linux__) && defined(__aarch64__)
 #pragma comment(lib, "ssl-arm64")
 #pragma comment(lib, "crypto-arm64")

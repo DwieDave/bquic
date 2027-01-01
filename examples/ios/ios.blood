@@ -9,7 +9,7 @@ fn of(b: [u8]) -> std.bytes.Bytes {
 }
 
 /// Sends back what comes, until `over`. `port` gets the server's, or `std.u64.MAX` when there is none.
-fn serve(config: bquic.ServerConfig, port: std.sync.Atomic<u64>, over: std.sync.Atomic<u64>) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+fn serve(config: bquic.ServerConfig, port: std.sync.Atomic<u64>, over: std.sync.Atomic<u64>) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     let server = bquic.live.Server.bind(std.sys.SocketAddr.localhost(0), config) catch {
         e => {
             port.store(std.u64.MAX, .Release)
@@ -40,7 +40,7 @@ fn serve(config: bquic.ServerConfig, port: std.sync.Atomic<u64>, over: std.sync.
 }
 
 /// Sends `size` bytes and reads them back.
-fn call(port: u16, root: [u8], size: u64) -> bquic.ConnStats needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+fn call(port: u16, root: [u8], size: u64) -> bquic.ConnStats needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     let client = bquic.live.Client.connect(std.sys.SocketAddr.localhost(port), bquic.ClientConfig { server_name: "localhost", alpn: ["echo"], ca_pem: .Some(of(root)) })?
     defer client.destroy()
     let (data, back, sent) = (std.bytes.Bytes.with_capacity(size), std.bytes.Bytes.new(), 0u64)
@@ -58,7 +58,7 @@ fn call(port: u16, root: [u8], size: u64) -> bquic.ConnStats needs { bquic.nativ
     fail .Timeout
 }
 
-fn echo(cert: [u8], key: [u8], root: [u8], size: u64) -> bquic.ConnStats needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { bquic.Error } {
+fn echo(cert: [u8], key: [u8], root: [u8], size: u64) -> bquic.ConnStats needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { bquic.Error } {
     let config = bquic.ServerConfig { cert_pem: of(cert), key_pem: of(key), alpn: ["echo"] }
     let (port, over) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
     scope {
@@ -74,7 +74,7 @@ fn echo(cert: [u8], key: [u8], root: [u8], size: u64) -> bquic.ConnStats needs {
 
 /// 0: all went well. PEM: the server's certificate and key, the root that signed it, and one that did not.
 @export("bquic_on_ios") pub fn on_ios(cert: [u8], key: [u8], root: [u8], other: [u8]) -> i32 {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
         let keys = talk() catch { e => "$e" }
         std.sys.Stdio.eprintln("keys without certificates: $keys")
         let (size, began) = (4_000_000u64, std.sys.Clock.now())

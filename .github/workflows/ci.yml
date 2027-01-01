@@ -11,10 +11,10 @@ permissions:
   contents: read
 
 env:
-  BLOOD: 0.0.28
-  # The commit of Blood's tag v0.0.28, and its installer there.
-  BLOOD_COMMIT: c3b7430d145ebedb7248e0b92a86780d14c8c211
-  INSTALLER_SHA256: 29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251
+  BLOOD: 0.0.30
+  # The commit of Blood's tag v0.0.30, and its installer there.
+  BLOOD_COMMIT: c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
+  INSTALLER_SHA256: aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e
   # iroh 1.7.0 as the tests' other end: pkg/iroh/interop of biroh, which has the same owner, at its tag v0.2.1.
   PEER: https://github.com/${{ github.repository_owner }}/biroh
   PEER_COMMIT: 1a8c32359dd5f5d95a1f58a989e7269d664893da
@@ -33,13 +33,13 @@ jobs:
         include:
           - system: linux-x86_64
             runner: ubuntu-24.04
-            blood_sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+            blood_sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
           - system: linux-arm64
             runner: ubuntu-24.04-arm
-            blood_sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+            blood_sha256: db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
           - system: macos-arm64
             runner: macos-26
-            blood_sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+            blood_sha256: 302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
     defaults:
       run:
         shell: bash

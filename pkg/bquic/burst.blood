@@ -165,7 +165,13 @@ pub fn Burst.piece(b: Burst, i: u64, n: u64) -> [u8] from { b } { b.bytes.view_o
 /// `tells_local`: a socket at 0.0.0.0 or [::] is told with each packet at which of our addresses it came, for `Burst.local`. A
 /// server there needs that to answer from the address that was called. Whoever never asks `Burst.local` passes false, which
 /// makes every packet cheaper.
-pub fn tune(fd: std.os.Fd, tells_local: bool = true) needs { bquic.native.Native } {
+pub fn tune(fd: std.os.Fd, tells_local: bool = true) needs { std.os.Libc, bquic.native.Native } {
+    if std.os.windows() {
+        // The C side cannot reach the socket; without room, a fast sender loses packets.
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, SOCKET_BYTES.to_i32()) catch { _ => () }
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, SOCKET_BYTES.to_i32()) catch { _ => () }
+        return
+    }
     bquic.native.Native.whole_udp_fd(fd.borrow().raw_fd())
     let _ = bquic.native.Native.tune_udp_fd(fd.borrow().raw_fd(), SOCKET_BYTES, if tells_local { 1 } else { 0 })
 }
@@ -190,15 +196,17 @@ pub fn own_addr(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { bquic.nativ
 /// Read it empty with `std.sys.Net.recv` and then look anew. What is in it is the system's own and differs between them, some of it is about
 /// nothing that changed, and a failure other than `WouldBlock` can mean that there was more than it holds: look anew then too.
 /// On macOS and iOS any program makes it speak by asking the system for a route, so look only once in a short while, however much comes.
-pub fn network_news() -> Option<std.os.Fd> needs { bquic.native.Native } {
+pub fn network_news() -> Option<std.os.Fd> needs { bquic.native.Native, std.os.Libc } {
     let made = bquic.native.Native.network_news()
     if made < 0 { .None } else { .Some(std.os.from_raw(made)) }
 }
 
 /// Fills `b` with what the UDP socket `fd` has, without waiting. `fd` has to be the system's own:
 /// `std.sys.Net.native_fd` says so.
-pub fn Burst.receive(mut b: Burst, fd: std.os.Fd) needs { bquic.native.Native } fails { Error } {
+pub fn Burst.receive(mut b: Burst, fd: std.os.Fd) needs { bquic.native.Native, std.sys.Net } fails { Error } {
     b.turn(false)
+    if std.os.windows() { try b.receive_by_std(fd)
+        return }
     let got = std.ffi.CSize.from_u64(0)
     let rc = bquic.native.Native.udp_recv_batch(
         fd.borrow().raw_fd(), mut b.bytes.slice_mut(0, BURST * SLOT), std.ffi.CSize.from_u64(BURST * SLOT), std.ffi.CSize.from_u64(SLOT), mut b.sizes.slice_mut(0, most_in()),
@@ -208,6 +216,27 @@ pub fn Burst.receive(mut b: Burst, fd: std.os.Fd) needs { bquic.native.Native } 
     b.len = got.to_u64()
     b.full = rc == 1
     for i in 0..b.len { b.sizes[i] = std.num.min(b.sizes[i], SLOT.to_u32()) }
+}
+
+/// `receive` on Windows, where the C side cannot reach a socket: Blood keeps the system's handle to itself.
+priv fn Burst.receive_by_std(mut b: Burst, fd: std.os.Fd) needs { std.sys.Net } fails { Error } {
+    let one = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let most = most_in()
+    while n < most && (std.sys.Net.readable(fd) catch { _ => 0 }) > 0 {
+        one.clear()
+        let from = std.sys.Net.recv_from(fd, mut one, 65_536) catch { std.sys.IoError { kind: .WouldBlock, .. } => break, _ => fail Error.IoError { detail: "UDP recv failed" } }
+        let at = n * SLOT
+        let len = std.num.min(one.len(), SLOT)
+        for k in 0..len { b.bytes.set(at + k, one.byte(k)) }
+        b.starts[n] = at
+        b.sizes[n] = len.to_u32()
+        b.addrs[n] = raw_addr_of(from.addr)
+        b.locals[n] = NOWHERE
+        n += 1
+    }
+    b.len = n
+    b.full = n == most
 }
 
 /// Packets that a socket did not take. They are lost, as any packet can be, and the connection sends again what was in them.
@@ -224,11 +253,19 @@ pub fn send_error() -> i32 needs { bquic.native.Native } { bquic.native.Native.u
 /// Sends packets `i` to `i + n`, which all go to the address of the first, over `fd` as for `receive`. One that
 /// can't go, being too long or without room, is lost, and those after it still have their turn. They leave from the address
 /// that their path has, unless that is 0.0.0.0 or [::].
-pub fn Burst.send(b: Burst, fd: std.os.Fd, i: u64, n: u64) needs { bquic.native.Native } { let _ = b.send_told(fd, i, n) }
+pub fn Burst.send(b: Burst, fd: std.os.Fd, i: u64, n: u64) needs { bquic.native.Native, std.sys.Net } { let _ = b.send_told(fd, i, n) }
 
 /// Like `send`, and says what the socket did not take. A buffer that is full does that now and then. When it goes on, the number
 /// says why, such as that no way leads there.
-pub fn Burst.send_told(b: Burst, fd: std.os.Fd, i: u64, n: u64) -> Unsent needs { bquic.native.Native } {
+pub fn Burst.send_told(b: Burst, fd: std.os.Fd, i: u64, n: u64) -> Unsent needs { bquic.native.Native, std.sys.Net } {
+    if std.os.windows() {
+        let lost: u64 = 0
+        for k in i..i + n {
+            let to = addr_of_raw(b.addrs[i]) ?? continue
+            if (std.sys.Net.send_to(fd, to, b.packet(k)) catch { _ => 0 }) == 0 { lost += 1 }
+        }
+        return Unsent { packets: lost }
+    }
     let (to, from, lost) = (b.addrs[i], b.locals[i], Unsent {})
     let (at, end) = (i, i + n)
     while at < end {
@@ -242,7 +279,8 @@ pub fn Burst.send_told(b: Burst, fd: std.os.Fd, i: u64, n: u64) -> Unsent needs 
 
 /// Sends one packet that no connection wrote, such as `Caller.refuse` or `write_version_negotiation` gives, over `fd` as for
 /// `receive`. `local`: where the packet that it answers came, as `Burst.local` says. False when the socket did not take it.
-pub fn send_one(fd: std.os.Fd, packet: [u8], local: std.sys.SocketAddr, remote: std.sys.SocketAddr) -> bool needs { bquic.native.Native } {
+pub fn send_one(fd: std.os.Fd, packet: [u8], local: std.sys.SocketAddr, remote: std.sys.SocketAddr) -> bool needs { bquic.native.Native, std.sys.Net } {
+    if std.os.windows() { return (std.sys.Net.send_to(fd, remote, packet) catch { _ => 0 }) == packet.len() }
     let (to, from, sent) = (raw_addr_of(remote), raw_source_of(local), std.ffi.CSize.from_u64(0))
     let _ = bquic.native.Native.udp_send_batch(fd.borrow().raw_fd(), mut to, mut from, packet, [packet.len().to_u32()], std.ffi.CSize.from_u64(1), mut sent)
     sent.to_u64() == 1
@@ -250,7 +288,7 @@ pub fn send_one(fd: std.os.Fd, packet: [u8], local: std.sys.SocketAddr, remote: 
 
 /// A socket on the port of `fd` that only talks with `to`, ready for `send_on` and `receive`: sending one packet costs
 /// half as much there. None where the system can't, and on Linux; then `fd` serves for `to` as for all others.
-pub fn beside(fd: std.os.Fd, to: std.sys.SocketAddr) -> Option<std.os.Fd> needs { bquic.native.Native } {
+pub fn beside(fd: std.os.Fd, to: std.sys.SocketAddr) -> Option<std.os.Fd> needs { bquic.native.Native, std.os.Libc } {
     let raw = raw_addr_of(to)
     let made = bquic.native.Native.udp_beside(fd.borrow().raw_fd(), mut raw)
     if made < 0 { return .None }

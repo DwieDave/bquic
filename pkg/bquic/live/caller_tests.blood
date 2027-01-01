@@ -1,19 +1,19 @@
 /// Callers at a `Server`: held until there is a word, or asked to come back.
 namespace bquic.live
 
-fn server_with(hold_callers: bool, retry_above: u64) -> Server needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+fn server_with(hold_callers: bool, retry_above: u64) -> Server needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     let config = test_server_cfg(bquic.TransportConfig {}, ["h3"])
     config.hold_callers = hold_callers
     config.retry_above = retry_above
     Server.bind(std.sys.SocketAddr.localhost(0), config)?
 }
 
-fn client_of(s: Server) -> Client needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+fn client_of(s: Server) -> Client needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     begin(s.local_addr(), test_client_cfg(bquic.TransportConfig {}, ["other", "h3"]))?
 }
 
 /// The server's next event, while both go on.
-fn next_of(mut s: Server, mut c: Client) -> ServerEvent needs { bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+fn next_of(mut s: Server, mut c: Client) -> ServerEvent needs { std.sys.Net, bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     let until = std.sys.Clock.now() + 5_000 * MS
     while std.sys.Clock.now() < until {
         if s.next_event() is .Some(e) { return e }
@@ -23,14 +23,14 @@ fn next_of(mut s: Server, mut c: Client) -> ServerEvent needs { bquic.native.Nat
     fail .Timeout
 }
 
-fn call_at(mut s: Server, mut c: Client) -> u64 needs { bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
+fn call_at(mut s: Server, mut c: Client) -> u64 needs { std.sys.Net, bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { bquic.Error } {
     let .Called { caller_id, peer_addr } = next_of(mut s, mut c)? else { fail .InvalidState { detail: "something else" } }
     assert peer_addr.port() == c.local_addr().port()
     caller_id
 }
 
 test "a caller waits for the server's word, and keeps its number" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let s = server_with(true, std.u64.MAX)?
         defer s.close()
         let c = client_of(s)?
@@ -50,7 +50,7 @@ test "a caller waits for the server's word, and keeps its number" {
 }
 
 test "a caller that is turned away knows it at once" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let s = server_with(true, std.u64.MAX)?
         defer s.close()
         let c = client_of(s)?
@@ -62,7 +62,7 @@ test "a caller that is turned away knows it at once" {
 }
 
 test "a caller comes back after the server's Retry, and is not asked twice" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let s = server_with(true, std.u64.MAX)?
         defer s.close()
         let c = client_of(s)?
@@ -83,7 +83,7 @@ test "a caller comes back after the server's Retry, and is not asked twice" {
 }
 
 test "with many unfinished handshakes a new caller first shows where it is" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let s = server_with(false, 1)?
         defer s.close()
         // The first is let in as it is, and then says nothing more.
@@ -113,7 +113,7 @@ test "with many unfinished handshakes a new caller first shows where it is" {
 }
 
 test "callers without a word go when their time is over, and hold only so much" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let s = server_with(true, std.u64.MAX)?
         defer s.close()
         let c = client_of(s)?
@@ -140,7 +140,7 @@ test "callers without a word go when their time is over, and hold only so much" 
 }
 
 test "whoever was here before is let in without a Retry, once for each token" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         // Everybody has to show where it is.
         let s = server_with(false, 0)?
         defer s.close()
@@ -173,7 +173,7 @@ test "whoever was here before is let in without a Retry, once for each token" {
 }
 
 test "a server that starts anew with the same secret knows its tokens" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         for (secret, peers) in [(3u8, 1u64), (4, 0)] {
             let config = test_server_cfg(bquic.TransportConfig {}, ["h3"])
             config.retry_above = 0
@@ -192,7 +192,7 @@ test "a server that starts anew with the same secret knows its tokens" {
 }
 
 test "a server at all addresses answers from the one that was called" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let config = test_server_cfg(bquic.TransportConfig {}, ["h3"])
         // So that the Retry has to come from there, too.
         config.retry_above = 0
@@ -209,7 +209,7 @@ test "a server at all addresses answers from the one that was called" {
 }
 
 test "a server at one address answers from there, and a client that is free to leave from any goes on when its network changes" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         // On Linux not the one that the system would choose by itself.
         let s = Server.bind(std.sys.SocketAddr.parse(if std.os.linux() { "127.0.0.2:0" } else { "127.0.0.1:0" })?, test_server_cfg(bquic.TransportConfig {}, ["h3"]))?
         defer s.close()
@@ -236,7 +236,7 @@ test "a server at one address answers from there, and a client that is free to l
 priv fn is_everywhere(a: std.sys.SocketAddr) -> bool { a == std.sys.SocketAddr.unspecified(a.port()) }
 
 test "whoever closes waits for the other end to hear it, but not for long, and nobody waits after destroy" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         for leaves in [true, false] {
             let s = Server.bind(std.sys.SocketAddr.localhost(0), test_server_cfg(bquic.TransportConfig {}, ["h3"]))?
             defer s.destroy()
@@ -255,7 +255,7 @@ test "whoever closes waits for the other end to hear it, but not for long, and n
 }
 
 test "a client without connection ids of its own talks to a server" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let s = server_with(false, 1_000)?
         defer s.close()
         let c = begin(s.local_addr(), test_client_cfg(bquic.TransportConfig { empty_cid: true }, ["h3"]))?
@@ -276,7 +276,7 @@ test "a client without connection ids of its own talks to a server" {
 /// Only Linux has a second address on the loopback line without being told to.
 test "on Linux a client goes to the address that a server at all addresses prefers" {
     if !std.os.linux() { return }
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let s = Server.bind(std.sys.SocketAddr.unspecified(0), test_server_cfg(bquic.TransportConfig {}, ["h3"]))?
         defer s.close()
         let (called, there) = (std.sys.SocketAddr.localhost(s.local_addr().port()), std.sys.SocketAddr.parse("127.0.0.2:0")?.with_port(s.local_addr().port()))
@@ -314,7 +314,7 @@ TZt27TsyvkvmHm3GE+RYHnd7v+p1aTeRvV94tZznVTBeqTS9AI5dfvWw
 """
 
 test "a server reads the certificate of its client" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let config = test_server_cfg(bquic.TransportConfig {}, ["h3"])
         config.client_ca_pem = .Some(bytes_from_str(CLIENT_CERT))
         let s = Server.bind(std.sys.SocketAddr.localhost(0), config)?
@@ -337,7 +337,7 @@ test "a server reads the certificate of its client" {
 }
 
 test "a server takes a new certificate while it runs, and who is there keeps the old one" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let s = server_with(true, std.u64.MAX)?
         defer s.close()
         let blind = test_client_cfg(bquic.TransportConfig {}, ["h3"])
@@ -381,7 +381,7 @@ test "a server takes a new certificate while it runs, and who is there keeps the
 }
 
 test "a client whose socket takes nothing knows why" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         // Nobody has allowed this socket to speak to all. Each system has its own number for that: a plain send says which.
         let all = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([255, 255, 255, 255]), 9)
         let c = begin(all, test_client_cfg(bquic.TransportConfig {}, ["h3"]))?
@@ -402,7 +402,7 @@ test "a client whose socket takes nothing knows why" {
 }
 
 test "each end's application sees certificates that nobody checked" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let config = test_server_cfg(bquic.TransportConfig {}, ["h3"])
         config.client_cert_unchecked = true
         match try Server.bind(std.sys.SocketAddr.localhost(0), config) { .Ok(s) => { s.close(); assert false }, .Err(e) => assert e is .InvalidConfig { .. } }
@@ -430,7 +430,7 @@ test "each end's application sees certificates that nobody checked" {
 }
 
 test "each end's application may look at the other's certificates first" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         for takes in [true, false] {
             let config = test_server_cfg(bquic.TransportConfig { check_peer: true }, ["h3"])
             let s = Server.bind(std.sys.SocketAddr.localhost(0), config)?
@@ -455,7 +455,7 @@ test "each end's application may look at the other's certificates first" {
 }
 
 test "whoever waits for the application's word counts as an unfinished handshake" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let config = test_server_cfg(bquic.TransportConfig { check_peer: true, handshake_timeout_ms: 2_000 }, ["h3"])
         config.retry_above = 1
         config.max_connections = 2

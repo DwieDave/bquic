@@ -3,7 +3,7 @@ Package {
     name: "hello"
     entry: "hello.main"
     deps: [
-        Dep { name: "bquic", caps: [], allow_ffi: true }
+        Dep { name: "bquic", caps: [.Net], allow_ffi: true }
         Dep { name: "bquic.native", caps: [], allow_ffi: true }
     ]
 }

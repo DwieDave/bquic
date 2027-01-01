@@ -4,7 +4,7 @@
 namespace bquic.live
 
 test "live loopback UDP IPv4 Client and Server exchange multiplexed bidi/uni streams and datagrams" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tr = bquic.TransportConfig { enable_datagrams: true, max_datagram_frame_size: 1200u64 }
         let cli_cfg = test_client_cfg(tr.clone(), ["h3"])
 
@@ -131,7 +131,7 @@ ANbhZ9G6p1lsCMwDqB7/2LAYuS94NUFJLVRSdao9kqpk
 """
 
 test "live Client.connect validates numeric reference names before native verification and SNI" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tr = bquic.TransportConfig { handshake_timeout_ms: 1500 }
         let srv_cfg = test_server_cfg(tr.clone(), ["h3"])
         srv_cfg.cert_pem = bytes_from_str(TEST_REFERENCE_CERT_PEM)
@@ -195,7 +195,7 @@ test "live Client.connect validates numeric reference names before native verifi
 }
 
 test "live loopback Server responds with RFC 9000 Version Negotiation to unknown QUIC version" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
         let tr = bquic.TransportConfig {}
         let srv = Server.bind(std.sys.SocketAddr.localhost(0u16), test_server_cfg(tr, ["h3"]))?
         defer srv.close()
@@ -238,7 +238,7 @@ test "live loopback Server responds with RFC 9000 Version Negotiation to unknown
     }
 }
 test "live loopback UDP IPv6 Client and Server verify IPv6 SAN and exchange streams" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tr = bquic.TransportConfig {}
         let cli_cfg = bquic.ClientConfig {
             server_name: "::1",
@@ -314,7 +314,7 @@ test "live loopback UDP IPv6 Client and Server verify IPv6 SAN and exchange stre
 }
 
 test "single live Server demultiplexes multiple concurrent Clients on one UDP socket" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tr = bquic.TransportConfig {}
         let port_ready = std.sync.Atomic.new(0u64)
         let done = std.sync.Atomic.new(0u64)
@@ -396,7 +396,7 @@ test "single live Server demultiplexes multiple concurrent Clients on one UDP so
     }
 }
 test "live Server emits PeerClosed for every disconnecting client across multi-wave churn" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tr = bquic.TransportConfig {}
         let port_ready = std.sync.Atomic.new(0u64)
         let done = std.sync.Atomic.new(0u64)
@@ -494,7 +494,7 @@ test "live Server emits PeerClosed for every disconnecting client across multi-w
 }
 
 test "live Server rejects max_connections 0 and drops garbage 1200B Initials without keeping peers" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
         let tr = bquic.TransportConfig {}
         let bad_cfg = bquic.ServerConfig {
             cert_pem: bytes_from_str(TEST_SERVER_CERT_PEM),
@@ -537,7 +537,7 @@ test "live Server rejects max_connections 0 and drops garbage 1200B Initials wit
 }
 
 test "live Server ignores spoofed short-header packets and preserves peer remote address" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tr = bquic.TransportConfig {}
         let port_ready = std.sync.Atomic.new(0u64)
         let spoof_done = std.sync.Atomic.new(0u64)
@@ -644,7 +644,7 @@ test "live Server ignores spoofed short-header packets and preserves peer remote
 }
 
 test "live Server enforces max_connections cap and accepts a new client after one closes" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tr = bquic.TransportConfig {}
         let port_ready = std.sync.Atomic.new(0u64)
         let closed_count = std.sync.Atomic.new(0u64)
@@ -740,7 +740,7 @@ test "live Server enforces max_connections cap and accepts a new client after on
 }
 
 test "a client that no packet can reach does not stop the server" {
-    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.os.Libc, bquic.native.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
         let s = Server.bind(std.sys.SocketAddr.localhost(0), test_server_cfg(bquic.TransportConfig {}, ["h3"]))?
         defer s.close()
         // So many protocols that its hello takes more than one packet, and only the first is not answered by `flush_all`.

@@ -73,7 +73,7 @@ fn pump(mut c: Connection, fd: std.os.Fd, other: std.os.Fd, mut b: Burst) needs 
 }
 
 test "iroh takes our connection and echoes" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }
@@ -114,7 +114,7 @@ test "iroh takes our connection and echoes" {
 }
 
 test "iroh takes our 0-RTT when we come back, and our ticket when we send nothing early" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }
@@ -173,7 +173,7 @@ fn caller_of(packet: [u8]) -> Option<std.bytes.Bytes> {
 priv fn proof_of(c: Connection) -> u64 { c.crypto[HANDSHAKE].out.end }
 
 test "iroh comes back to us with 0-RTT, taken or not, or with a ticket alone" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }
@@ -278,7 +278,7 @@ test "iroh tells us where it sees us" {
 }
 
 test "iroh connects to us and gets its echo" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }
@@ -525,7 +525,7 @@ test "iroh opens a direct path to us" {
 }
 
 test "iroh lives with the settings that we choose, and keeps to a window that changes" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }
@@ -578,7 +578,7 @@ test "iroh lives with the settings that we choose, and keeps to a window that ch
 }
 
 test "iroh acknowledges as rarely as we ask, and its searches ask us to answer at once" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }
@@ -641,7 +641,7 @@ priv fn think(mut c: Connection, fd: std.os.Fd, mut b: Burst, until: u64) -> boo
 }
 
 test "iroh waits while our application decides whether to talk to it" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }
@@ -673,7 +673,7 @@ test "iroh waits while our application decides whether to talk to it" {
 }
 
 test "iroh, which calls, waits for our application's word and hears a no" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let named = peer_path()
         assert is_there(named)
         let .Some(path) = named else { return }

@@ -51,9 +51,13 @@ Package {
             // Without the last one OpenSSL's macros put the full path of tls.c into every program.
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-DOPENSSL_NO_FILENAMES"]
             include_dirs: ["include"]
+            // For Android Blood reads `common` only, as for iOS.
+            libs: ["optional=ssl-android-arm64", "optional=crypto-android-arm64"]
+            lib_dirs: ["linux/lib"]
         }
         // For iOS Blood reads `common` only: whoever builds an app links the two libraries in `ios` or `ios-sim`, see README.md.
         macos: Link { libs: ["ssl", "crypto"], lib_dirs: ["macos/lib"] }
+        windows: Link { libs: ["ssl", "crypto", "ws2_32", "crypt32", "advapi32", "user32"], lib_dirs: ["windows/lib"] }
         // tls.c asks for the two of its processor. "optional=" allows a library and links it only if a C file asks for it.
         // note: Blood's guide does not have it. It was read in Blood 0.0.28, compiler/drive_core/toolchain/elf_deplibs.blood,
         // and a later one may change it. The CI's step "A program that depends on bquic" would show that.
