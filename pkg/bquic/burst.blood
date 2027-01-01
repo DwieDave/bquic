@@ -190,7 +190,7 @@ pub fn own_addr(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { bquic.nativ
 /// Read it empty with `std.sys.Net.recv` and then look anew. What is in it is the system's own and differs between them, some of it is about
 /// nothing that changed, and a failure other than `WouldBlock` can mean that there was more than it holds: look anew then too.
 /// On macOS and iOS any program makes it speak by asking the system for a route, so look only once in a short while, however much comes.
-pub fn network_news() -> Option<std.os.Fd> needs { bquic.native.Native } {
+pub fn network_news() -> Option<std.os.Fd> needs { bquic.native.Native, std.os.Libc } {
     let made = bquic.native.Native.network_news()
     if made < 0 { .None } else { .Some(std.os.from_raw(made)) }
 }
@@ -250,7 +250,7 @@ pub fn send_one(fd: std.os.Fd, packet: [u8], local: std.sys.SocketAddr, remote: 
 
 /// A socket on the port of `fd` that only talks with `to`, ready for `send_on` and `receive`: sending one packet costs
 /// half as much there. None where the system can't, and on Linux; then `fd` serves for `to` as for all others.
-pub fn beside(fd: std.os.Fd, to: std.sys.SocketAddr) -> Option<std.os.Fd> needs { bquic.native.Native } {
+pub fn beside(fd: std.os.Fd, to: std.sys.SocketAddr) -> Option<std.os.Fd> needs { bquic.native.Native, std.os.Libc } {
     let raw = raw_addr_of(to)
     let made = bquic.native.Native.udp_beside(fd.borrow().raw_fd(), mut raw)
     if made < 0 { return .None }
