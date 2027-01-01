@@ -72,10 +72,7 @@ fn Mtu.on_probe_acked(mut m: Mtu) {
 /// A packet of `bytes` has arrived. If that is longer than what is sent now, it went out before `on_black_hole`, which was wrong:
 /// only the ACK was late.
 fn Mtu.carried(mut m: Mtu, bytes: u64, sent: u64) {
-    if bytes + MTU_NEAR >= m.shortest {
-        m.suspect = 0
-        m.shortest = NEVER
-    }
+    if bytes + MTU_NEAR >= m.shortest { m.on_wide() }
     let after = std.u64.saturating_add(sent, 1)
     if bytes >= m.size { m.full_from = std.num.max(m.full_from, after) }
     if after >= m.newest_from {
@@ -96,12 +93,22 @@ fn Mtu.on_probe_lost(mut m: Mtu, bytes: u64, now: u64) {
     m.again_at = std.u64.saturating_add(now, m.how.again)
 }
 
-/// A packet of `bytes` got lost that is no probe. Whether that speaks against long ones.
+/// A packet of `bytes` got lost that is no probe. Whether that speaks against long ones. Where nothing shorter is left to go back to,
+/// the shortest that every path has to carry are the long ones.
 fn Mtu.on_lost(mut m: Mtu, bytes: u64, sent: u64) -> bool {
-    if bytes <= m.how.least || m.size <= m.how.least { return false }
+    if if m.size > m.how.least { bytes <= m.how.least } else { bytes + MTU_NEAR < m.how.least } { return false }
     if sent < m.full_from || (bytes <= m.newest + MTU_NEAR && sent < m.newest_from) { return false }
     m.shortest = std.num.min(m.shortest, bytes)
     true
+}
+
+/// Whether not even the shortest that every path has to carry seem to arrive.
+fn Mtu.is_narrow(m: Mtu) -> bool { m.size <= m.how.least && m.suspect >= MTU_SUSPECTS }
+
+/// One of the long ones has arrived after all.
+fn Mtu.on_wide(mut m: Mtu) {
+    m.suspect = 0
+    m.shortest = NEVER
 }
 
 /// The peer takes no more than `most`.

@@ -548,6 +548,7 @@ fn Connection.digest(mut c: Connection, w: u64, now: u64) {
     }
     c.items = move items
     c.news = move news
+    c.doubt_width(w, now)
 }
 
 priv fn Connection.on_acked(mut c: Connection, l: u64, item: Item) {

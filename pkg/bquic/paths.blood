@@ -34,6 +34,8 @@ priv const SPARE_CIDS: u64 = 2
 priv const STRAYS_MOST: u64 = 16
 /// Questions before we give up.
 priv const TRIES: u64 = 12
+/// Questions before a way counts as too narrow on which long packets get lost already.
+priv const NARROW_TRIES: u64 = 4
 /// No longer than this between two questions, as in noq.
 priv const PAUSE_MOST: u64 = 2_000 * MS
 
@@ -230,7 +232,7 @@ fn Connection.on_answer(mut c: Connection, data: u64, now: u64) {
         if c.ways[w].stage != .Open || !c.ways[w].asked.contains(data) { continue }
         c.settle(w, now)
         // Whether the line takes whole packets is still to be seen (RFC 9000, section 8.2.1).
-        if !c.ways[w].asked_wide { c.ask(w, now) }
+        if c.ways[w].asked_wide { c.ways[w].net.on_wide() } else { c.ask(w, now) }
         if c.multi && !c.ways[w].told {
             c.ways[w].told = true
             c.streams.events.push_back(.PathOpened { id: c.ways[w].id })
@@ -341,6 +343,21 @@ priv fn Connection.has_as_good(c: Connection, w: u64) -> bool {
     false
 }
 
+/// Whether way `w` seems too narrow for QUIC, and all could go over another at once.
+priv fn Connection.is_too_narrow(c: Connection, w: u64) -> bool {
+    if !c.multi || c.ways[w].stage != .Open || !c.ways[w].net.is_narrow() { return false }
+    for i in 0..c.ways.len() {
+        if i != w && c.ways[i].stage == .Open && c.ways[i].proven && !c.ways[i].theirs.is_empty() && !c.ways[i].net.is_silent() && !c.ways[i].net.is_narrow() { return true }
+    }
+    false
+}
+
+/// Long packets got lost on way `w` again and again, and maybe short ones still arrive, so that it is never silent. A question is as long
+/// as every path has to carry, and so is its answer: that tells whether it is the length.
+fn Connection.doubt_width(mut c: Connection, w: u64, now: u64) {
+    if c.is_too_narrow(w) && c.ways[w].ask_at == NEVER { c.ask(w, now) }
+}
+
 priv fn Connection.way_idle_at(c: Connection, w: u64) -> u64 {
     if !c.multi || c.config.path_idle_ms == 0 || !c.has_as_good(w) { return NEVER }
     std.u64.saturating_add(c.ways[w].heard_at, std.num.max(std.u64.saturating_mul(c.config.path_idle_ms, MS), std.num.min(3 * c.ways[w].net.pto(), THREE_PTO_MOST)))
@@ -397,6 +414,11 @@ fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic.native.Native
                 c.ways[w].remote = remote
             }
             c.settle(w, now)
+        }
+        if now >= c.ways[w].ask_at && c.ways[w].asks >= NARROW_TRIES && c.is_too_narrow(w) {
+            // RFC 9000, section 14.2: nothing more may be sent there.
+            c.leave(w, POOR, now)
+            continue
         }
         if now >= c.ways[w].ask_at && c.ways[w].asks >= TRIES {
             c.ways[w].ask_at = NEVER

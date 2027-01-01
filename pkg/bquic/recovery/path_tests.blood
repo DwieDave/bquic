@@ -345,6 +345,27 @@ test "four losses in a row of long packets alone, and short ones are sent" {
     assert p.stats().black_holes == 1
 }
 
+test "four losses in a row of what every path has to carry, and the path counts as narrow until one arrives" {
+    let (p, news) = (ready_with(Config { client: true, seed: 7, packet: 1_200 }, 10 * MS)?, News {})
+    let (pn, now) = (0u64, 10 * MS)
+    for k in 0..5u64 {
+        assert p.is_narrow() == (k >= 4)
+        // Short ones that get lost say nothing, and short ones that arrive do not clear it.
+        for bytes in [60u64, 1_200] {
+            p.on_sent(.App, Packet { bytes, ..data(pn) }, now)
+            for i in 1..4u64 { p.on_sent(.App, Packet { bytes: 60, ..data(pn + i) }, now) }
+            now += 10 * MS
+            p.on_ack(.App, [Range { first: pn + 1, last: pn + 3 }], 0, .None, now, mut news)?
+            assert news.lost.view_of() == [pn]
+            pn += 4
+        }
+    }
+    assert p.packet_size() == LEAST_PACKET && p.stats().black_holes == 0
+    p.on_sent(.App, data(pn), now)
+    p.on_ack(.App, [Range { first: pn, last: pn }], 0, .None, now + 10 * MS, mut news)?
+    assert !p.is_narrow()
+}
+
 test "a packet that arrives says nothing about longer ones that get lost" {
     // The path carries less than it did, or loses by chance. The first to arrive was a full one.
     let cases = [
