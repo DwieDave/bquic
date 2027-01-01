@@ -322,7 +322,9 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
     c.heard_at = now
     c.unheard = 0
     c.asked_at = NEVER
-    c.ways[w].heard_at = now
+    // What a server sends from elsewhere (RFC 9000, section 9, lets only clients move) is no sign of life of a way on which it does not
+    // hear us.
+    if c.role is .Server || c.there == c.ways[w].remote || !c.ways[w].net.is_silent() { c.ways[w].heard_at = now }
     if c.ways[w].stage == .Spare {
         c.open_way(w, c.here, c.there, now)
         c.ways[w].came = whole
