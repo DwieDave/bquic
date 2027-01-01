@@ -163,7 +163,7 @@ priv fn nobody() -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoE
 }
 
 test "a socket beside another gets the packets of its one peer, the other those of everyone else" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.sys.Host, bquic.native.Native, std.os.Libc } {
         let shared = udp()?
         defer close(move shared)
         let (p, q) = (udp()?, udp()?)
@@ -201,7 +201,7 @@ test "a socket beside another gets the packets of its one peer, the other those 
 }
 
 test "a socket beside another that takes nothing more says so, and does not end the program" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.sys.Host, bquic.native.Native, std.os.Libc } {
         let (shared, p) = (udp()?, udp()?)
         defer {
             close(move shared)
@@ -237,7 +237,7 @@ test "a socket says at which address it is, and from which the system would send
 }
 
 test "the socket for news of the network opens, and reading it does not wait" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.sys.Host, bquic.native.Native, std.os.Libc } {
         let .Some(fd) = move network_news() else { fail std.NotFound {} }
         defer close(move fd)
         // Somebody's network may change while this runs, so there may be news. It ends all the same.
@@ -251,7 +251,7 @@ test "the socket for news of the network opens, and reading it does not wait" {
 }
 
 test "without a way to the peer there is no socket beside another" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.sys.Host, bquic.native.Native, std.os.Libc } {
         let shared = udp()?
         defer close(move shared)
         let made = beside(shared, std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0u8; 16]), 9))
