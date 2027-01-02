@@ -96,13 +96,17 @@ fn Mtu.on_probe_lost(mut m: Mtu, bytes: u64, now: u64) {
     m.again_at = std.u64.saturating_add(now, m.how.again)
 }
 
-/// A packet of `bytes` got lost that is no probe. Whether that speaks against long ones.
+/// A packet of `bytes` got lost that is no probe. Whether that speaks against long ones. Where nothing shorter is left to go back to,
+/// the shortest that every path has to carry are the long ones.
 fn Mtu.on_lost(mut m: Mtu, bytes: u64, sent: u64) -> bool {
-    if bytes <= m.how.least || m.size <= m.how.least { return false }
+    if if m.size > m.how.least { bytes <= m.how.least } else { bytes + MTU_NEAR < m.how.least } { return false }
     if sent < m.full_from || (bytes <= m.newest + MTU_NEAR && sent < m.newest_from) { return false }
     m.shortest = std.num.min(m.shortest, bytes)
     true
 }
+
+/// Whether not even the shortest that every path has to carry seem to arrive.
+fn Mtu.is_narrow(m: Mtu) -> bool { m.size <= LEAST_PACKET && m.suspect >= MTU_SUSPECTS }
 
 /// The peer takes no more than `most`.
 fn Mtu.hold(mut m: Mtu, most: u64) {

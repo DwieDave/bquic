@@ -479,7 +479,7 @@ priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
     if !(p.config.congestion is .Bbr) { p.follow_cubic(p.mtu.size) }
     if long {
         p.mtu.suspect += 1
-        if p.mtu.suspect >= MTU_SUSPECTS { p.on_black_hole(now) }
+        if p.mtu.suspect >= MTU_SUSPECTS && p.mtu.size > p.mtu.how.least { p.on_black_hole(now) }
     }
 }
 
@@ -736,6 +736,10 @@ pub fn Path.packet_probe(p: Path, now: u64) -> Option<u64> {
     if !p.confirmed || p.ptos > 0 { return .None }
     p.mtu.next(now)
 }
+
+/// Whether the path seems not to carry what every path has to (RFC 9000, section 14): four times in a row such packets were lost and none
+/// arrived.
+pub fn Path.is_narrow(p: Path) -> bool { p.mtu.is_narrow() }
 
 /// The peer's max_udp_payload_size.
 pub fn Path.peer_max_payload(mut p: Path, bytes: u64) { p.mtu.hold(std.num.max(bytes, LEAST_PACKET)) }

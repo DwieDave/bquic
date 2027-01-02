@@ -20,6 +20,8 @@ linear struct Web {
     shown: Option<std.sys.SocketAddr>,
     /// The router shows the client as this one to the server's other address, `end_at(60)`.
     apart: Option<std.sys.SocketAddr>,
+    /// Here nothing longer than this arrives, either way.
+    narrow: Option<(std.sys.SocketAddr, u64)> = .None,
     told: Vec<Event>,
     loses: u64,
     dice: Dice,
@@ -67,6 +69,7 @@ fn Web.fly(mut p: Web, i: u64, bytes: std.bytes.Bytes) {
     }
     if p.cut.contains(line) || (i == 0 && p.deaf == .Some(from)) || p.dice.below(100) < p.loses { return }
     let slow = line == end_at(0) || p.shown == .Some(line)
+    if p.narrow is .Some((a, most)) && a == line && bytes.len() > most { return }
     p.air.push(Parcel { at: std.num.max(p.held, p.now + (if slow { 20_000_000 } else { 5_000_000 })), from, to, bytes: bytes.clone() })
 }
 
@@ -236,6 +239,153 @@ test "a line that dies under traffic is left after three timeouts, and taken aga
             p.deaf = .None
             p.run(2_000)?
             assert p.line_of(0) == .Some(end_at(0)) && p.line_of(1) == .Some(end_at(0)) && p.talks(100)?
+        }
+    }
+}
+
+/// The client sends much and says a word every 20 ms. How many ms until all of it is back, `most` at most.
+priv fn Web.carries(mut p: Web, most: u64) -> u64 needs { bquic.native.Native } fails { Error } {
+    let (words, bulk, from) = (p.ends[0].open_bidi_stream()?, p.ends[0].open_bidi_stream()?, p.now)
+    let (much, back) = (std.bytes.Bytes.zeroed(300_000), std.bytes.Bytes.new())
+    let _ = p.ends[0].stream_write(bulk, much.view_of(), true)?
+    while p.now < from + most * MS {
+        let _ = p.ends[0].stream_write(words, "word", false)?
+        p.run(20)?
+        if p.ends[0].stream_read(bulk, mut back, 1_000_000)?.fin { break }
+    }
+    (p.now - from) / MS
+}
+
+test "a line that no longer carries 1,200 bytes is left, though short packets still arrive there" {
+    provide { bquic.native.Native } {
+        for congestion_control in [CongestionControl.Bbr, .Cubic] {
+            let p = web(TransportConfig { congestion_control, ..several() })?
+            defer p.part()
+            p.run(200)?
+            let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+            p.run(1_000)?
+            assert p.line_of(0) == .Some(end_at(0)) && p.carries(2_000)? < 2_000
+            p.narrow = .Some((end_at(0), 1_199))
+            assert p.carries(5_000)? < 5_000
+            assert p.told.contains(.PathClosed { id: 0, code: POOR }) && p.line_of(0) == .Some(end_at(2)) && p.line_of(1) == .Some(end_at(2))
+        }
+    }
+}
+
+test "nothing is left for its width when it carries 1,200 bytes again at once, or when there is no other line" {
+    provide { bquic.native.Native } {
+        for two in [true, false] {
+            let p = web(several())?
+            defer p.part()
+            p.run(200)?
+            if two { let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)? }
+            p.run(1_000)?
+            p.narrow = .Some((end_at(0), 1_199))
+            let _ = p.carries(if two { 250 } else { 20_000 })?
+            assert p.ends[0].ways[0].net.is_narrow() && p.ends[0].ways[0].asks == 0 || two
+            p.narrow = .None
+            assert p.carries(5_000)? < 5_000 && p.line_of(0) == .Some(end_at(0)) && p.line_of(1) == .Some(end_at(0))
+            p.run(1_000)?
+            assert !p.told.contains(.PathClosed { id: 0, code: POOR }) && !p.ends[0].ways[0].net.is_narrow()
+        }
+    }
+}
+
+test "a fast line that is too narrow for more than a second stays, and an answer alone says that it is wide again" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        p.run(200)?
+        let id = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+        p.run(100)?
+        for i in 0..2u64 { p.ends[i].set_path_backup(0, true)? }
+        p.run(1_000)?
+        assert p.line_of(0) == .Some(end_at(2)) && p.line_of(1) == .Some(end_at(2))
+        p.narrow = .Some((end_at(2), 1_199))
+        let (words, bulk) = (p.ends[0].open_bidi_stream()?, p.ends[0].open_bidi_stream()?)
+        let _ = p.ends[0].stream_write(bulk, std.bytes.Bytes.zeroed(300_000).view_of(), false)?
+        while !p.ends[0].ways[1].net.is_narrow() {
+            let _ = p.ends[0].stream_write(words, "word", false)?
+            p.run(10)?
+        }
+        // Nothing long is left to send.
+        p.ends[0].stream_reset(bulk, 0)?
+        p.run(1_400)?
+        assert p.ends[0].ways[1].net.is_narrow()
+        p.narrow = .None
+        p.run(1_000)?
+        assert !p.ends[0].ways[1].net.is_narrow() && !p.told.contains(.PathClosed { id, code: POOR }) && p.talks(100)? && p.line_of(0) == .Some(end_at(2))
+    }
+}
+
+test "a line that is too narrow is left only once another has answered" {
+    provide { bquic.native.Native } {
+        for only_out in [false, true] {
+            // No keep-alives: nothing says that the other line is dead.
+            let p = web(TransportConfig { max_paths: 4, keep_alive_ms: 1_000 })?
+            defer p.part()
+            p.run(200)?
+            let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+            p.run(1_000)?
+            // It answers once, and that does not count later.
+            p.narrow = .Some((end_at(0), 1_199))
+            let _ = p.carries(1_000)?
+            assert p.ends[0].ways[1].answered_at > p.ends[0].ways[0].doubted_at
+            p.narrow = .None
+            assert p.carries(5_000)? < 5_000
+            if only_out { p.deaf = .Some(end_at(2)) } else { p.cut.push(end_at(2)) }
+            p.narrow = .Some((end_at(0), 1_199))
+            assert p.carries(25_000)? >= 25_000 && p.ends[0].paths().len() == 2 && p.ends[1].paths().len() == 2
+            // One question every two seconds on each, however long it takes.
+            let asked = [0u64, 0]
+            for w in 0..2u64 { asked[w] = p.ends[0].ways[w].frames_sent.path_challenge }
+            p.run(40_000)?
+            for w in 0..2u64 {
+                let more = p.ends[0].ways[w].frames_sent.path_challenge - asked[w]
+                assert more >= 10 && more <= 21
+            }
+            p.narrow = .None
+            assert p.carries(5_000)? < 5_000 && p.line_of(0) == .Some(end_at(0)) && !p.told.contains(.PathOpened { id: 0 })
+            p.narrow = .Some((end_at(0), 1_199))
+            let _ = p.carries(5_000)?
+            p.cut.clear()
+            p.deaf = .None
+            assert p.carries(10_000)? < 10_000 && p.told.contains(.PathClosed { id: 0, code: POOR })
+        }
+    }
+}
+
+test "a line that is too narrow gets its four questions anew when it answers one and the ACK is not there yet" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        p.run(200)?
+        let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+        p.run(1_000)?
+        p.narrow = .Some((end_at(0), 1_199))
+        let _ = p.carries(1_000)?
+        assert p.ends[0].ways[0].net.is_narrow() && p.ends[0].ways[1].answered_at > p.ends[0].ways[0].doubted_at
+        p.ends[0].ways[0].answered_at = p.now
+        p.ends[0].ways[0].ask_at = std.u64.MAX
+        p.ends[0].doubt_width(0, p.now)
+        assert p.ends[0].ways[0].asks == 0 && p.ends[0].ways[0].ask_at == p.now
+    }
+}
+
+test "chance takes no line for too narrow" {
+    provide { bquic.native.Native } {
+        for congestion_control in [CongestionControl.Bbr, .Cubic] {
+            for seed in 1..6u64 {
+                let p = web(TransportConfig { congestion_control, initial_packet_size: 1_200, packet_size_search: false, ..several() })?
+                defer p.part()
+                p.run(200)?
+                let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+                p.run(1_000)?
+                p.dice = Dice { state: seed }
+                p.loses = 20
+                for _ in 0..3u64 { let _ = p.carries(10_000)? }
+                assert !p.told.contains(.PathClosed { id: 0, code: POOR }) && p.ends[1].paths().len() == 2
+            }
         }
     }
 }
