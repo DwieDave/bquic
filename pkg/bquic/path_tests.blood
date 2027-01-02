@@ -14,7 +14,8 @@ linear struct Web {
     cut: Vec<std.sys.SocketAddr>,
     /// What the client sends from here gets lost, what comes to it does not.
     deaf: Option<std.sys.SocketAddr>,
-    /// Here the server only answers questions: what it has to acknowledge it acknowledges on another path, as noq does for a backup.
+    /// Here the server only answers questions: what it has to acknowledge it acknowledges on another path, as noq does for a backup. That
+    /// ACK gets lost, or `acks_elsewhere` brings it.
     quiet: Option<std.sys.SocketAddr> = .None,
     /// The server is stopped: nothing arrives anywhere before this.
     held: u64 = 0,
@@ -1017,6 +1018,13 @@ test "only an ACK for what left since then, on a proven path, says that the peer
     }
 }
 
+/// What the client sent on way `w` is acknowledged on another.
+priv fn Web.acks_elsewhere(mut p: Web, w: u64) fails { Error } {
+    let next = p.ends[0].ways[w].nums.log.next()
+    p.ends[0].ways[w].net.on_ack(.App, [bquic.recovery.Range { first: 0, last: next - 1 }], 0, .None, p.now, mut p.ends[0].news) catch { _ => fail .InvalidState { detail: "no such packet" } }
+    p.ends[0].digest(w, p.now)
+}
+
 test "a backup on which the peer only answers questions stays, and takes over when the other line dies" {
     provide { bquic.native.Native } {
         // The other line dies before the backup has been quiet for `path_idle_ms`, and long after.
@@ -1029,8 +1037,12 @@ test "a backup on which the peer only answers questions stays, and takes over wh
             p.run(100)?
             assert p.line_of(0) == .Some(end_at(2)) && p.line_of(1) == .Some(end_at(2))
             p.quiet = .Some(end_at(0))
-            for _ in 0..10 * secs { assert p.talks(100)? }
+            for _ in 0..10 * secs {
+                assert p.talks(100)?
+                p.acks_elsewhere(0)?
+            }
             assert p.ends[0].paths().len() == 2 && p.ends[1].paths().len() == 2
+            // And with it the ACKs, until the peer gives that line up too.
             p.cut.push(end_at(2))
             p.run(7_000)?
             assert p.told.contains(.PathClosed { id: 1, code: POOR }) && p.ends[0].paths().len() == 1
@@ -1056,6 +1068,22 @@ test "a backup that outlived a long gap is still asked when it is quiet later" {
         p.quiet = .Some(end_at(0))
         for _ in 0..60u64 { assert p.talks(1_000)? }
         assert p.ends[0].paths().len() == 2 && p.ends[1].paths().len() == 2
+    }
+}
+
+test "a path stays when the server hears us at its other address and answers from the first" {
+    provide { bquic.native.Native } {
+        // With questions on a quiet path, and without.
+        for path_keep_alive_ms in [500u64, 0] {
+            let p = web(TransportConfig { allow_migration: true, path_keep_alive_ms, ..several() })?
+            defer p.part()
+            p.run(200)?
+            p.ends[0].migrate(end_at(0), end_at(60), p.now)?
+            p.run(1_000)?
+            let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+            for _ in 0..20u64 { assert p.talks(1_000)? }
+            assert p.ends[0].paths().any({ x => x.id == 0 && x.remote == end_at(60) }) && p.ends[1].ways[0].local == end_at(1)
+        }
     }
 }
 
