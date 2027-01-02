@@ -38,6 +38,8 @@ priv const TRIES: u64 = 12
 /// that is disturbed for a second stays.
 priv const NARROW_TRIES: u64 = 4
 priv const NARROW_PAUSE: u64 = 500 * MS
+/// A round after one without an answer begins as if so many questions had gone by: with the longest pause, or nearly.
+priv const NARROW_AGAIN: u64 = 8
 /// No longer than this between two questions, as in noq.
 priv const PAUSE_MOST: u64 = 2_000 * MS
 
@@ -356,12 +358,14 @@ fn Connection.doubt_width(mut c: Connection, w: u64, now: u64) {
         return
     }
     if c.ways[w].stage != .Open || !c.has_other(w) || (c.ways[w].doubted_at != NEVER && c.ways[w].ask_at != NEVER) { return }
+    let again = c.ways[w].doubted_at != NEVER && c.ways[w].answered_at < c.ways[w].doubted_at
     c.ways[w].doubted_at = std.num.min(c.ways[w].doubted_at, now)
     for i in 0..c.ways.len() {
         if c.ways[i].stage != .Open || (i != w && c.ways[i].ask_at != NEVER) { continue }
         // It was open all along: an answer is no news, and none does not mean that it never opened.
         if c.ways[i].ask_at == NEVER { c.ways[i].told = true }
         c.ask(i, now)
+        if again { c.ways[i].asks = NARROW_AGAIN }
     }
 }
 

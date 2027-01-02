@@ -336,6 +336,14 @@ test "a line that is too narrow is left only once another has answered" {
             if only_out { p.deaf = .Some(end_at(2)) } else { p.cut.push(end_at(2)) }
             p.narrow = .Some((end_at(0), 1_199))
             assert p.carries(25_000)? >= 25_000 && p.ends[0].paths().len() == 2 && p.ends[1].paths().len() == 2
+            // One question every two seconds on each, however long it takes.
+            let asked = [0u64, 0]
+            for w in 0..2u64 { asked[w] = p.ends[0].ways[w].frames_sent.path_challenge }
+            p.run(40_000)?
+            for w in 0..2u64 {
+                let more = p.ends[0].ways[w].frames_sent.path_challenge - asked[w]
+                assert more >= 10 && more <= 21
+            }
             p.narrow = .None
             assert p.carries(5_000)? < 5_000 && p.line_of(0) == .Some(end_at(0)) && !p.told.contains(.PathOpened { id: 0 })
             p.narrow = .Some((end_at(0), 1_199))
@@ -344,6 +352,23 @@ test "a line that is too narrow is left only once another has answered" {
             p.deaf = .None
             assert p.carries(10_000)? < 10_000 && p.told.contains(.PathClosed { id: 0, code: POOR })
         }
+    }
+}
+
+test "a line that is too narrow gets its four questions anew when it answers one and the ACK is not there yet" {
+    provide { bquic.native.Native } {
+        let p = web(several())?
+        defer p.part()
+        p.run(200)?
+        let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+        p.run(1_000)?
+        p.narrow = .Some((end_at(0), 1_199))
+        let _ = p.carries(1_000)?
+        assert p.ends[0].ways[0].net.is_narrow() && p.ends[0].ways[1].answered_at > p.ends[0].ways[0].doubted_at
+        p.ends[0].ways[0].answered_at = p.now
+        p.ends[0].ways[0].ask_at = std.u64.MAX
+        p.ends[0].doubt_width(0, p.now)
+        assert p.ends[0].ways[0].asks == 0 && p.ends[0].ways[0].ask_at == p.now
     }
 }
 
