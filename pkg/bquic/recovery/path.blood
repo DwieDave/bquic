@@ -741,9 +741,6 @@ pub fn Path.packet_probe(p: Path, now: u64) -> Option<u64> {
 /// arrived.
 pub fn Path.is_narrow(p: Path) -> bool { p.mtu.is_narrow() }
 
-/// A question of 1,200 bytes was answered.
-pub fn Path.on_wide(mut p: Path) { p.mtu.on_wide() }
-
 /// The peer's max_udp_payload_size.
 pub fn Path.peer_max_payload(mut p: Path, bytes: u64) { p.mtu.hold(std.num.max(bytes, LEAST_PACKET)) }
 

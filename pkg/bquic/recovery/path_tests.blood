@@ -366,6 +366,18 @@ test "four losses in a row of what every path has to carry, and the path counts 
     assert !p.is_narrow()
 }
 
+test "a path that is said to carry more than 1,200 bytes is not narrow when it does not" {
+    // What asks whether a path is narrow has 1,200 bytes and would always arrive.
+    let (p, news, now) = (ready_with(Config { client: true, seed: 7, packet: 1_400, search: Search { least: 1_400 } }, 10 * MS)?, News {}, 10 * MS)
+    for k in 0..6u64 {
+        p.on_sent(.App, Packet { bytes: 1_400, ..data(4 * k) }, now)
+        for i in 1..4u64 { p.on_sent(.App, Packet { bytes: 60, ..data(4 * k + i) }, now) }
+        now += 10 * MS
+        p.on_ack(.App, [Range { first: 4 * k + 1, last: 4 * k + 3 }], 0, .None, now, mut news)?
+        assert news.lost.view_of() == [4 * k] && !p.is_narrow()
+    }
+}
+
 test "a packet that arrives says nothing about longer ones that get lost" {
     // The path carries less than it did, or loses by chance. The first to arrive was a full one.
     let cases = [

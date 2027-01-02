@@ -128,6 +128,9 @@ struct Way {
     asks: u64,
     /// One of them had the full 1,200 bytes.
     asked_wide: bool,
+    /// When the last answer came, and since when long packets seem not to arrive here any more.
+    answered_at: u64,
+    doubted_at: u64,
     /// The application knows that it is open.
     told: bool,
     /// A PING of this way's own is owed.
