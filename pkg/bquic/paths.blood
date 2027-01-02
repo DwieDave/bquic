@@ -245,6 +245,8 @@ fn Connection.on_answer(mut c: Connection, data: u64, now: u64) {
         if c.ways[w].stage != .Open { return }
         if c.role is .Client && remote != c.ways[w].remote { c.former = .Some(c.ways[w].remote) }
         c.settle(w, now)
+        // `take_frames` did not count this answer yet: it came from elsewhere.
+        c.ways[w].heard_at = now
         c.ways[w].local = local
         c.ways[w].remote = remote
         c.ways[w].net.moved(now)
@@ -260,7 +262,6 @@ fn Connection.on_answer(mut c: Connection, data: u64, now: u64) {
 priv fn Connection.settle(mut c: Connection, w: u64, now: u64) {
     c.ways[w].asked.clear()
     c.ways[w].ask_at = NEVER
-    c.ways[w].asks = 0
     c.ways[w].before = .None
     c.ways[w].back_at = NEVER
     c.ways[w].proven = true
@@ -389,10 +390,9 @@ fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic.native.Native
         }
         if now >= c.way_ping_at(w) {
             // The peer may acknowledge a ping on any path (draft-ietf-quic-multipath-21, section 3.1), and noq does so for a backup. An
-            // answer comes only where the question did (RFC 9000, section 8.2.2). So a path on which a ping brought nothing is asked
-            // before it is given up. No more than `TRIES` questions in a row go without an answer.
+            // answer comes only where the question did (RFC 9000, section 8.2.2). So a path on which a ping brought nothing is asked.
             let quiet = c.ways[w].kept_at > c.ways[w].heard_at && c.way_idle_at(w) != NEVER
-            if quiet && c.ways[w].proven && c.ways[w].ask_at == NEVER && c.ways[w].asks < TRIES {
+            if quiet && c.ways[w].ask_at == NEVER {
                 c.ask(w, now)
                 // It was open all along: an answer is no news, and none does not mean that it never opened.
                 c.ways[w].told = true

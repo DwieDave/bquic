@@ -1039,3 +1039,41 @@ test "a backup on which the peer only answers questions stays, and takes over wh
         }
     }
 }
+
+test "a backup that outlived a long gap is still asked when it is quiet later" {
+    provide { bquic.native.Native } {
+        let p = web(TransportConfig { path_idle_ms: 40_000, path_keep_alive_ms: 2_000, ..several() })?
+        defer p.part()
+        p.run(200)?
+        let _ = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+        for i in 0..2u64 { p.ends[i].set_path_backup(0, true)? }
+        p.run(100)?
+        // Longer than twelve questions take.
+        p.cut.push(end_at(0))
+        for _ in 0..25u64 { assert p.talks(1_000)? }
+        p.cut.clear()
+        for _ in 0..5u64 { assert p.talks(1_000)? }
+        p.quiet = .Some(end_at(0))
+        for _ in 0..60u64 { assert p.talks(1_000)? }
+        assert p.ends[0].paths().len() == 2 && p.ends[1].paths().len() == 2
+    }
+}
+
+test "a silent path that finds the server at another address is not given up for the silence before" {
+    provide { bquic.native.Native } {
+        let p = web(TransportConfig { allow_migration: true, ..several() })?
+        defer p.part()
+        p.run(200)?
+        let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+        p.run(1_000)?
+        // The other path goes silent a little later. The server answers from its new address just before the time of the first is over.
+        p.cut.push(end_at(0))
+        p.run(500)?
+        p.cut.push(end_at(2))
+        p.run((p.ends[0].ways[0].heard_at + 5_000 * MS - p.now) / MS - 15)?
+        assert p.ends[0].ways[0].net.is_silent() && p.ends[0].paths().len() == 2
+        p.ends[0].migrate(end_at(3), end_at(60), p.now)?
+        p.run(100)?
+        assert p.ends[0].paths().any({ x => x.id == 0 && x.remote == end_at(60) })
+    }
+}
