@@ -63,7 +63,7 @@ fn new_net(role: bquic.wire.Role, config: TransportConfig, now: u64) -> bquic.re
 
 fn blank_way(id: u32, stage: Stage, move net: bquic.recovery.Path, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) -> Way {
     Way {
-        id, stage, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [], mine_next: 0, mine_from: 0, mine_since: now, theirs: [], retired_to: 0
+        id, stage, local, remote, opened_at: now, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [], mine_next: 0, mine_from: 0, mine_since: now, theirs: [], retired_to: 0
         proven: false, before: .None, back_at: NEVER, came: 0, went: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, spin: 0, stuck: false, unasked: 0, full: false, phase_from: .None, pace_at: NEVER
         answer: .None, asked: [], ask_at: NEVER, asks: 0, asked_wide: false, told: false, ping: false, heard_at: now, kept_at: now
         backup: false, status_seq: 0, their_backup: false, their_seq: .None, tell: false, seen_seq: .None, seen_as: .None, until: NEVER
@@ -199,6 +199,7 @@ fn Connection.open_way(mut c: Connection, w: u64, local: std.sys.SocketAddr, rem
     c.ways[w].proven = known
     c.ways[w].heard_at = now
     c.ways[w].kept_at = now
+    c.ways[w].opened_at = now
     c.alone_until = NEVER
     c.ask(w, now)
 }
@@ -231,6 +232,8 @@ fn Connection.on_answer(mut c: Connection, data: u64, now: u64) {
         c.settle(w, now)
         // Whether the line takes whole packets is still to be seen (RFC 9000, section 8.2.1).
         if !c.ways[w].asked_wide { c.ask(w, now) }
+        // Wherever it comes from: the question went to this way's address.
+        c.ways[w].heard_at = now
         if c.multi && !c.ways[w].told {
             c.ways[w].told = true
             c.streams.events.push_back(.PathOpened { id: c.ways[w].id })
@@ -245,6 +248,7 @@ fn Connection.on_answer(mut c: Connection, data: u64, now: u64) {
         if c.ways[w].stage != .Open { return }
         if c.role is .Client && remote != c.ways[w].remote { c.former = .Some(c.ways[w].remote) }
         c.settle(w, now)
+        c.ways[w].heard_at = now
         c.ways[w].local = local
         c.ways[w].remote = remote
         c.ways[w].net.moved(now)
@@ -391,7 +395,8 @@ fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic.native.Native
             // answer comes only where the question did (RFC 9000, section 8.2.2). So a path on which a ping brought nothing is asked.
             // But not for ever if no ACK comes on any path: then what the peer sends may go to an address where we are no more.
             let (heard, until) = (c.ways[w].heard_at, c.way_idle_at(w))
-            let quiet = c.ways[w].kept_at > heard && until != NEVER && std.u64.saturating_sub(now, c.ways[w].net.reached()) < 2 * (until - heard)
+            let reached = std.num.max(c.ways[w].net.reached(), c.ways[w].opened_at)
+            let quiet = c.ways[w].kept_at > heard && until != NEVER && std.u64.saturating_sub(now, reached) < std.u64.saturating_mul(until - heard, 2)
             if quiet && c.ways[w].ask_at == NEVER {
                 c.ask(w, now)
                 // It was open all along: an answer is no news, and none does not mean that it never opened.

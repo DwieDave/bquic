@@ -28,14 +28,19 @@ fn end_at(i: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((i + 1).t
 fn raw_key(seed: u8, alpn: str) -> RawKeyConfig { RawKeyConfig { seed: [seed; 32], alpn: [alpn.clone()] } }
 
 fn pair_up(config: TransportConfig, line: Line, seed: u64, asks: str, offers: str) -> Pair needs { bquic.native.Native } fails { Error } {
+    pair_up_at(config, line, seed, asks, offers, 1_000)?
+}
+
+/// The same with a clock that shows `now`.
+fn pair_up_at(config: TransportConfig, line: Line, seed: u64, asks: str, offers: str, now: u64) -> Pair needs { bquic.native.Native } fails { Error } {
     let ctx = ServerTlsCtx.with_raw_key(raw_key(2, offers))?
     errdefer ctx.close()
     let client = ClientTlsCtx.with_raw_key(raw_key(1, asks), std.crypto.ed25519_public([2; 32]))?
     defer client.close()
-    let first = Connection.client_with_tls(client, "", config, end_at(0), end_at(1), 1_000)?
+    let first = Connection.client_with_tls(client, "", config, end_at(0), end_at(1), now)?
     let ends: Vec<Connection> = Vec.new_linear()
     ends.push_linear(move first)
-    Pair { ends: move ends, ctx: move ctx, config: config.clone(), ways: [[], []], now: 1_000, dice: Dice { state: seed }, line, sent: 0, mark: .NotEct }
+    Pair { ends: move ends, ctx: move ctx, config: config.clone(), ways: [[], []], now, dice: Dice { state: seed }, line, sent: 0, mark: .NotEct }
 }
 
 fn Pair.part(move p: Pair) needs { bquic.native.Native } {

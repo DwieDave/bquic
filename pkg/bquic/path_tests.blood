@@ -17,6 +17,10 @@ linear struct Web {
     /// Here the server only answers questions: what it has to acknowledge it acknowledges on another path, as noq does for a backup. That
     /// ACK gets lost, or `acks_elsewhere` brings it.
     quiet: Option<std.sys.SocketAddr> = .None,
+    /// On this path of the server all its ACKs get lost.
+    mute: Option<u32> = .None,
+    /// What the server sends from its other address, `end_at(60)`, comes from the first.
+    one_face: bool = false,
     /// The server is stopped: nothing arrives anywhere before this.
     held: u64 = 0,
     /// The router shows the client's first address as this one.
@@ -37,9 +41,11 @@ linear struct Web {
     until: u64 = std.u64.MAX,
 }
 
-fn web(config: TransportConfig) -> Web needs { bquic.native.Native } fails { Error } {
-    let Pair { ends, ctx, config: same, .. } = pair_up(config, Line {}, 1, "echo", "echo")?
-    Web { ends: move ends, ctx: move ctx, config: move same, air: [], now: 1_000, cut: [], deaf: .None, shown: .None, apart: .None, told: [], loses: 0, dice: Dice { state: 7 }, passed: [], home: end_at(0) }
+fn web(config: TransportConfig) -> Web needs { bquic.native.Native } fails { Error } { web_at(config, 1_000)? }
+
+fn web_at(config: TransportConfig, now: u64) -> Web needs { bquic.native.Native } fails { Error } {
+    let Pair { ends, ctx, config: same, .. } = pair_up_at(config, Line {}, 1, "echo", "echo", now)?
+    Web { ends: move ends, ctx: move ctx, config: move same, air: [], now, cut: [], deaf: .None, shown: .None, apart: .None, told: [], loses: 0, dice: Dice { state: 7 }, passed: [], home: end_at(0) }
 }
 
 fn Web.part(move p: Web) needs { bquic.native.Native } {
@@ -62,6 +68,7 @@ fn Web.fly(mut p: Web, i: u64, bytes: std.bytes.Bytes) {
         if i == 0 && to == end_at(60) { from = s }
         if i == 1 && to == s { if from == end_at(60) { to = end_at(0) } else { return } } else if i == 1 && from == end_at(60) { return }
     }
+    if p.one_face && i == 1 && from == end_at(60) { from = end_at(1) }
     if p.cut.contains(if i == 0 { to } else { from }) { return }
     let line = if i == 0 { from } else { to }
     if p.shown is .Some(s) {
@@ -107,6 +114,7 @@ fn Web.step(mut p: Web) needs { bquic.native.Native } fails { Error } {
         p.ends[i].read_packet(f.bytes.view_of(), f.to, f.from, p.now)?
     }
     p.air = move later
+    if p.mute is .Some(id) && p.ends.len_linear() == 2 && p.ends[1].at_path(id) is .Some(w) { p.ends[1].ways[w].nums.got = bquic.recovery.Received.new(ACK_DELAY * MS) }
     for i in 0..p.ends.len_linear() { p.ends[i].handle_expiry(p.now)? }
 }
 
@@ -1103,5 +1111,86 @@ test "a silent path that finds the server at another address is not given up for
         p.ends[0].migrate(end_at(3), end_at(60), p.now)?
         p.run(100)?
         assert p.ends[0].paths().any({ x => x.id == 0 && x.remote == end_at(60) })
+    }
+}
+
+/// How many questions the client has asked on path `id`.
+priv fn Web.asked(p: Web, id: u32) -> u64 { if p.ends[0].at_path(id) is .Some(w) { p.ends[0].ways[w].frames_sent.path_challenge } else { 0 } }
+
+test "a backup that has just opened and has no ACK yet is asked, whatever the clock shows" {
+    provide { bquic.native.Native } {
+        for clock in [1_000u64, 100_000 * MS, 864_000_000 * MS] {
+            let p = web_at(several(), clock)?
+            defer p.part()
+            // Longer than a path is asked without an ACK.
+            p.run(12_000)?
+            p.mute = .Some(1)
+            p.quiet = .Some(end_at(2))
+            let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+            p.run(1_000)?
+            assert p.ends[0].ways[1].proven && p.ends[0].ways[1].net.reached() == 0
+            // The other line dies, and until the server gives it up no ACK can come from there.
+            p.cut.push(end_at(0))
+            let before = p.asked(1)
+            p.run(5_500)?
+            assert p.asked(1) > before + 3 && p.ends[1].paths().len() == 1 && !p.told.contains(.PathClosed { id: 1, code: POOR })
+            p.mute = .None
+            p.quiet = .None
+            assert p.talks(1_000)? && p.told.contains(.PathClosed { id: 0, code: POOR })
+            assert p.talks(500)? && p.line_of(0) == .Some(end_at(2)) && p.line_of(1) == .Some(end_at(2))
+        }
+    }
+}
+
+test "a path is asked too when a silent one is hardly ever given up" {
+    provide { bquic.native.Native } {
+        let p = web(TransportConfig { path_idle_ms: 10_000_000_000_000, ..several() })?
+        defer p.part()
+        p.run(200)?
+        let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+        p.run(1_000)?
+        p.quiet = .Some(end_at(2))
+        let before = p.asked(1)
+        p.run(5_000)?
+        assert p.asked(1) > before && p.ends[0].paths().len() == 2
+    }
+}
+
+test "the answer to a move is a sign of life wherever it comes from" {
+    provide { bquic.native.Native } {
+        let p = web(TransportConfig { allow_migration: true, ..several() })?
+        defer p.part()
+        p.one_face = true
+        p.run(200)?
+        let _ = p.ends[0].open_path(end_at(2), end_at(1), true, p.now)?
+        p.run(1_000)?
+        // As above, but the answer comes from the server's first address.
+        p.cut.push(end_at(0))
+        p.run(500)?
+        p.cut.push(end_at(2))
+        p.run((p.ends[0].ways[0].heard_at + 5_000 * MS - p.now) / MS - 15)?
+        assert p.ends[0].ways[0].net.is_silent() && p.ends[0].paths().len() == 2
+        p.ends[0].migrate(end_at(3), end_at(60), p.now)?
+        p.run(100)?
+        assert p.ends[0].paths().any({ x => x.id == 0 && x.remote == end_at(60) })
+    }
+}
+
+test "the answer to a question is a sign of life wherever it comes from" {
+    provide { bquic.native.Native } {
+        let p = web(TransportConfig { allow_migration: true, ..several() })?
+        defer p.part()
+        p.one_face = true
+        p.run(200)?
+        p.ends[0].migrate(end_at(0), end_at(60), p.now)?
+        p.run(1_000)?
+        let _ = p.ends[0].open_path(end_at(2), end_at(1), false, p.now)?
+        p.ends[0].set_path_backup(0, true)?
+        p.run(1_000)?
+        // From here on there are only answers.
+        p.mute = .Some(0)
+        p.quiet = .Some(end_at(0))
+        for _ in 0..8u64 { assert p.talks(1_000)? }
+        assert p.ends[0].paths().any({ x => x.id == 0 && x.remote == end_at(60) }) && p.ends[0].paths().len() == 2
     }
 }

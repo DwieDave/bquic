@@ -302,12 +302,10 @@ pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: 
     let best_delivered_at: u64 = 0
     for pn in news.acked {
         let s = p.spaces[i].slots[p.spaces[i].at(pn)]
-        if s.eliciting {
-            eliciting = true
-            p.reached_at = std.num.max(p.reached_at, s.time)
-        }
+        if s.eliciting { eliciting = true }
         if s.marked { marked += 1 }
         if s.epoch != p.epoch || !s.in_flight { continue }
+        p.reached_at = std.num.max(p.reached_at, s.time)
         p.mtu.carried(s.bytes.to_u64(), s.time)
         if s.late {
             if p.recovering && p.episode > 0 && s.time <= p.recovery_from && !s.mtu_probe {
@@ -669,7 +667,8 @@ pub fn Path.stood_still(mut p: Path, now: u64) { p.awake_from = now }
 /// Whether something sent since then was acknowledged.
 pub fn Path.has_answer(p: Path) -> bool { p.awake_from == 0 }
 
-/// When the newest packet left that was acknowledged. One that wanted no answer does not count: it may have gone to another address.
+/// When the newest packet left that was acknowledged, 0 if none was. One that left before the path moved does not count, nor one that
+/// wanted no answer: it may have gone to another address.
 pub fn Path.reached(p: Path) -> u64 { p.reached_at }
 
 /// Something that left over another path at `at` was acknowledged.
