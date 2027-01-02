@@ -103,7 +103,8 @@ pub struct TransportConfig {
     pub max_paths: u64 = 0,
     /// A path on which nothing came for so long is given up, unless it is the last, or the last that ever worked in both directions. 0: never.
     pub path_idle_ms: u64 = 0,
-    /// On a path on which nothing came for so long, we ask. 0: never.
+    /// On a path on which nothing came for so long, we ask. 0: never. No more than a third of `path_idle_ms`: a peer may acknowledge the first
+    /// ping on another path, and only the question after it has to be answered on this one, and can get lost.
     pub path_keep_alive_ms: u64 = 0,
     /// How many addresses of the peer we keep to look for a direct path (`Connection.reach_out`), at most 255. 0: we don't.
     /// Needs `max_paths`.

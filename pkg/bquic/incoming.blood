@@ -322,7 +322,6 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
     c.heard_at = now
     c.unheard = 0
     c.asked_at = NEVER
-    c.ways[w].heard_at = now
     if c.ways[w].stage == .Spare {
         c.open_way(w, c.here, c.there, now)
         c.ways[w].came = whole
@@ -354,6 +353,9 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
         c.take_frame(l, w, f, plain, h.dcid, now)?
         if c.life == .Draining { return }
     }
+    // What a server sends from elsewhere (RFC 9000, section 9, lets only clients move) is a sign of life of this way only if something
+    // arrived that we sent to its address since the last one.
+    if c.role is .Server || c.there == c.ways[w].remote || c.ways[w].net.reached() > c.ways[w].heard_at { c.ways[w].heard_at = now }
     // Only the client moves (RFC 9000, section 9).
     if kind is .Short && more && c.role is .Server && c.ways[w].stage == .Open && c.ways[w].nums.got.largest() == .Some(pn) {
         if c.is_called_there(w) { c.answer_there(w, now) } else if c.there != c.ways[w].remote { c.follow(w, c.here, c.there, whole, now) }

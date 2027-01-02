@@ -134,6 +134,7 @@ struct Way {
     ping: bool,
     heard_at: u64,
     kept_at: u64,
+    opened_at: u64,
     /// We would rather send elsewhere, and how often we told so. Then the same from the peer.
     backup: bool,
     status_seq: u64,

@@ -736,6 +736,18 @@ test "after a move and after a wake the timeout counts anew for whoever goes on 
     }
 }
 
+test "an ACK that comes after a move says nothing of the new line when the packet left before it" {
+    let (p, news) = (ready(.Cubic, 40 * MS)?, News {})
+    for pn in 0..2u64 { p.on_sent(.App, data(pn), (100 + pn) * MS) }
+    p.on_ack(.App, [Range { first: 0, last: 0 }], 0, .None, 140 * MS, mut news)?
+    p.moved(150 * MS)
+    p.on_ack(.App, [Range { first: 0, last: 1 }], 0, .None, 160 * MS, mut news)?
+    assert p.reached() == 100 * MS
+    p.on_sent(.App, data(2), 170 * MS)
+    p.on_ack(.App, [Range { first: 0, last: 2 }], 0, .None, 210 * MS, mut news)?
+    assert p.reached() == 170 * MS
+}
+
 test "a lost end of what was sent is asked for a timeout after it left, not after the last ACK" {
     let (p, news) = (ready(.Cubic, 40 * MS)?, News {})
     p.peer_ack_delay(25 * MS)

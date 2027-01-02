@@ -436,6 +436,66 @@ test "one path after the other is opened to an address whose answers come from e
     }
 }
 
+/// The server asks from its new address, and the client's answer to that is acknowledged on the numbers of the path that leads to the old one.
+test "all paths are in use, one end looks for the other's addresses, and the one that the second path leads to changes" {
+    provide { bquic.native.Native } {
+        // The second time the server asks so often that the client never has to.
+        for theirs in [5_000u64, 3_000] {
+            let config = TransportConfig { max_paths: 2, path_idle_ms: 15_000, path_keep_alive_ms: 5_000, max_peer_addresses: 32 }
+            let m = maze_of(config, .Pairs)?
+            defer m.part()
+            m.config.path_keep_alive_ms = theirs
+            m.rest(1_000)?
+            m.take(.Open { to: 1, backup: false })?
+            m.rest(1_000)?
+            assert m.ends[0].paths().len() == 2
+            m.take(.Move { by: 1, at: 1 })?
+            m.rest(30_000)?
+            assert !m.ends[0].paths().any({ x => x.remote == spot(11) })
+            assert m.holds()?
+        }
+    }
+}
+
+/// The client still hears the server's questions and answers them, but nothing else that it sends arrives.
+test "the server's address changes before it has an ACK on the second path, and no other path is left" {
+    provide { bquic.native.Native } {
+        let config = TransportConfig { max_paths: 2, path_idle_ms: 15_000, path_keep_alive_ms: 5_000, max_peer_addresses: 32 }
+        for shut in [false, true] {
+            // Either both paths lead to the address that changes, or the client gives the other one up.
+            let (links, to) = if shut { (Links.Pairs, 2u64) } else { (Links.TwoToOne, 0u64) }
+            let m = maze_of(config, links)?
+            defer m.part()
+            m.rest(1_000)?
+            for s in [Step.Open { to, backup: false }, .Turn { by: 0 }, .Move { by: 1, at: to }] { m.take(s)? }
+            if shut { m.take(.Shut { by: 0, nth: 0 })? }
+            let _ = m.holds()?
+            assert m.stood == 0
+        }
+    }
+}
+
+test "a path on which the server hears the client stays, though its answers come from another address" {
+    provide { bquic.native.Native } {
+        // With questions on a quiet path, and with nothing but what the applications say.
+        for ask in [5_000u64, 0] {
+            let m = maze_of(TransportConfig { max_paths: 2, path_idle_ms: 15_000, path_keep_alive_ms: ask, max_peer_addresses: 32 }, .First)?
+            defer m.part()
+            m.rest(1_000)?
+            m.take(.Status { by: 0, nth: 0, backup: ask == 0 })?
+            m.take(.Open { to: 1, backup: ask > 0 })?
+            m.rest(1_000)?
+            let id = m.ends[0].paths()[1].id
+            for _ in 0..60u64 {
+                if ask == 0 { m.take(.Say { by: 0, uni: true, len: 100, fin: true })? }
+                m.rest(1_000)?
+            }
+            for i in 0..2u64 { assert m.ends[i].paths().any({ x => x.id == id }) }
+            assert m.ends[0].paths().any({ x => x.id == id && x.remote == spot(11) })
+        }
+    }
+}
+
 /// noq: random_interaction.
 test "whatever happens to the paths, both ends talk on or both come to an end" {
     provide { bquic.native.Native } {
